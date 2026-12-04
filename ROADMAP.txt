@@ -134,12 +134,14 @@ bot/
   1.4 app/bot.py: create_bot(), create_dispatcher(), без запуска polling
   DoD: `python -m compileall app main.py` без ошибок, импорт не падает.
 
-ЭТАП 2. База данных. [~2 ч]
-  2.1 migrations/001_init.sql: chats, chat_filters, whitelist, warnings,
-      events, settings (+ log_channel_id, warnings.expires_at)
-  2.2 db/database.py: connect(), init_db(), row_factory, WAL, busy_timeout
-  2.3 db/repositories.py: CRUD чатов и настроек
-  2.4 репозитории whitelist / strikes / events + индексы
+ЭТАП 2. База данных. [ГОТОВО ~2 ч]
+  2.1 migrations/001_init.sql: schema_migrations, chats, chat_filters,
+      whitelist, warnings (expires_at), events, settings
+  2.2 db/database.py: connect(), init_db(), row_factory, WAL, busy_timeout,
+      foreign_keys, идемпотентные миграции
+  2.3 db/repositories.py: ChatRepository (пороги, режим, log_channel_id),
+      FilterRepository (options_json), SettingsRepository
+  2.4 репозитории Whitelist / Warning (TTL, revoke, purge) / Event + индексы
   DoD: тесты на tmp-БД проходят, повторная инициализация идемпотентна.
 
 ЭТАП 3. Ядро анализа (ключевой этап, тема №2 подключается сюда). [~4 ч]
