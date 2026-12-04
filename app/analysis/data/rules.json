@@ -652,6 +652,42 @@
       }
     },
     {
+      "id": "mention_deny",
+      "title": "Упоминание канала из чёрного списка",
+      "category": "RECRUITMENT",
+      "detector": "mentions",
+      "severity": "CRITICAL",
+      "score": 80,
+      "action_hint": "block",
+      "force_action": "block",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Username или @упоминание из links_deny.json.",
+      "match": { "kind": "mention", "usernames": ["recruit_example"] },
+      "examples": {
+        "positive": ["@recruit_example", "t.me/recruit_example"],
+        "negative": ["@telegram", "t.me/durov"]
+      }
+    },
+    {
+      "id": "repost_deny",
+      "title": "Репост сообщения из канала вербовки",
+      "category": "RECRUITMENT",
+      "detector": "mentions",
+      "severity": "CRITICAL",
+      "score": 80,
+      "action_hint": "block",
+      "force_action": "block",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Ссылка на сообщение (t.me/channel/123) из links_deny.json.",
+      "match": { "kind": "repost", "usernames": ["recruit_example"] },
+      "examples": {
+        "positive": ["t.me/recruit_example/42"],
+        "negative": ["t.me/durov/123"]
+      }
+    },
+    {
       "id": "profile_cjk_rtl",
       "title": "Ник с CJK/RTL-символами",
       "category": "SUSPICIOUS",

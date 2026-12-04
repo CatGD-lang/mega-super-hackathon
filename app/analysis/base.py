@@ -10,7 +10,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import ClassVar, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
+
+if TYPE_CHECKING:
+    from app.analysis.links import LinkExtraction
 
 MAX_SCORE = 100
 CROSS_CATEGORY_BONUS = 10
@@ -83,6 +86,9 @@ class AnalysisInput:
     text: str
     normalized: str = ""
     urls: tuple[str, ...] = ()
+    forwarded: dict | None = None
+    links: LinkExtraction | None = None
+    entities: tuple[dict, ...] = ()
     forward_from: str | None = None
     author_name: str | None = None
 

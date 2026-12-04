@@ -9,7 +9,9 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING
 
+from app.analysis.detectors.forwarded import ForwardedDetector
 from app.analysis.detectors.keywords import KeywordsDetector
+from app.analysis.detectors.mentions import MentionsDetector
 from app.analysis.rules import Rule, Ruleset
 
 if TYPE_CHECKING:
@@ -22,6 +24,8 @@ class RegistryError(ValueError):
 
 BUILDERS = {
     "keywords": KeywordsDetector,
+    "forwarded": ForwardedDetector,
+    "mentions": MentionsDetector,
 }
 
 
