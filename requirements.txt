@@ -1,0 +1,3 @@
+# Runtime-зависимости (Python 3.10+)
+aiogram==3.34.0
+aiosqlite==0.22.1
