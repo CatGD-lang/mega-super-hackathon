@@ -1,0 +1,107 @@
+"""Загрузка и валидация настроек.
+
+Токен и ID чатов лежат в `config.py` (не коммитится). Если значение
+пустое, берём переменную окружения — удобно для CI и запуска на сервере.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+
+LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+DEFAULT_LOG_FILE = Path("data/bot.log")
+
+
+class ConfigError(ValueError):
+    """Настройки отсутствуют или заполнены неверно."""
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    bot_token: str
+    allowed_chat_ids: tuple[int, ...]
+    log_level: str = "INFO"
+    log_file: Path = DEFAULT_LOG_FILE
+
+
+def _load_config_module() -> ModuleType:
+    try:
+        import config  # noqa: PLC0415 - локальный файл, может отсутствовать
+    except ImportError as exc:
+        raise ConfigError(
+            "не найден config.py: скопируй config.example.py в config.py "
+            "и заполни BOT_TOKEN"
+        ) from exc
+    return config
+
+
+def _read_token(module: ModuleType, env: Mapping[str, str]) -> str:
+    token = str(getattr(module, "BOT_TOKEN", "") or env.get("BOT_TOKEN", "")).strip()
+    if not token:
+        raise ConfigError("BOT_TOKEN не задан ни в config.py, ни в окружении")
+    if ":" not in token or any(char.isspace() for char in token):
+        raise ConfigError("BOT_TOKEN имеет неверный формат")
+    return token
+
+
+def _parse_chat_id(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"ID чата должен быть целым числом, получено: {value!r}")
+    if value == 0:
+        raise ConfigError("ID чата не может быть 0")
+    return value
+
+
+def _read_chat_ids(module: ModuleType, env: Mapping[str, str]) -> tuple[int, ...]:
+    raw = getattr(module, "ALLOWED_CHAT_IDS", None)
+    if raw:
+        if not isinstance(raw, (list, tuple, set)):
+            raise ConfigError("ALLOWED_CHAT_IDS в config.py должен быть списком")
+        return tuple(_parse_chat_id(item) for item in raw)
+
+    raw_env = env.get("ALLOWED_CHAT_IDS", "").strip()
+    if not raw_env:
+        return ()
+    parts = raw_env.replace(";", ",").split(",")
+    parsed: list[int] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            number = int(part)
+        except ValueError as exc:
+            raise ConfigError(f"ALLOWED_CHAT_IDS: не число {part!r}") from exc
+        parsed.append(_parse_chat_id(number))
+    return tuple(parsed)
+
+
+def _read_log_level(module: ModuleType, env: Mapping[str, str]) -> str:
+    raw = str(getattr(module, "LOG_LEVEL", "") or env.get("LOG_LEVEL", "INFO")).upper()
+    if raw not in LOG_LEVELS:
+        raise ConfigError(f"LOG_LEVEL должен быть одним из {sorted(LOG_LEVELS)}")
+    return raw
+
+
+def _read_log_file(module: ModuleType, env: Mapping[str, str]) -> Path:
+    raw = getattr(module, "LOG_FILE", None) or env.get("LOG_FILE") or DEFAULT_LOG_FILE
+    return Path(raw)
+
+
+def load_settings(
+    config_module: ModuleType | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Settings:
+    """Собрать настройки и упасть с понятной ошибкой, а не молча стартовать."""
+    module = config_module or _load_config_module()
+    values = env if env is not None else os.environ
+    return Settings(
+        bot_token=_read_token(module, values),
+        allowed_chat_ids=_read_chat_ids(module, values),
+        log_level=_read_log_level(module, values),
+        log_file=_read_log_file(module, values),
+    )

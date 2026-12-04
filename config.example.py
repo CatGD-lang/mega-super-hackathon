@@ -15,3 +15,9 @@ ALLOWED_CHAT_IDS: list[int] = []
 
 # Уровень логирования: DEBUG / INFO / WARNING / ERROR
 LOG_LEVEL: str = "INFO"
+
+# Файл лога. Папка создаётся автоматически.
+LOG_FILE: str = "data/bot.log"
+
+# Любое из полей можно не заполнять и задать переменной окружения:
+# BOT_TOKEN, ALLOWED_CHAT_IDS (через запятую), LOG_LEVEL, LOG_FILE.
