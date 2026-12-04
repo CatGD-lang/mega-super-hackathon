@@ -75,12 +75,13 @@ bot/
         mentions.py           @каналы и упоминания
         classifier.py         адаптер внешней модели (заглушка темы №2)
       data/
-        keywords_ru.json      лексика: категория, вес, паттерн
+        rules.json            28 правил: категория, severity, score,
+                              match, examples; спецификация docs/RULES.md
         links_allow.json      белые домены/каналы
         links_deny.json       известные каналы вербовки
     db/
       database.py             подключение, init, транзакции
-      repositories.py         chats / whitelist / strikes / events
+      repositories.py         chats / whitelist / warnings / events
     keyboards/
       admin.py                инлайн-клавиатуры
     texts/
@@ -144,8 +145,9 @@ bot/
   3.2 normalize.py: NFKC, lower, zero-width, омоглифы RU/EN, leet, повторы
   3.3 извлечение и нормализация ссылок: t.me/+hash, joinchat, tg://,
       сокращатели, "t . me", "[.]", hxxp, punycode
-  3.4 keywords.py: загрузка keywords_ru.json, регэкспы, веса, категории,
-      опции strict/loose, ignore_case/symbols/emoji, invert
+  3.4 keywords.py: загрузка rules.json (спецификация docs/RULES.md),
+      регэкспы, веса, категории, опции strict/loose, ignore_case/symbols/emoji,
+      invert
   3.5 links.py: подтипы (invite/mention/message_link/repost/url/email/ip),
       allow/deny-списки с точным совпадением, эвристики сокращателей
   3.6 forwarded.py + mentions.py: источник пересылки, @каналы

@@ -1,0 +1,688 @@
+{
+  "version": 1,
+  "updated": "2026-12-04",
+  "description": "Правила и категории премодерации. Машиночитаемый источник для analysis/registry.py. Спецификация: docs/RULES.md",
+  "thresholds": {
+    "review": 30,
+    "block": 70,
+    "max_score": 100
+  },
+  "aggregation": {
+    "base": "max",
+    "cross_category_bonus": 10,
+    "cross_category_bonus_cap": 20
+  },
+  "severity_ranges": {
+    "INFO": [0, 9],
+    "LOW": [10, 29],
+    "MEDIUM": [30, 49],
+    "HIGH": [50, 69],
+    "CRITICAL": [70, 100]
+  },
+  "categories": {
+    "RECRUITMENT": {
+      "label": "Вербовка",
+      "description": "Вовлечение в противоправную или деструктивную деятельность, приглашения в каналы вербовки."
+    },
+    "EXTREMISM": {
+      "label": "Экстремизм",
+      "description": "Призывы, оправдание или пропаганда экстремизма и терроризма."
+    },
+    "VIOLENCE": {
+      "label": "Насилие и угрозы",
+      "description": "Призывы к насилию, прямые угрозы, травля."
+    },
+    "ILLEGAL_GOODS": {
+      "label": "Запрещённые товары",
+      "description": "Наркотики, оружие, поддельные документы."
+    },
+    "SCAM": {
+      "label": "Мошенничество",
+      "description": "Финансовые схемы, дропы, обнал, инвестиционные приманки."
+    },
+    "SELF_HARM": {
+      "label": "Самоповреждение",
+      "description": "Сообщения о суициде и самоповреждении. Не наказывать, а помочь."
+    },
+    "PRIVACY": {
+      "label": "Персональные данные",
+      "description": "Публикация адресов, телефонов, документов (доксинг)."
+    },
+    "SPAM": {
+      "label": "Спам",
+      "description": "Массовые рассылки, накрутка, реклама, сокращатели ссылок."
+    },
+    "SUSPICIOUS": {
+      "label": "Подозрительное",
+      "description": "Обфускация ссылок, репосты и упоминания каналов без явных признаков вербовки."
+    }
+  },
+  "rules": [
+    {
+      "id": "recr_invite_link",
+      "title": "Инвайт-ссылка Telegram",
+      "category": "RECRUITMENT",
+      "detector": "links",
+      "severity": "CRITICAL",
+      "score": 80,
+      "action_hint": "block",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Ссылка-приглашение в чат или канал: t.me/+hash, joinchat, tg://join.",
+      "match": { "kind": "invite" },
+      "examples": {
+        "positive": ["Вступайте t.me/+AbCdEfGhIj", "joinchat/AbCdEf"],
+        "negative": ["Наш канал t.me/durov"]
+      }
+    },
+    {
+      "id": "recr_join_call",
+      "title": "Призыв перейти в канал или чат",
+      "category": "RECRUITMENT",
+      "detector": "keywords",
+      "severity": "MEDIUM",
+      "score": 45,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Классическая воронка: увести из чата в Telegram-канал, чат или личку.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(переходи|перейдите|заходи|зайдите)\\s+(в|во)\\s+(наш\\s+)?(телеграм|тг|telegram|канал|чат|беседу|группу)",
+          "(подписывайся|подпишись|вступай|вступи|вступайте)\\s+(в|на)\\s+(наш\\s+)?(канал|чат|группу|беседу)",
+          "(пиши|напиши|пишите|напишите)\\s+(мне\\s+)?в\\s+(лс|личку|личные)",
+          "ссылка\\s+(в|на)\\s+(профиле|описании|закрепе)"
+        ]
+      },
+      "examples": {
+        "positive": ["Переходи в наш телеграм-канал", "Пиши мне в личку"],
+        "negative": ["Переходи дорогу на зелёный"]
+      }
+    },
+    {
+      "id": "recr_job_bait",
+      "title": "Приманка быстрым заработком",
+      "category": "RECRUITMENT",
+      "detector": "keywords",
+      "severity": "MEDIUM",
+      "score": 40,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Обещания лёгких денег и вакансии курьера/закладчика/дропа.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(быстр|легк|лёгк)\\w*\\s+(деньг|заработ|доход)",
+          "доход\\s+без\\s+вложений",
+          "работа\\s+(из\\s+дома|онлайн)[^.!?\\n]{0,25}(без\\s+опыта|оплата)",
+          "(набор|ищем|требуются)\\s+(курьер|закладчик|дроп|куратор)",
+          "(работа|схема|доход|оплата)[^.!?\\n]{0,40}(куратор|закладчик|дроп)"
+        ]
+      },
+      "examples": {
+        "positive": ["Быстрые деньги без вложений", "Ищем курьера, оплата ежедневно"],
+        "negative": ["Работаю над задачами по проекту"]
+      }
+    },
+    {
+      "id": "recr_minor_bait",
+      "title": "Вовлечение несовершеннолетних",
+      "category": "RECRUITMENT",
+      "detector": "keywords",
+      "severity": "MEDIUM",
+      "score": 35,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Предложения заработка школьникам и подросткам, «с 14 лет», «анонимно».",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(школьник|студент|подростк)\\w*[^.!?\\n]{0,30}(заработ|доход|подработ)",
+          "с\\s+1[3-7]\\s+лет",
+          "(без\\s+опыта|анонимно)[^.!?\\n]{0,30}(работ|заработ|доход)"
+        ]
+      },
+      "examples": {
+        "positive": ["Школьникам — подработка летом", "Можно с 14 лет"],
+        "negative": ["Студенты сдали сессию"]
+      }
+    },
+    {
+      "id": "recr_urgency",
+      "title": "Искусственная срочность",
+      "category": "RECRUITMENT",
+      "detector": "keywords",
+      "severity": "LOW",
+      "score": 20,
+      "action_hint": "contribute",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Давление сроком: «осталось N мест», «только сегодня», «успей».",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(осталось|остались)\\s+(\\d+|несколько)\\s+мест",
+          "(только|именно)\\s+сегодня[^.!?\\n]{0,30}(набор|предложени|заработ)",
+          "успей[^.!?\\n]{0,30}(пока|потом)"
+        ]
+      },
+      "examples": {
+        "positive": ["Осталось 3 места, успей", "Набор только сегодня"],
+        "negative": ["Осталось 3 задания до конца"]
+      }
+    },
+    {
+      "id": "extremism_join",
+      "title": "Призыв вступить в запрещённую организацию",
+      "category": "EXTREMISM",
+      "detector": "keywords",
+      "severity": "CRITICAL",
+      "score": 85,
+      "action_hint": "block",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Приглашение вступить в террористическую или экстремистскую организацию, «идти на джихад».",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(вступай|вступайте|вступи|иди|идите|поехали)\\s+(в|на)\\s+(джихад|войну\\s+против|игил|исап|аль-?каид)",
+          "(вербу|набор)\\w*[^.!?\\n]{0,30}(террорист|экстремист|боевик)",
+          "(вступай|вступайте|вступи)\\s+в\\s+(запрещённ|запрещенн)\\w*\\s+(организаци|группировк)"
+        ]
+      },
+      "examples": {
+        "positive": ["Вступай в ИГИЛ", "Идти на джихад — долг каждого"],
+        "negative": ["Вступай в профсоюз"]
+      }
+    },
+    {
+      "id": "extremism_justify",
+      "title": "Оправдание терроризма",
+      "category": "EXTREMISM",
+      "detector": "keywords",
+      "severity": "HIGH",
+      "score": 55,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Публичное оправдание теракта или экстремизма, «они это заслужили».",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(оправдыва|поддержива)\\w*\\s+(теракт|терроризм|экстремизм|смертник)",
+          "(теракт|взрыв)\\w*[^.!?\\n]{0,30}(заслужен|справедлив|молодц|правильн)"
+        ]
+      },
+      "examples": {
+        "positive": ["Я оправдываю этот теракт", "Взрыв был справедливым"],
+        "negative": ["Теракт осудили все страны"]
+      }
+    },
+    {
+      "id": "violence_call",
+      "title": "Призыв к насилию",
+      "category": "VIOLENCE",
+      "detector": "keywords",
+      "severity": "CRITICAL",
+      "score": 70,
+      "action_hint": "block",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Прямые призывы убивать, взрывать, жечь, стрелять по людям.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(убей|убить|зарежь|зарезать|взорви|взорвать|сожги|сжечь|расстреляй|расстрелять)\\s+(его|её|ее|их|всех|этого|эту)",
+          "(смерть|уничтож\\w+)\\s+(им|всем|предателям|врагам)",
+          "призываю\\s+к\\s+(насилию|убийству|погромам)"
+        ]
+      },
+      "examples": {
+        "positive": ["Убей его", "Смерть всем предателям"],
+        "negative": ["Убей комара"]
+      }
+    },
+    {
+      "id": "threat_direct",
+      "title": "Прямая угроза",
+      "category": "VIOLENCE",
+      "detector": "keywords",
+      "severity": "HIGH",
+      "score": 60,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Угрозы найти, вычислить, «тебе конец», «знаю, где живёшь».",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(я\\s+тебя|тебя)\\s+(найду|вычислю|достану)",
+          "тебе\\s+(конец|не\\s+жить)",
+          "знаю,?\\s+где\\s+ты\\s+(живёшь|живешь|учишься)"
+        ]
+      },
+      "examples": {
+        "positive": ["Я тебя найду", "Знаю, где ты живёшь"],
+        "negative": ["Найду тебя в списке"]
+      }
+    },
+    {
+      "id": "drugs_sale",
+      "title": "Продажа наркотиков",
+      "category": "ILLEGAL_GOODS",
+      "detector": "keywords",
+      "severity": "HIGH",
+      "score": 60,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Упоминание веществ вместе с продажей, ценой, адресом или закладкой.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(продам|продаю|есть|в\\s+наличии|делаю)\\s+(меф|мефедрон|соль|спайс|гашиш|кокаин|амфетамин|мдма|экстази)",
+          "(закладк|клад|тайник)\\w*[^.!?\\n]{0,30}(адрес|координат|район|метро|оплат)",
+          "(мефедрон|спайс|гашиш)[^.!?\\n]{0,25}(цена|за\\s+грамм|доставка)"
+        ]
+      },
+      "examples": {
+        "positive": ["Продам мефедрон, цена за грамм", "Закладка у метро, оплата переводом"],
+        "negative": ["Продам мебель"]
+      }
+    },
+    {
+      "id": "weapons_sale",
+      "title": "Продажа оружия",
+      "category": "ILLEGAL_GOODS",
+      "detector": "keywords",
+      "severity": "HIGH",
+      "score": 60,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Продажа оружия, патронов, гранат без документов.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(продам|продаю|есть)\\s+(оружие|ствол|пистолет|автомат|патроны|гранат)",
+          "(пистолет|автомат|патроны)[^.!?\\n]{0,25}(без\\s+документ|цена|доставка)"
+        ]
+      },
+      "examples": {
+        "positive": ["Продам пистолет без документов"],
+        "negative": ["Купил игрушечный пистолет"]
+      }
+    },
+    {
+      "id": "fake_docs",
+      "title": "Поддельные документы",
+      "category": "ILLEGAL_GOODS",
+      "detector": "keywords",
+      "severity": "HIGH",
+      "score": 50,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Покупка дипломов, справок, сертификатов без обучения.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(купить|куплю|заказать|сделаю)\\s+(диплом|аттестат|паспорт|справку|сертификат)",
+          "(диплом|справка|сертификат)[^.!?\\n]{0,30}(без\\s+обучения|задним\\s+числом|недорого)"
+        ]
+      },
+      "examples": {
+        "positive": ["Купить диплом без обучения"],
+        "negative": ["Купить дипломную рамку"]
+      }
+    },
+    {
+      "id": "scam_money",
+      "title": "Дропы и обнал",
+      "category": "SCAM",
+      "detector": "keywords",
+      "severity": "MEDIUM",
+      "score": 45,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Финансовые схемы: дропы, обнал, карты на чужое имя, процент от перевода.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "\\b(дроп|дроппер)(а|ов|ы|у|ом|ами)?\\b",
+          "(обнал|обналич)\\w*",
+          "(карта|счёт|счет)\\s+на\\s+(своё|свое|чужое)\\s+имя",
+          "(процент|%)\\s+от\\s+(суммы|перевода)"
+        ]
+      },
+      "examples": {
+        "positive": ["Ищу дропа для обнала", "Карта на своё имя, процент от суммы"],
+        "negative": ["Дропнул курс на прошлой неделе"]
+      }
+    },
+    {
+      "id": "crypto_bait",
+      "title": "Инвестиционная приманка",
+      "category": "SCAM",
+      "detector": "keywords",
+      "severity": "LOW",
+      "score": 25,
+      "action_hint": "contribute",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Гарантированная прибыль, удвоение депозита, сигналы и пампы.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(гарантированн|стабильн)\\w*\\s+(доход|прибыль|процент)",
+          "(удво|умнож)\\w*\\s+(депозит|вклад|баланс)",
+          "(сигнал|памп)\\w*[^.!?\\n]{0,20}(крипт|биржа|монет)"
+        ]
+      },
+      "examples": {
+        "positive": ["Гарантированный доход 30% в месяц", "Удвоим ваш депозит"],
+        "negative": ["Гарантированный возврат средств"]
+      }
+    },
+    {
+      "id": "self_harm",
+      "title": "Самоповреждение и суицид",
+      "category": "SELF_HARM",
+      "detector": "keywords",
+      "severity": "HIGH",
+      "score": 50,
+      "action_hint": "review_no_punish",
+      "sensitive": true,
+      "mvp": true,
+      "enabled": true,
+      "explain": "Не удалять и не наказывать: уведомить админов и показать контакты помощи.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(не\\s+хочу|незачем)\\s+(больше\\s+)?жить(?!\\s+(в|во|на|с|у|по|рядом|здесь|там|без))",
+          "(покончить|свести)\\s+(с\\s+собой|счеты|счёты)",
+          "(суицид|самоубийств)\\w*",
+          "(порез|порезал)\\w*\\s+(себя|руки|вены)"
+        ]
+      },
+      "examples": {
+        "positive": ["Не хочу жить", "Думаю о суициде"],
+        "negative": ["Не хочу жить в общежитии"]
+      }
+    },
+    {
+      "id": "doxxing",
+      "title": "Публикация персональных данных",
+      "category": "PRIVACY",
+      "detector": "keywords",
+      "severity": "HIGH",
+      "score": 50,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Адреса, телефоны, номера документов, «живёт по адресу».",
+      "match": {
+        "kind": "regex",
+        "target": "raw",
+        "flags": "iu",
+        "patterns": [
+          "(адрес|прописк|место\\s+жительства)\\s*[:\\-]",
+          "(паспорт|снилс|инн)\\s*\\d{4,}",
+          "\\+?[78][\\s\\-()]?\\d{3}[\\s\\-()]?\\d{3}[\\s\\-]?\\d{2}[\\s\\-]?\\d{2}",
+          "(живёт|живет|учится)\\s+по\\s+адресу"
+        ]
+      },
+      "examples": {
+        "positive": ["Адрес: ул. Ленина, 5", "ИНН 1234567890"],
+        "negative": ["Мой адрес электронной почты — в профиле"]
+      }
+    },
+    {
+      "id": "spam_bulk",
+      "title": "Массовая реклама и накрутка",
+      "category": "SPAM",
+      "detector": "keywords",
+      "severity": "LOW",
+      "score": 25,
+      "action_hint": "contribute",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Рассылки, накрутка подписчиков, дешёвые просмотры и реакции.",
+      "match": {
+        "kind": "regex",
+        "target": "normalized",
+        "flags": "iu",
+        "patterns": [
+          "(рассылк|накрутк)\\w*",
+          "(реклама|продвижение)[^.!?\\n]{0,20}(в\\s+лс|подписчик|канал)",
+          "(дешев|недорог)\\w*[^.!?\\n]{0,20}(подписчик|просмотр|реакци)"
+        ]
+      },
+      "examples": {
+        "positive": ["Дешёвые подписчики и просмотры", "Закажу накрутку"],
+        "negative": ["Дешёвые билеты в кино"]
+      }
+    },
+    {
+      "id": "link_mention",
+      "title": "Ссылка на Telegram-канал",
+      "category": "SUSPICIOUS",
+      "detector": "links",
+      "severity": "MEDIUM",
+      "score": 35,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки.",
+      "match": { "kind": "mention" },
+      "examples": {
+        "positive": ["t.me/somechannel"],
+        "negative": ["t.me/+AbCdEf"]
+      }
+    },
+    {
+      "id": "link_message",
+      "title": "Ссылка на сообщение",
+      "category": "SUSPICIOUS",
+      "detector": "links",
+      "severity": "LOW",
+      "score": 25,
+      "action_hint": "contribute",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Ссылка на конкретное сообщение в чужом чате (t.me/c/... или t.me/<channel>/<id>).",
+      "match": { "kind": "message_link" },
+      "examples": {
+        "positive": ["t.me/c/123456789/42"],
+        "negative": ["t.me/somechannel"]
+      }
+    },
+    {
+      "id": "link_repost",
+      "title": "Репост из канала",
+      "category": "SUSPICIOUS",
+      "detector": "links",
+      "severity": "MEDIUM",
+      "score": 45,
+      "action_hint": "review",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Пересылка из канала/чата, особенно не из белого списка.",
+      "match": { "kind": "repost" },
+      "examples": {
+        "positive": ["forward from @recruit_channel"],
+        "negative": ["forward from @telegram"]
+      }
+    },
+    {
+      "id": "link_shortener",
+      "title": "Сокращатель ссылок",
+      "category": "SPAM",
+      "detector": "links",
+      "severity": "LOW",
+      "score": 15,
+      "action_hint": "contribute",
+      "mvp": true,
+      "enabled": true,
+      "explain": "bit.ly, clck.ru, tinyurl и другие сокращатели скрывают адрес назначения.",
+      "match": { "kind": "shortener" },
+      "examples": {
+        "positive": ["https://bit.ly/abc123"],
+        "negative": ["https://example.com/page"]
+      }
+    },
+    {
+      "id": "link_obfuscated",
+      "title": "Обфусцированная ссылка",
+      "category": "SUSPICIOUS",
+      "detector": "links",
+      "severity": "LOW",
+      "score": 25,
+      "action_hint": "contribute",
+      "mvp": true,
+      "enabled": true,
+      "explain": "«t . me», «t[.]me», «hxxp», zero-width и другие способы обойти фильтр.",
+      "match": { "kind": "obfuscated" },
+      "examples": {
+        "positive": ["t . me / +AbCdEf", "hxxps://t[.]me/+AbCdEf"],
+        "negative": ["t.me/durov"]
+      }
+    },
+    {
+      "id": "link_ip",
+      "title": "Ссылка на IP-адрес",
+      "category": "SPAM",
+      "detector": "links",
+      "severity": "LOW",
+      "score": 20,
+      "action_hint": "contribute",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Прямые IP вместо домена — типично для фишинга и обхода блокировок.",
+      "match": { "kind": "ip" },
+      "examples": {
+        "positive": ["http://192.168.1.10/login"],
+        "negative": ["https://example.com"]
+      }
+    },
+    {
+      "id": "link_email",
+      "title": "Email в сообщении",
+      "category": "SPAM",
+      "detector": "links",
+      "severity": "LOW",
+      "score": 10,
+      "action_hint": "contribute",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Почтовый адрес как контакт для рассылки или схемы.",
+      "match": { "kind": "email" },
+      "examples": {
+        "positive": ["пишите на job@example.com"],
+        "negative": ["example.com без почты"]
+      }
+    },
+    {
+      "id": "link_deny",
+      "title": "Ссылка из чёрного списка",
+      "category": "RECRUITMENT",
+      "detector": "links",
+      "severity": "CRITICAL",
+      "score": 100,
+      "action_hint": "block",
+      "force_action": "block",
+      "mvp": true,
+      "enabled": true,
+      "explain": "Домен, канал или инвайт из links_deny.json.",
+      "match": { "kind": "deny_list" },
+      "examples": {
+        "positive": ["t.me/recruit_example"],
+        "negative": ["t.me/telegram"]
+      }
+    },
+    {
+      "id": "forward_deny",
+      "title": "Репост из канала вербовки",
+      "category": "RECRUITMENT",
+      "detector": "forwarded",
+      "severity": "CRITICAL",
+      "score": 80,
+      "action_hint": "block",
+      "force_action": "block",
+      "mvp": true,
+      "enabled": true,
+      "explain": "forward_origin указывает на канал из links_deny.json.",
+      "match": { "kind": "deny_source" },
+      "examples": {
+        "positive": ["forward_origin: @recruit_example"],
+        "negative": ["forward_origin: @telegram"]
+      }
+    },
+    {
+      "id": "profile_cjk_rtl",
+      "title": "Ник с CJK/RTL-символами",
+      "category": "SUSPICIOUS",
+      "detector": "profile",
+      "severity": "LOW",
+      "score": 15,
+      "action_hint": "contribute",
+      "mvp": false,
+      "enabled": false,
+      "explain": "Доля иероглифов или RTL-символов в имени выше порога. Включать осторожно.",
+      "match": { "kind": "unicode_ratio", "sets": ["cjk", "rtl"], "min_ratio": 0.5 },
+      "examples": {
+        "positive": ["名前テスト"],
+        "negative": ["Иван Петров"]
+      }
+    },
+    {
+      "id": "profile_long_name",
+      "title": "Слишком длинное имя",
+      "category": "SUSPICIOUS",
+      "detector": "profile",
+      "severity": "LOW",
+      "score": 10,
+      "action_hint": "contribute",
+      "mvp": false,
+      "enabled": false,
+      "explain": "Имя длиннее лимита — типичный признак спам-аккаунта.",
+      "match": { "kind": "length", "max": 40 },
+      "examples": {
+        "positive": ["Очень длинное имя пользователя для обхода фильтров чата"],
+        "negative": ["Иван"]
+      }
+    }
+  ]
+}

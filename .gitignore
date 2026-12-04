@@ -70,9 +70,13 @@ coverage.xml
 *.sqlite
 *.sqlite3
 *.log
-logs/
-data/
+/logs/
+/data/
 sessions/
+
+# Исходные данные анализа — это код, а не runtime
+!app/analysis/data/
+!app/analysis/data/**
 
 # ============================================================
 #  IDEs / editors
