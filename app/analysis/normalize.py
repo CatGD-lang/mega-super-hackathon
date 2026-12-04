@@ -49,6 +49,18 @@ CYRILLIC_TO_LATIN = str.maketrans(
         "т": "t",
         "у": "y",
         "х": "x",
+        "А": "A",
+        "В": "B",
+        "Е": "E",
+        "К": "K",
+        "М": "M",
+        "Н": "H",
+        "О": "O",
+        "Р": "P",
+        "С": "C",
+        "Т": "T",
+        "У": "Y",
+        "Х": "X",
     }
 )
 
@@ -118,8 +130,12 @@ def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
-def normalize_link_text(text: str) -> str:
-    """Раскрыть обфускацию ссылок; регистр и омоглифы приводятся к ASCII."""
+def normalize_link_text(text: str, *, casefold: bool = True) -> str:
+    """Раскрыть обфускацию ссылок; регистр и омоглифы приводятся к ASCII.
+
+    `casefold=False` нужен извлечению инвайтов: их hash чувствителен к
+    регистру, а домены и username всё равно нормализуются отдельно.
+    """
     if not text:
         return ""
     value = unicodedata.normalize("NFKC", text)
@@ -128,7 +144,9 @@ def normalize_link_text(text: str) -> str:
     value = BRACKET_DOT_RE.sub(".", value)
     value = SPACED_DOT_RE.sub(".", value)
     value = SPACED_SLASH_RE.sub("/", value)
-    return value.casefold().translate(CYRILLIC_TO_LATIN)
+    if casefold:
+        value = value.casefold()
+    return value.translate(CYRILLIC_TO_LATIN)
 
 
 def _looks_like_leet(token: str) -> bool:
