@@ -20,9 +20,14 @@
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
 ```
+
+Активировать окружение не обязательно. Все команды ниже можно
+запускать через `.venv` напрямую или через `run.cmd` / `run.ps1`.
+
+Важно: `py main.py` запускает **глобальный** Python и не видит `.venv` —
+именно поэтому появляется `ModuleNotFoundError: No module named 'aiosqlite'`.
 
 Создать локальный конфиг и вписать токен от [@BotFather](https://t.me/BotFather):
 
@@ -49,15 +54,23 @@ DATABASE_PATH = "data/bot.db"
 ## Проверка и запуск
 
 ```powershell
-python main.py --check   # конфиг, миграции, роутеры — без сети
-python main.py           # запуск polling
+.\.venv\Scripts\python.exe main.py --check   # конфиг, миграции, роутеры — без сети
+.\.venv\Scripts\python.exe main.py           # запуск polling
 ```
 
+Или короче:
+
+```powershell
+.\run.cmd --check
+.\run.cmd
+```
+
+`run.cmd` и `run.ps1` сами подставляют `.venv\Scripts\python.exe`.
 Остановка — `Ctrl+C`.
 
 ## Как протестировать в Telegram
 
-1. Запустить `python main.py`.
+1. Запустить `.\run.cmd` (или `.\.venv\Scripts\python.exe main.py`).
 2. Написать боту в личку `/start`.
 3. Добавить бота в тестовую группу и выдать **права администратора**.
 4. Бот напишет `chat_id` в группу. Также его показывает `/id`.
@@ -89,8 +102,8 @@ tests/                     тесты без Telegram
 ## Тесты
 
 ```powershell
-python -m pytest
-python -m ruff check .
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m ruff check .
 ```
 
 Бот в тестах не запускается: проверяются схема, репозитории, настройки,

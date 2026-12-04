@@ -39,6 +39,7 @@ bot/
   pyproject.toml              конфиг pytest + ruff
   .gitignore / .vscode/
   README.md                   установка, запуск, архитектура
+  run.cmd / run.ps1           запуск через локальный .venv
   ROADMAP.txt                 этот файл
   data/                       bot.db и рабочие файлы (в .gitignore)
   migrations/
@@ -176,7 +177,7 @@ bot/
 ЭТАП 5. Telegram-слой (aiogram 3.x). [КАРКАС ГОТОВ, ~1 ч]
   5.0 runnable skeleton: main.py polling + --check, /start /help /ping
       /id /health, membership add/remove, ContextMiddleware, error handler,
-      README с инструкцией запуска и проверки в Telegram
+      README и run.cmd/run.ps1 (запуск без активации venv)
   5.1 middlewares: logging (готово), throttle (не более N сообщений/сек)
   5.2 filters: chat.py (включён ли чат), roles.py (админ/белый список)
   5.3 handlers/moderation.py: message, caption, edited_message
