@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -41,10 +42,25 @@ def _load_config_module() -> ModuleType:
     return config
 
 
+def _describe_source(module: ModuleType) -> str:
+    """Путь и состояние файла на диске — чтобы отличить несохранённый буфер."""
+    path = Path(getattr(module, "__file__", "config.py"))
+    try:
+        stat = path.stat()
+    except OSError:
+        return str(path)
+    changed = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    return f"{path} (на диске: {stat.st_size} байт, изменён {changed})"
+
+
 def _read_token(module: ModuleType, env: Mapping[str, str]) -> str:
     token = str(getattr(module, "BOT_TOKEN", "") or env.get("BOT_TOKEN", "")).strip()
     if not token:
-        raise ConfigError("BOT_TOKEN не задан ни в config.py, ни в окружении")
+        raise ConfigError(
+            f"BOT_TOKEN пуст в {_describe_source(module)} и в окружении. "
+            "Если токен уже вставлен в VS Code — нажми Ctrl+S, "
+            "файл на диске ещё не обновлён"
+        )
     if ":" not in token or any(char.isspace() for char in token):
         raise ConfigError("BOT_TOKEN имеет неверный формат")
     return token
