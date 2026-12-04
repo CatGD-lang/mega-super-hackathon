@@ -87,7 +87,8 @@ bot/
     texts/
       ru.py                   все строки интерфейса в одном месте
     utils/
-      logging.py              настройка logging
+      logging.py              настройка logging, ротация файла
+      settings.py             загрузка config.py + fallback на env
       time.py                 UTC + локальное время для отчётов
   tests/
     conftest.py               фикстуры: tmp-БД, фейковое сообщение
@@ -125,11 +126,12 @@ bot/
   0.3 requirements, pyproject, .vscode/settings.json, smoke-тесты
   DoD: pytest зелёный, ruff чистый, секреты не в git.
 
-ЭТАП 1. Каркас приложения. [~1.5 ч]
+ЭТАП 1. Каркас приложения. [ГОТОВО ~1.5 ч]
   1.1 структура пакетов app/, пустые __init__.py, main.py-заглушка
   1.2 utils/logging.py: формат, уровни, лог в консоль и data/bot.log
-  1.3 config.py: валидация BOT_TOKEN/ALLOWED_CHAT_IDS, fallback на os.getenv
-  1.4 app/bot.py: create_bot(), create_dispatcher(), подключение роутеров
+  1.3 utils/settings.py: загрузка config.py, fallback на env, валидация
+      BOT_TOKEN / ALLOWED_CHAT_IDS / LOG_LEVEL / LOG_FILE
+  1.4 app/bot.py: create_bot(), create_dispatcher(), без запуска polling
   DoD: `python -m compileall app main.py` без ошибок, импорт не падает.
 
 ЭТАП 2. База данных. [~2 ч]
