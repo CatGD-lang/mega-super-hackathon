@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "updated": "2026-12-04",
+  "description": "Каналы и домены, которым можно доверять при проверке ссылок и репостов.",
+  "domains": [
+    "example.com"
+  ],
+  "channels": [
+    "durov",
+    "telegram"
+  ],
+  "invites": []
+}

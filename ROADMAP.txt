@@ -146,19 +146,16 @@ bot/
   2.4 репозитории Whitelist / Warning (TTL, revoke, purge) / Event + индексы
   DoD: тесты на tmp-БД проходят, повторная инициализация идемпотентна.
 
-ЭТАП 3. Ядро анализа (ключевой этап, тема №2 подключается сюда). [3.1-3.2 готово, ~3 ч]
+ЭТАП 3. Ядро анализа (ключевой этап, тема №2 подключается сюда). [3.1-3.4, 3.8 готово, ~2 ч]
   3.1 base.py: Category, Severity, Finding, Verdict, Protocol Detector  [готово]
   3.2 normalize.py: NFKC, lower, zero-width, омоглифы RU/EN, leet, повторы  [готово]
-  3.3 извлечение и нормализация ссылок: t.me/+hash, joinchat, tg://,
-      сокращатели, "t . me", "[.]", hxxp, punycode
-  3.4 keywords.py: загрузка rules.json (спецификация docs/RULES.md),
-      регэкспы, веса, категории, опции strict/loose, ignore_case/symbols/emoji,
-      invert
-  3.5 links.py: подтипы (invite/mention/message_link/repost/url/email/ip),
-      allow/deny-списки с точным совпадением, эвристики сокращателей
-  3.6 forwarded.py + mentions.py: источник пересылки, @каналы
-  3.7 manager.py: параллельный запуск, таймауты, агрегация, пороги
-  3.8 registry.py: сборка детекторов из конфига (вкл/выкл, веса)
+  3.3 links.py: извлечение ссылок (invite/mention/message_link/url/email/ip),
+      allow/deny-списки, эвристики сокращателей, обфускация  [готово]
+  3.4 keywords.py: загрузка rules.json, регэкспы, веса, категории  [готово]
+  3.5 rules.py: JSON loader + валидация (score/severity, flags, дубли)  [готово]
+  3.6 registry.py: сборка детекторов из конфига (вкл/выкл)  [готово]
+  3.7 forwarded.py + mentions.py: источник пересылки, @каналы
+  3.8 manager.py: параллельный запуск, таймауты, агрегация, пороги
   3.9 classifier.py: HTTP-адаптер темы №2 (URL, timeout 1.5 c, fallback)
   3.10 detectors/profile.py (опц.): ник/юзернейм, CJK/RTL, длина
   DoD: на корпусе из 30+ примеров каждый детектор даёт ожидаемый вердикт.
