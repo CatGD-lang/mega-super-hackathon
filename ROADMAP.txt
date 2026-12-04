@@ -132,7 +132,8 @@ bot/
   DoD: `python -m compileall app main.py` без ошибок, импорт не падает.
 
 ЭТАП 2. База данных. [~2 ч]
-  2.1 migrations/001_init.sql: chats, whitelist, strikes, events, settings
+  2.1 migrations/001_init.sql: chats, chat_filters, whitelist, warnings,
+      events, settings (+ log_channel_id, warnings.expires_at)
   2.2 db/database.py: connect(), init_db(), row_factory, WAL, busy_timeout
   2.3 db/repositories.py: CRUD чатов и настроек
   2.4 репозитории whitelist / strikes / events + индексы
@@ -143,21 +144,26 @@ bot/
   3.2 normalize.py: NFKC, lower, zero-width, омоглифы RU/EN, leet, повторы
   3.3 извлечение и нормализация ссылок: t.me/+hash, joinchat, tg://,
       сокращатели, "t . me", "[.]", hxxp, punycode
-  3.4 keywords.py: загрузка keywords_ru.json, регэкспы, веса, категории
-  3.5 links.py: allow/deny-списки, эвристики инвайтов и сокращателей
+  3.4 keywords.py: загрузка keywords_ru.json, регэкспы, веса, категории,
+      опции strict/loose, ignore_case/symbols/emoji, invert
+  3.5 links.py: подтипы (invite/mention/message_link/repost/url/email/ip),
+      allow/deny-списки с точным совпадением, эвристики сокращателей
   3.6 forwarded.py + mentions.py: источник пересылки, @каналы
   3.7 manager.py: параллельный запуск, таймауты, агрегация, пороги
   3.8 registry.py: сборка детекторов из конфига (вкл/выкл, веса)
   3.9 classifier.py: HTTP-адаптер темы №2 (URL, timeout 1.5 c, fallback)
+  3.10 detectors/profile.py (опц.): ник/юзернейм, CJK/RTL, длина
   DoD: на корпусе из 30+ примеров каждый детектор даёт ожидаемый вердикт.
 
 ЭТАП 4. Сервис модерации. [~3 ч]
   4.1 moderation.py: pipeline collect -> analyze -> decide -> act
   4.2 actions.py: delete_message, предупреждение, notify_admins
-  4.3 strikes.py: 1-е нарушение — удалить+варн, 2-е — мут 1 ч,
-      3-е — мут 24 ч, 4-е — бан (пороги в настройках чата)
+  4.3 strikes.py: матрица наказаний none/kick/mute/ban, лимит варнов,
+      TTL варна, срок бана, шаблоны (%username%, %bantime%)
   4.4 review.py: режим ручной проверки, event_id, TTL решения
   4.5 дедупликация: hash(chat,user,normalized_text) + TTL-кеш
+  4.6 cooldown уведомлений + авто-удаление сообщений бота
+  4.7 политики edit_policy и first_message_action
   DoD: сервис тестируется на фейках без Telegram, все ветки покрыты.
 
 ЭТАП 5. Telegram-слой (aiogram 3.x). [~3 ч]
@@ -165,8 +171,9 @@ bot/
   5.2 filters: chat.py (включён ли чат), roles.py (админ/белый список)
   5.3 handlers/moderation.py: message, caption, edited_message
   5.4 handlers/commands.py: /start /help /stats /settings /mode /threshold
-  5.5 handlers/admin.py: кнопки «Оставить / Удалить / Мут / Бан / В белый
-      список», callback_data с event_id, проверка прав
+      /check /wl /lastlog /diag
+  5.5 handlers/admin.py: кнопки «Оставить / Не наказывать / Удалить / Kick /
+      Мут / Бан / В белый список», callback_data с event_id, проверка прав
   5.6 handlers/membership.py: my_chat_member, проверка прав бота
   5.7 texts/ru.py: все строки, без хардкода в хендлерах
   5.8 Dispatcher: error handler, graceful shutdown
@@ -177,7 +184,8 @@ bot/
   6.2 табличные тесты детекторов (позитив/негатив, обфускация)
   6.3 тесты агрегатора: конфликты, пороги, таймауты детекторов
   6.4 тесты репозиториев и страйков
-  6.5 интеграционные тесты сервиса модерации (сценарии 1-4)
+  6.5 интеграционные тесты сервиса модерации (сценарии 1-4, TTL варнов,
+      edit-policy, cooldown уведомлений)
   6.6 корпус 60-100 сообщений с разметкой -> precision/recall, отчёт
   6.7 ruff check + ruff format --check + `python -m compileall`
   DoD: всё зелёное, ложных срабатываний на «безопасном» корпусе < 5%.
@@ -274,4 +282,17 @@ R8. Обход фильтров (zero-width, омоглифы, "t . me").
   - Секреты не в индексе git (git check-ignore config.py -> ok).
   - README позволяет поднять бота с нуля.
   - Демо-сценарий воспроизводится без ручных правок кода.
+
+9. РЕФЕРЕНС CHATKEEPER: ЧТО ЗАИМСТВУЕМ
+----------------------------------------------------------------
+Подробный разбор: docs/REFERENCE_CHATKEEPER.md.
+В MVP: матрица наказаний none/kick/mute/ban, варны с TTL, шаблоны
+сообщений, опции детекторов (strict/loose, ignore symbol/emoji, invert),
+подтипы ссылок, точный whitelist каналов, защита от редактирования,
+анти-спам уведомлений, /check (объяснение вердикта), журнал в канал,
+JSON-правила с импортом/экспортом, иммунитет админов/whitelist.
+После MVP: rules-engine с триггерами, Face-контроль (ник/юзернейм),
+временные окна фильтров, лимиты контента, /purge*, /un.
+Не берём: медиа-фильтры, экономику/репутацию, кабинет, сетки чатов,
+формы, розыгрыши, визуальный конструктор триггеров.
 ================================================================
