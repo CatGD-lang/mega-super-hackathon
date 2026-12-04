@@ -14,6 +14,7 @@ from types import ModuleType
 
 LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 DEFAULT_LOG_FILE = Path("data/bot.log")
+DEFAULT_DB_PATH = Path("data/bot.db")
 
 
 class ConfigError(ValueError):
@@ -26,6 +27,7 @@ class Settings:
     allowed_chat_ids: tuple[int, ...]
     log_level: str = "INFO"
     log_file: Path = DEFAULT_LOG_FILE
+    database_path: Path = DEFAULT_DB_PATH
 
 
 def _load_config_module() -> ModuleType:
@@ -92,6 +94,11 @@ def _read_log_file(module: ModuleType, env: Mapping[str, str]) -> Path:
     return Path(raw)
 
 
+def _read_database_path(module: ModuleType, env: Mapping[str, str]) -> Path:
+    raw = getattr(module, "DATABASE_PATH", None) or env.get("DATABASE_PATH") or DEFAULT_DB_PATH
+    return Path(raw)
+
+
 def load_settings(
     config_module: ModuleType | None = None,
     env: Mapping[str, str] | None = None,
@@ -104,4 +111,5 @@ def load_settings(
         allowed_chat_ids=_read_chat_ids(module, values),
         log_level=_read_log_level(module, values),
         log_file=_read_log_file(module, values),
+        database_path=_read_database_path(module, values),
     )

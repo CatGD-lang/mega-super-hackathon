@@ -16,6 +16,7 @@ def make_config(**overrides: object) -> SimpleNamespace:
         "ALLOWED_CHAT_IDS": [],
         "LOG_LEVEL": "INFO",
         "LOG_FILE": "data/test.log",
+        "DATABASE_PATH": "data/test.db",
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -27,6 +28,7 @@ def test_settings_from_config() -> None:
     assert settings.allowed_chat_ids == (-1001, 42)
     assert settings.log_level == "INFO"
     assert settings.log_file == Path("data/test.log")
+    assert settings.database_path == Path("data/test.db")
 
 
 def test_environment_is_fallback_when_config_is_empty() -> None:
@@ -38,6 +40,11 @@ def test_environment_is_fallback_when_config_is_empty() -> None:
     assert settings.bot_token == "999:env-token"
     assert settings.allowed_chat_ids == (1, -1002, 3)
     assert settings.log_level == "DEBUG"
+
+
+def test_database_path_from_environment() -> None:
+    settings = load_settings(make_config(DATABASE_PATH=""), env={"DATABASE_PATH": "tmp/bot.db"})
+    assert settings.database_path == Path("tmp/bot.db")
 
 
 def test_config_wins_over_environment() -> None:

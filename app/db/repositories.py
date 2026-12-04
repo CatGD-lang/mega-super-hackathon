@@ -473,3 +473,26 @@ class SettingsRepository:
 
 def _limit(value: int) -> int:
     return max(1, min(int(value), 500))
+
+
+@dataclass(frozen=True, slots=True)
+class Repositories:
+    """Набор репозиториев на одном соединении, для инъекции в хендлеры."""
+
+    chats: ChatRepository
+    filters: FilterRepository
+    whitelist: WhitelistRepository
+    warnings: WarningRepository
+    events: EventRepository
+    settings: SettingsRepository
+
+    @classmethod
+    def from_connection(cls, conn: aiosqlite.Connection) -> Repositories:
+        return cls(
+            chats=ChatRepository(conn),
+            filters=FilterRepository(conn),
+            whitelist=WhitelistRepository(conn),
+            warnings=WarningRepository(conn),
+            events=EventRepository(conn),
+            settings=SettingsRepository(conn),
+        )

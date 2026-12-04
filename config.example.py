@@ -19,5 +19,9 @@ LOG_LEVEL: str = "INFO"
 # Файл лога. Папка создаётся автоматически.
 LOG_FILE: str = "data/bot.log"
 
+# Файл SQLite. Папка создаётся автоматически.
+DATABASE_PATH: str = "data/bot.db"
+
 # Любое из полей можно не заполнять и задать переменной окружения:
-# BOT_TOKEN, ALLOWED_CHAT_IDS (через запятую), LOG_LEVEL, LOG_FILE.
+# BOT_TOKEN, ALLOWED_CHAT_IDS (через запятую), LOG_LEVEL, LOG_FILE,
+# DATABASE_PATH.

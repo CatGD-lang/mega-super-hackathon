@@ -47,7 +47,8 @@ bot/
     __init__.py
     bot.py                    фабрика Bot + Dispatcher, роутеры
     handlers/
-      commands.py             /start /help /stats /settings
+      commands.py             /start /help /ping /id /health
+      errors.py               глобальный error handler
       moderation.py           message, edited_message, caption
       admin.py                inline-кнопки, callback-и
       membership.py           bot added/removed, права
@@ -172,8 +173,11 @@ bot/
   4.7 политики edit_policy и first_message_action
   DoD: сервис тестируется на фейках без Telegram, все ветки покрыты.
 
-ЭТАП 5. Telegram-слой (aiogram 3.x). [~3 ч]
-  5.1 middlewares: logging, throttle (не более N сообщений/сек)
+ЭТАП 5. Telegram-слой (aiogram 3.x). [КАРКАС ГОТОВ, ~1 ч]
+  5.0 runnable skeleton: main.py polling + --check, /start /help /ping
+      /id /health, membership add/remove, ContextMiddleware, error handler,
+      README с инструкцией запуска и проверки в Telegram
+  5.1 middlewares: logging (готово), throttle (не более N сообщений/сек)
   5.2 filters: chat.py (включён ли чат), roles.py (админ/белый список)
   5.3 handlers/moderation.py: message, caption, edited_message
   5.4 handlers/commands.py: /start /help /stats /settings /mode /threshold

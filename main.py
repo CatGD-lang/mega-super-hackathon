@@ -1,23 +1,76 @@
-"""Точка входа.
+"""Точка входа: проверка конфигурации или запуск polling.
 
-Запуск бота выполняет пользователь вручную. На этапе каркаса запуск
-намеренно отключён, чтобы случайный `python main.py` не поднял polling.
+Запуск выполняет пользователь вручную:
+    python main.py --check   # проверка конфига и БД без сети
+    python main.py           # polling
 """
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import logging
 import sys
+from collections.abc import Sequence
 
 from app import __version__
+from app.bot import App, build_app
+from app.utils.logging import setup_logging
+from app.utils.settings import ConfigError, Settings, load_settings
+
+logger = logging.getLogger(__name__)
 
 
-def main() -> int:
-    """Заглушка до этапа 1.4 (фабрика Bot и Dispatcher)."""
-    print(
-        f"app {__version__}: каркас собран, запуск бота ещё не реализован.",
-        file=sys.stderr,
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Бот модерации Telegram")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="проверить конфиг и БД, не подключаясь к Telegram",
     )
-    return 2
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return parser.parse_args(argv)
+
+
+def print_check_report(settings: Settings, app: App) -> None:
+    print(f"app: {__version__}")
+    print(f"database: {settings.database_path.resolve()}")
+    print(f"log: {settings.log_file.resolve()}")
+    print(f"allowed_chat_ids: {len(settings.allowed_chat_ids)}")
+    print(f"routers: {len(app.dispatcher.sub_routers)}")
+    print("config: ok")
+
+
+async def run(check: bool) -> int:
+    settings = load_settings()
+    setup_logging(settings.log_level, settings.log_file)
+    logger.info("запуск app %s", __version__)
+    logger.info("разрешённых чатов: %d", len(settings.allowed_chat_ids))
+
+    app = await build_app(settings)
+    try:
+        if check:
+            print_check_report(settings, app)
+            return 0
+
+        allowed_updates = app.dispatcher.resolve_used_update_types()
+        logger.info("polling запущен, updates: %s", ", ".join(allowed_updates))
+        await app.dispatcher.start_polling(app.bot, allowed_updates=allowed_updates)
+        return 0
+    finally:
+        await app.close()
+        logger.info("остановлено")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        return asyncio.run(run(args.check))
+    except ConfigError as exc:
+        print(f"Ошибка конфигурации: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 0
 
 
 if __name__ == "__main__":
