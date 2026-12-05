@@ -36,8 +36,7 @@ def _load_config_module() -> ModuleType:
         import config  # noqa: PLC0415 - локальный файл, может отсутствовать
     except ImportError as exc:
         raise ConfigError(
-            "не найден config.py: скопируй config.example.py в config.py "
-            "и заполни BOT_TOKEN"
+            "не найден config.py: скопируй config.example.py в config.py и заполни BOT_TOKEN"
         ) from exc
     return config
 

@@ -30,7 +30,7 @@
 | 2 | Варны с TTL и лимитом | N варнов → бан, срок хранения варна | `warnings.expires_at`, `max_warnings`, срок бана на чат | БД, `strikes.py` |
 | 3 | Шаблоны текстов | `%username%`, `%bantime%`, `%total_warning_count%` | те же плейсхолдеры в `texts/ru.py` | `texts/`, `actions.py` |
 | 4 | Модификаторы условий | не учитывать регистр/символы/emoji, инверсия, строгий/нестрогий режим | опции детектора: `ignore_case`, `ignore_symbols`, `ignore_emoji`, `invert`, `strict` | `analysis/normalize.py`, `detectors/keywords.py` |
-| 5 | Подтипы ссылок | отдельно любые ссылки, Telegram, email, IP | `LinkKind`: invite / mention / message_link / repost / url / email / ip | `detectors/links.py` |
+| 5 | Подтипы ссылок | отдельно любые ссылки, Telegram, email, IP | `LinkKind`: invite / mention / message_link / repost / url / email / ip | `detectors/links_detector.py` |
 | 6 | Точный белый список каналов | `@name` ≠ `@name2`, отдельно для репостов и ссылок | точное сравнение username, allowlist домены + каналы | `data/links_allow.json` |
 | 7 | Защита от редактирования | удалять edited media, «грейс» N минут / N сообщений | повторный анализ `edited_message`, политика `edit_policy` | `handlers/moderation.py`, `services/moderation.py` |
 | 8 | Анти-спам предупреждений | не слать варны подряд, интервал, авто-удаление своих сообщений | cooldown на уведомления + `auto_delete_after` | `actions.py` |

@@ -30,7 +30,7 @@ async def test_factories_create_objects_without_network(db: aiosqlite.Connection
         assert bot.token == FAKE_TOKEN
         dispatcher = create_dispatcher(db, settings)
         assert isinstance(dispatcher, Dispatcher)
-        assert len(dispatcher.sub_routers) == 2
+        assert len(dispatcher.sub_routers) == 3
     finally:
         await bot.session.close()
 
@@ -42,6 +42,6 @@ async def test_build_app_runs_migrations(tmp_path) -> None:
         async with app.conn.execute("SELECT COUNT(*) FROM schema_migrations") as cur:
             row = await cur.fetchone()
         assert row[0] == 1
-        assert len(app.dispatcher.sub_routers) == 2
+        assert len(app.dispatcher.sub_routers) == 3
     finally:
         await app.close()

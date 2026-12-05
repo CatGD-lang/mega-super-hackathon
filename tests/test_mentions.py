@@ -48,9 +48,7 @@ def test_mention_deny_via_entity() -> None:
 def test_mention_allow() -> None:
     detector = MentionsDetector(MENTIONS_RULES)
     links = LinkExtraction(
-        links=(
-            Link(kind=LinkKind.MENTION, normalized="t.me/durov", username="durov"),
-        ),
+        links=(Link(kind=LinkKind.MENTION, normalized="t.me/durov", username="durov"),),
         obfuscated=False,
     )
     content = AnalysisInput(text="@durov", links=links)

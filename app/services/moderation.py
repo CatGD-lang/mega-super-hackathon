@@ -1,0 +1,443 @@
+"""Сервис модерации: собрать -> оценить -> решить -> применить.
+
+Сервис не зависит от Telegram. Он получает уже собранное сообщение,
+прогоняет его через ядро анализа, выбирает действие по режиму чата и
+матрице наказаний, пишет событие в БД и возвращает план действий.
+Применяет план исполнитель (``ActionExecutor``), поэтому конвейер
+тестируется на фейках.
+
+Режимы чата (``chats.mode``):
+
+- ``off`` — бот ничего не делает;
+- ``review`` — спорные сообщения уходят админам, бот сам не удаляет и не
+  наказывает; исключение — ``force_action: block`` из чёрного списка;
+- ``auto`` — ``review`` удаляется и уходит админам без страйка, ``block``
+  удаляется и наказывается по матрице.
+
+``review_no_punish`` (самоповреждение) никогда не удаляется и не
+наказывается: админы получают уведомление, а в чат уходит текст помощи.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+
+from app.analysis.base import Verdict, VerdictAction, aggregate
+from app.analysis.manager import AnalysisContext, AnalysisManager
+from app.analysis.normalize import normalize_text
+from app.db.repositories import Chat, Repositories
+from app.services.actions import (
+    ActionExecutor,
+    ActionKind,
+    ModerationAction,
+    action_label,
+    apply_actions,
+)
+from app.services.cooldown import Cooldown
+from app.services.dedup import DedupCache
+from app.services.review import ReviewQueue
+from app.services.strikes import (
+    DEFAULT_WARN_TTL,
+    Punishment,
+    StrikeDecision,
+    StrikePolicy,
+    format_duration,
+    render_template,
+)
+from app.texts import ru
+
+
+@dataclass(frozen=True, slots=True)
+class ModerationRequest:
+    """Сообщение, уже собранное из update Telegram-слоем."""
+
+    chat_id: int
+    message_id: int | None = None
+    user_id: int | None = None
+    text: str = ""
+    normalized: str = ""
+    urls: tuple[str, ...] = ()
+    forwarded: dict | None = None
+    entities: tuple[dict, ...] = ()
+    forward_from: str | None = None
+    author_name: str | None = None
+    username: str | None = None
+    is_first_message: bool = False
+    is_edit: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ModerationOutcome:
+    """Результат обработки: вердикт, план действий и запись в БД."""
+
+    verdict: Verdict | None = None
+    actions: tuple[ModerationAction, ...] = ()
+    punishment: Punishment = Punishment.NONE
+    event_id: int | None = None
+    review_event_id: int | None = None
+    skipped: str | None = None
+
+    @property
+    def triggered(self) -> bool:
+        return self.verdict is not None and self.verdict.triggered
+
+
+class ModerationService:
+    """Оркестратор модерации одного сообщения."""
+
+    def __init__(
+        self,
+        manager: AnalysisManager,
+        repos: Repositories,
+        *,
+        executor: ActionExecutor | None = None,
+        dedup: DedupCache | None = None,
+        review: ReviewQueue | None = None,
+        notify_cooldown: Cooldown | None = None,
+        warn_ttl: int = DEFAULT_WARN_TTL,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.manager = manager
+        self.repos = repos
+        self.executor = executor
+        self.dedup = dedup if dedup is not None else DedupCache()
+        self.review = review if review is not None else ReviewQueue(clock=clock)
+        self.notify_cooldown = notify_cooldown
+        self.warn_ttl = warn_ttl
+        self.clock = clock
+
+    async def handle(
+        self,
+        request: ModerationRequest,
+        *,
+        chat: Chat | None = None,
+    ) -> ModerationOutcome:
+        """Обработать одно сообщение и вернуть план действий."""
+        if chat is None:
+            chat = await self.repos.chats.get_or_create(request.chat_id)
+
+        if not chat.enabled:
+            return ModerationOutcome(skipped="chat_disabled")
+        if chat.mode == "off":
+            return ModerationOutcome(skipped="mode_off")
+        if request.is_edit and chat.edit_policy == "ignore":
+            return ModerationOutcome(skipped="edit_ignored")
+        if request.user_id is not None and await self.repos.whitelist.is_whitelisted(
+            chat.chat_id, request.user_id
+        ):
+            return ModerationOutcome(skipped="whitelisted")
+
+        normalized = request.normalized or normalize_text(request.text)
+        if not request.is_edit and self.dedup.is_duplicate(
+            chat.chat_id, request.user_id, normalized
+        ):
+            return ModerationOutcome(skipped="duplicate")
+
+        verdict = await self.manager.analyze(
+            AnalysisContext(
+                text=request.text,
+                urls=request.urls,
+                forwarded=request.forwarded,
+                entities=request.entities,
+                forward_from=request.forward_from,
+                author_name=request.author_name,
+                normalized=normalized,
+            )
+        )
+        # Пороги задаются чатом, а ядро анализа считает по умолчанию.
+        verdict = aggregate(
+            verdict.findings,
+            review_threshold=chat.review_threshold,
+            block_threshold=chat.block_threshold,
+        )
+        verdict = self._apply_first_message_policy(chat, request, verdict)
+
+        policy = StrikePolicy.from_chat(chat, warn_ttl=self.warn_ttl)
+        active_warnings = 0
+        if request.user_id is not None:
+            active_warnings = await self.repos.warnings.count_active(
+                chat.chat_id,
+                request.user_id,
+                now=int(self.clock()),
+            )
+        decision = policy.decide(verdict, active_warnings)
+
+        actions: list[ModerationAction] = []
+        if request.is_edit and chat.edit_policy == "delete" and request.message_id is not None:
+            self._add_delete(actions, request)
+
+        if verdict.no_punish:
+            return await self._handle_help(chat, request, verdict, actions)
+
+        if verdict.action is VerdictAction.ALLOW:
+            await self._apply(actions)
+            return ModerationOutcome(verdict=verdict, actions=tuple(actions))
+
+        # В ручном режиме бот не наказывает сам, кроме force_action.
+        if chat.mode == "review" and not verdict.forced:
+            notify = self._notify(request, chat, self._review_text(request, verdict))
+            if notify is not None:
+                actions.append(notify)
+            event_id = await self._record(chat, request, verdict, actions)
+            self.review.add(
+                event_id,
+                chat_id=chat.chat_id,
+                message_id=request.message_id,
+                user_id=request.user_id,
+                score=verdict.score,
+            )
+            await self._apply(actions)
+            return ModerationOutcome(
+                verdict=verdict,
+                actions=tuple(actions),
+                event_id=event_id,
+                review_event_id=event_id,
+            )
+
+        if request.message_id is not None:
+            self._add_delete(actions, request)
+
+        if decision.punishment is not Punishment.NONE:
+            actions.append(self._strike_action(request, decision))
+            if request.user_id is not None:
+                await self.repos.warnings.add(
+                    chat.chat_id,
+                    request.user_id,
+                    rule_id=self._top_rule(verdict),
+                    reason=decision.reason,
+                    ttl_seconds=self.warn_ttl,
+                    now=int(self.clock()),
+                )
+
+        if decision.punishment is Punishment.NONE:
+            notify_text = self._review_text(request, verdict)
+        else:
+            notify_text = self._strike_text(request, verdict, decision, policy)
+        notify = self._notify(request, chat, notify_text)
+        if notify is not None:
+            actions.append(notify)
+
+        event_id = await self._record(chat, request, verdict, actions)
+        await self._apply(actions)
+        return ModerationOutcome(
+            verdict=verdict,
+            actions=tuple(actions),
+            punishment=decision.punishment,
+            event_id=event_id,
+        )
+
+    async def preview(self, text: str, *, chat: Chat) -> Verdict:
+        """Вердикт по тексту без действий, записи в БД и страйков.
+
+        Нужен для команды ``/check``: админ видит, как сработают правила
+        с порогами именно этого чата, но сообщение никуда не уходит.
+        """
+        verdict = await self.manager.analyze(AnalysisContext(text=text))
+        return aggregate(
+            verdict.findings,
+            review_threshold=chat.review_threshold,
+            block_threshold=chat.block_threshold,
+        )
+
+    # --- ветки ---------------------------------------------------------
+
+    async def _handle_help(
+        self,
+        chat: Chat,
+        request: ModerationRequest,
+        verdict: Verdict,
+        actions: list[ModerationAction],
+    ) -> ModerationOutcome:
+        """``review_no_punish``: уведомить админов и показать помощь."""
+        # Самоповреждение не удаляем даже при edit_policy=delete.
+        actions[:] = [action for action in actions if action.kind is not ActionKind.DELETE]
+        notify = render_template(
+            ru.SELF_HARM_NOTIFY,
+            chat_id=chat.chat_id,
+            user_id=request.user_id,
+            message_id=request.message_id,
+        )
+        actions.append(
+            ModerationAction(
+                kind=ActionKind.NOTIFY_ADMINS,
+                chat_id=chat.chat_id,
+                user_id=request.user_id,
+                message_id=request.message_id,
+                text=notify,
+                log_channel_id=chat.log_channel_id,
+            )
+        )
+        actions.append(
+            ModerationAction(
+                kind=ActionKind.SEND_HELP,
+                chat_id=chat.chat_id,
+                user_id=request.user_id,
+                message_id=request.message_id,
+                text=ru.SELF_HARM_HELP,
+            )
+        )
+        event_id = await self._record(chat, request, verdict, actions)
+        await self._apply(actions)
+        return ModerationOutcome(
+            verdict=verdict,
+            actions=tuple(actions),
+            event_id=event_id,
+        )
+
+    def _apply_first_message_policy(
+        self,
+        chat: Chat,
+        request: ModerationRequest,
+        verdict: Verdict,
+    ) -> Verdict:
+        """Политика первого сообщения применяется только к чистым сообщениям."""
+        if not request.is_first_message or verdict.action is not VerdictAction.ALLOW:
+            return verdict
+        if chat.first_message_action == "review":
+            return replace(verdict, action=VerdictAction.REVIEW)
+        if chat.first_message_action == "block":
+            return replace(verdict, action=VerdictAction.BLOCK)
+        return verdict
+
+    # --- действия ------------------------------------------------------
+
+    @staticmethod
+    def _delete(request: ModerationRequest) -> ModerationAction:
+        assert request.message_id is not None
+        return ModerationAction(
+            kind=ActionKind.DELETE,
+            chat_id=request.chat_id,
+            message_id=request.message_id,
+            user_id=request.user_id,
+        )
+
+    def _notify(
+        self,
+        request: ModerationRequest,
+        chat: Chat,
+        text: str,
+    ) -> ModerationAction | None:
+        """Уведомление админам; None, если сработал cooldown."""
+        if self.notify_cooldown is not None and not self.notify_cooldown.allow(
+            (chat.chat_id, request.user_id)
+        ):
+            return None
+        return ModerationAction(
+            kind=ActionKind.NOTIFY_ADMINS,
+            chat_id=chat.chat_id,
+            user_id=request.user_id,
+            message_id=request.message_id,
+            text=text,
+            log_channel_id=chat.log_channel_id,
+        )
+
+    @staticmethod
+    def _strike_action(request: ModerationRequest, decision: StrikeDecision) -> ModerationAction:
+        return ModerationAction(
+            kind=ActionKind(decision.punishment.value),
+            chat_id=request.chat_id,
+            user_id=request.user_id,
+            message_id=request.message_id,
+            duration=decision.duration,
+        )
+
+    @staticmethod
+    def _add_delete(
+        actions: list[ModerationAction],
+        request: ModerationRequest,
+    ) -> None:
+        """Добавить удаление, не дублируя его (edit_policy + block)."""
+        if any(action.kind is ActionKind.DELETE for action in actions):
+            return
+        actions.append(ModerationService._delete(request))
+
+    # --- тексты --------------------------------------------------------
+
+    @staticmethod
+    def _username(request: ModerationRequest) -> str:
+        if request.username:
+            return f"@{request.username}"
+        return str(request.user_id) if request.user_id is not None else "пользователь"
+
+    @staticmethod
+    def _top_rule(verdict: Verdict) -> str | None:
+        top = verdict.top_finding
+        return top.rule_id if top else None
+
+    @staticmethod
+    def _rules(verdict: Verdict) -> str:
+        return ", ".join(finding.rule_id for finding in verdict.findings) or "нет"
+
+    def _review_text(self, request: ModerationRequest, verdict: Verdict) -> str:
+        return render_template(
+            ru.REVIEW_NOTIFY,
+            chat_id=request.chat_id,
+            message_id=request.message_id,
+            user_id=request.user_id,
+            score=verdict.score,
+            rules=self._rules(verdict),
+        )
+
+    def _strike_text(
+        self,
+        request: ModerationRequest,
+        verdict: Verdict,
+        decision: StrikeDecision,
+        policy: StrikePolicy,
+    ) -> str:
+        top = verdict.top_finding
+        reason = (
+            render_template(ru.STRIKE_REASON, title=top.title, rule_id=top.rule_id)
+            if top
+            else "нарушение"
+        )
+        templates = {
+            Punishment.WARN: ru.WARN_TEXT,
+            Punishment.MUTE: ru.MUTE_TEXT,
+            Punishment.KICK: ru.KICK_TEXT,
+            Punishment.BAN: ru.BAN_TEXT,
+        }
+        template = templates.get(decision.punishment, ru.WARN_TEXT)
+        return render_template(
+            template,
+            username=self._username(request),
+            reason=reason,
+            count=decision.warnings_after,
+            limit=policy.max_warnings,
+            duration=format_duration(decision.duration),
+        )
+
+    # --- запись --------------------------------------------------------
+
+    async def _record(
+        self,
+        chat: Chat,
+        request: ModerationRequest,
+        verdict: Verdict,
+        actions: list[ModerationAction],
+    ) -> int:
+        return await self.repos.events.add(
+            chat.chat_id,
+            message_id=request.message_id,
+            user_id=request.user_id,
+            verdict=verdict.action.value,
+            score=verdict.score,
+            findings=[
+                {
+                    "rule_id": finding.rule_id,
+                    "title": finding.title,
+                    "category": finding.category.value,
+                    "severity": finding.severity.value,
+                    "score": finding.score,
+                }
+                for finding in verdict.findings
+            ],
+            action=action_label(tuple(actions)),
+            rule_id=self._top_rule(verdict),
+            now=int(self.clock()),
+        )
+
+    async def _apply(self, actions: list[ModerationAction]) -> None:
+        await apply_actions(self.executor, actions)

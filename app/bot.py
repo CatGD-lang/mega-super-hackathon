@@ -9,12 +9,22 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
+from app.analysis.manager import create_manager
+from app.analysis.rules import load_ruleset
 from app.db.database import connect, init_db
-from app.handlers import commands, membership
+from app.db.repositories import Repositories
+from app.handlers import commands, membership, moderation
 from app.handlers.errors import on_error
 from app.middlewares.context import ContextMiddleware
 from app.middlewares.logging import LoggingMiddleware
+from app.services.actions import ActionExecutor
+from app.services.cooldown import Cooldown
+from app.services.moderation import ModerationService
+from app.services.telegram_executor import TelegramActionExecutor
 from app.utils.settings import Settings
+
+# Одно уведомление на пару (чат, автор) не чаще раза в 30 секунд.
+NOTIFY_COOLDOWN_SECONDS = 30
 
 
 @dataclass(slots=True)
@@ -23,8 +33,11 @@ class App:
     conn: aiosqlite.Connection
     bot: Bot
     dispatcher: Dispatcher
+    executor: TelegramActionExecutor | None = None
 
     async def close(self) -> None:
+        if self.executor is not None:
+            await self.executor.close()
         await self.bot.session.close()
         await self.conn.close()
 
@@ -37,13 +50,35 @@ def create_bot(settings: Settings) -> Bot:
     )
 
 
-def create_dispatcher(conn: aiosqlite.Connection, settings: Settings) -> Dispatcher:
+def create_moderation_service(
+    conn: aiosqlite.Connection,
+    *,
+    executor: ActionExecutor | None = None,
+) -> ModerationService:
+    """Собрать сервис модерации с общими для процесса кешами."""
+    return ModerationService(
+        create_manager(load_ruleset()),
+        Repositories.from_connection(conn),
+        executor=executor,
+        notify_cooldown=Cooldown(interval=NOTIFY_COOLDOWN_SECONDS),
+    )
+
+
+def create_dispatcher(
+    conn: aiosqlite.Connection,
+    settings: Settings,
+    *,
+    executor: ActionExecutor | None = None,
+) -> Dispatcher:
     """Собрать Dispatcher: middleware, роутеры и обработчик ошибок."""
     dispatcher = Dispatcher()
     dispatcher.update.outer_middleware(LoggingMiddleware())
-    dispatcher.update.outer_middleware(ContextMiddleware(conn, settings))
+    dispatcher.update.outer_middleware(
+        ContextMiddleware(conn, settings, create_moderation_service(conn, executor=executor))
+    )
     dispatcher.include_router(commands.build_router())
     dispatcher.include_router(membership.build_router())
+    dispatcher.include_router(moderation.build_router())
     dispatcher.errors.register(on_error)
     return dispatcher
 
@@ -57,9 +92,11 @@ async def build_app(settings: Settings) -> App:
     except Exception:
         await conn.close()
         raise
+    executor = TelegramActionExecutor(bot)
     return App(
         settings=settings,
         conn=conn,
         bot=bot,
-        dispatcher=create_dispatcher(conn, settings),
+        dispatcher=create_dispatcher(conn, settings, executor=executor),
+        executor=executor,
     )

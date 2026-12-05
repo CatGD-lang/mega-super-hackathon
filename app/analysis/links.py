@@ -202,8 +202,7 @@ def extract_links(text: str, urls: tuple[str, ...] = ()) -> LinkExtraction:
     normalized = normalize_link_text(text, casefold=False)
     if urls:
         normalized = (
-            f"{normalized} "
-            f"{' '.join(normalize_link_text(url, casefold=False) for url in urls)}"
+            f"{normalized} {' '.join(normalize_link_text(url, casefold=False) for url in urls)}"
         )
 
     candidates = [*_telegram_links(normalized), *_other_links(normalized)]

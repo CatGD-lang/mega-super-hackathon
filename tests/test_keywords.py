@@ -68,6 +68,16 @@ def test_registry_rejects_unknown_detector() -> None:
         build_detectors(RULESET, only={"telepathy"})
 
 
-def test_registry_requires_implementation_for_all_rules() -> None:
+def test_registry_builds_all_mvp_detectors() -> None:
+    detectors = build_detectors(RULESET)
+    names = {detector.name for detector in detectors}
+    expected = {rule.detector for rule in RULESET.select()}
+    assert names == expected
+    assert "links" in names
+
+
+def test_registry_requires_implementation_for_enabled_rules() -> None:
+    # profile-правила выключены в rules.json; при принудительном включении
+    # реестр обязан упасть, а не молча пропустить правило.
     with pytest.raises(RegistryError, match="нет реализации"):
-        build_detectors(RULESET)
+        build_detectors(RULESET, mvp_only=False, enabled_only=False)

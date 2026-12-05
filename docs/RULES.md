@@ -210,13 +210,22 @@
 | Компонент | Что берёт из rules.json |
 |---|---|
 | `analysis/detectors/keywords.py` | правила с `detector: keywords` |
-| `analysis/detectors/links.py` | `detector: links`, все `match.kind` ссылок |
-| `analysis/detectors/forwarded.py` | `deny_source`, `repost` |
+| `analysis/detectors/links_detector.py` | `detector: links`, все `match.kind` ссылок и `repost` |
+| `analysis/detectors/forwarded.py` | `deny_source` |
 | `analysis/detectors/mentions.py` | `mention` |
 | `analysis/detectors/profile.py` | `unicode_ratio`, `length` (после MVP) |
 | `analysis/registry.py` | `enabled`, `detector`, `score` |
+| `services/moderation.py` | `Verdict`, пороги чата, режим и политики |
+| `services/actions.py` | вердикт -> план действий без Telegram |
 | `services/strikes.py` | `action_hint`, `force_action`, `sensitive` |
+| `services/review.py` | очередь ручной проверки с TTL |
+| `services/dedup.py` | хеш повторов сообщений |
+| `services/cooldown.py` | троттлинг уведомлений |
+| `services/telegram_executor.py` | план действий -> вызовы Bot API |
+| `filters/chat.py` | только включённые группы и супергруппы |
+| `handlers/moderation.py` | сообщение -> `ModerationRequest` без решений |
 | `handlers/commands.py` `/check` | `title`, `category`, `explain` |
+| `handlers/commands.py` `/mode` `/stats` | пороги чата и журнал событий |
 | `texts/ru.py` | названия категорий и severity |
 
 Правило без реализации в детекторе считается ошибкой конфигурации:

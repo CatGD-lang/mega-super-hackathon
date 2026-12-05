@@ -65,14 +65,16 @@ bot/
       actions.py              delete / warn / mute / ban / notify
       strikes.py              политика наказаний
       review.py               очередь ручной проверки
+      dedup.py                повторы сообщений с TTL
     analysis/                 <-- точка встраивания темы №2
       base.py                 Severity, Category, Finding, Verdict, Detector
       manager.py              запуск детекторов, агрегация score
       registry.py             сборка детекторов из конфига
       normalize.py            NFKC, zero-width, омоглифы, leet
+      lists.py                загрузка links_allow.json и links_deny.json
       detectors/
         keywords.py           словари/регэкспы с весами
-        links.py              Telegram-инвайты, сокращатели, обфускация
+        links_detector.py     Telegram-инвайты, сокращатели, обфускация
         forwarded.py          источник пересылки
         mentions.py           @каналы и упоминания
         classifier.py         адаптер внешней модели (заглушка темы №2)
@@ -146,7 +148,7 @@ bot/
   2.4 репозитории Whitelist / Warning (TTL, revoke, purge) / Event + индексы
   DoD: тесты на tmp-БД проходят, повторная инициализация идемпотентна.
 
-ЭТАП 3. Ядро анализа (ключевой этап, тема №2 подключается сюда). [3.1-3.7 готово, ~2 ч]
+ЭТАП 3. Ядро анализа (ключевой этап, тема №2 подключается сюда). [3.1-3.8 готово, ~2 ч]
   3.1 base.py: Category, Severity, Finding, Verdict, Protocol Detector  [готово]
   3.2 normalize.py: NFKC, lower, zero-width, омоглифы RU/EN, leet, повторы  [готово]
   3.3 links.py: извлечение ссылок (invite/mention/message_link/url/email/ip),
@@ -155,37 +157,42 @@ bot/
   3.5 rules.py: JSON loader + валидация (score/severity, flags, дубли)  [готово]
   3.6 registry.py: сборка детекторов из конфига (вкл/выкл)  [готово]
   3.7 forwarded.py + mentions.py: источник пересылки, @каналы  [готово]
-  3.8 manager.py: параллельный запуск, таймауты, агрегация, пороги
+  3.8 manager.py: параллельный запуск, таймауты, агрегация, пороги  [готово]
   3.9 classifier.py: HTTP-адаптер темы №2 (URL, timeout 1.5 c, fallback)
   3.10 detectors/profile.py (опц.): ник/юзернейм, CJK/RTL, длина
   DoD: на корпусе из 30+ примеров каждый детектор даёт ожидаемый вердикт.
 
-ЭТАП 4. Сервис модерации. [~3 ч]
-  4.1 moderation.py: pipeline collect -> analyze -> decide -> act
-  4.2 actions.py: delete_message, предупреждение, notify_admins
+ЭТАП 4. Сервис модерации. [4.1-4.7 готово, ~3 ч]
+  4.1 moderation.py: pipeline collect -> analyze -> decide -> act  [готово]
+  4.2 actions.py: delete_message, предупреждение, notify_admins  [готово]
   4.3 strikes.py: матрица наказаний none/kick/mute/ban, лимит варнов,
-      TTL варна, срок бана, шаблоны (%username%, %bantime%)
-  4.4 review.py: режим ручной проверки, event_id, TTL решения
-  4.5 дедупликация: hash(chat,user,normalized_text) + TTL-кеш
+      TTL варна, срок бана, шаблоны (%username%, %bantime%)  [готово]
+  4.4 review.py: режим ручной проверки, event_id, TTL решения  [готово]
+  4.5 дедупликация: hash(chat,user,normalized_text) + TTL-кеш  [готово]
   4.6 cooldown уведомлений + авто-удаление сообщений бота
-  4.7 политики edit_policy и first_message_action
+      [cooldown готов; авто-удаление выполняет исполнитель этапа 5]
+  4.7 политики edit_policy и first_message_action  [готово]
   DoD: сервис тестируется на фейках без Telegram, все ветки покрыты.
 
-ЭТАП 5. Telegram-слой (aiogram 3.x). [КАРКАС ГОТОВ, ~1 ч]
+ЭТАП 5. Telegram-слой (aiogram 3.x). [5.0-5.4 частично, ~1 ч]
   5.0 runnable skeleton: main.py polling + --check, /start /help /ping
       /id /health, membership add/remove, ContextMiddleware, error handler,
-      README и run.cmd/run.ps1 (запуск без активации venv)
-  5.1 middlewares: logging (готово), throttle (не более N сообщений/сек)
-  5.2 filters: chat.py (включён ли чат), roles.py (админ/белый список)
-  5.3 handlers/moderation.py: message, caption, edited_message
-  5.4 handlers/commands.py: /start /help /stats /settings /mode /threshold
-      /check /wl /lastlog /diag
+      README и run.cmd/run.ps1 (запуск без активации venv)  [готово]
+  5.1 middlewares: logging [готово], throttle [не начат]
+  5.2 filters: chat.py — только включённые группы/супергруппы  [готово]
+      roles.py: is_chat_admin для админ-команд  [готово]
+  5.3 handlers/moderation.py: message, caption, edited_message,
+      ссылки из entities, источник пересылки  [готово]
+  5.4 handlers/commands.py: /mode /check /stats  [готово]
+      /settings /threshold /wl /lastlog /diag  [не начат]
   5.5 handlers/admin.py: кнопки «Оставить / Не наказывать / Удалить / Kick /
-      Мут / Бан / В белый список», callback_data с event_id, проверка прав
-  5.6 handlers/membership.py: my_chat_member, проверка прав бота
-  5.7 texts/ru.py: все строки, без хардкода в хендлерах
-  5.8 Dispatcher: error handler, graceful shutdown
+      Мут / Бан / В белый список», callback_data с event_id  [не начат]
+  5.6 handlers/membership.py: my_chat_member  [готово;
+      проверка прав бота при старте — не начата]
+  5.7 texts/ru.py: все строки модерации и админ-команд, без хардкода  [готово]
+  5.8 Dispatcher: error handler, graceful shutdown  [готово]
   DoD: `feed_update` на замоканном Bot проходит сценарии; бот не запущен.
+       Хендлер, сервис и исполнитель покрыты офлайн-тестами.
 
 ЭТАП 6. Тесты, качество, корпус. [~4 ч]
   6.1 conftest.py: tmp-БД, фабрика фейковых сообщений/апдейтов

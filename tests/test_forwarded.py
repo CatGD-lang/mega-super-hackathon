@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.analysis.base import AnalysisInput
 from app.analysis.detectors.forwarded import ForwardedDetector
+from app.analysis.lists import LinkLists
 from app.analysis.rules import load_ruleset
 
 RULESET = load_ruleset()
@@ -43,15 +44,26 @@ def test_forward_from_chat_allow() -> None:
     assert all(f.rule_id != "forward_deny" for f in findings)
 
 
+def test_allow_list_has_priority_over_deny_list() -> None:
+    lists = LinkLists(
+        deny_channels=frozenset({"recruit_example"}),
+        allow_channels=frozenset({"recruit_example"}),
+    )
+    detector = ForwardedDetector(FORWARDED_RULES, lists=lists)
+    content = AnalysisInput(
+        text="some text",
+        forwarded={"forward_from_chat": {"id": -100123, "username": "recruit_example"}},
+    )
+    assert detector.detect(content) == ()
+
+
 def test_forward_from_user_deny_by_id() -> None:
     # Правило forward_deny проверяет chat_ids/usernames от forward_from_chat
     # и usernames от forward_from
     detector = ForwardedDetector(FORWARDED_RULES)
     content = AnalysisInput(
         text="some text",
-        forwarded={
-            "forward_from": {"id": 123456789, "username": "recruit_example"}
-        },
+        forwarded={"forward_from": {"id": 123456789, "username": "recruit_example"}},
     )
     findings = detector.detect(content)
     assert any(f.rule_id == "forward_deny" for f in findings)

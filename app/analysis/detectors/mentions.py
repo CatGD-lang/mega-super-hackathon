@@ -21,7 +21,7 @@ class MentionsDetector:
         invalid = [rule.id for rule in self.rules if rule.kind not in {"mention", "repost"}]
         if invalid:
             raise ValueError(
-                "mentions: правила должны быть kind=mention или kind=repost: " f"{invalid}"
+                f"mentions: правила должны быть kind=mention или kind=repost: {invalid}"
             )
 
     def detect(self, content: AnalysisInput) -> Sequence[Finding]:

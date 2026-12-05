@@ -75,11 +75,7 @@ SPACED_SLASH_RE = re.compile(r"\s*/\s*")
 
 def _strip_invisible(text: str) -> str:
     """Убрать zero-width, BOM, мягкие переносы и диакритику."""
-    return "".join(
-        char
-        for char in text
-        if unicodedata.category(char) not in {"Cf", "Mn", "Me"}
-    )
+    return "".join(char for char in text if unicodedata.category(char) not in {"Cf", "Mn", "Me"})
 
 
 def _scripts(token: str) -> tuple[int, int]:

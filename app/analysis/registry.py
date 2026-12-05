@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from app.analysis.detectors.forwarded import ForwardedDetector
 from app.analysis.detectors.keywords import KeywordsDetector
+from app.analysis.detectors.links_detector import LinksDetector
 from app.analysis.detectors.mentions import MentionsDetector
 from app.analysis.rules import Rule, Ruleset
 
@@ -23,8 +24,9 @@ class RegistryError(ValueError):
 
 
 BUILDERS = {
-    "keywords": KeywordsDetector,
     "forwarded": ForwardedDetector,
+    "keywords": KeywordsDetector,
+    "links": LinksDetector,
     "mentions": MentionsDetector,
 }
 

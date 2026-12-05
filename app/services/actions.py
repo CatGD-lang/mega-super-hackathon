@@ -1,0 +1,67 @@
+"""Действия модерации как данные.
+
+Сервис модерации только планирует действия, а применяет их исполнитель.
+Благодаря этому весь конвейер тестируется на фейках без Telegram: в тестах
+достаточно подставить исполнитель, который складывает действия в список.
+
+Telegram-исполнитель появится на этапе 5 (aiogram 3.x).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Protocol, runtime_checkable
+
+
+class ActionKind(str, Enum):
+    """Тип действия. Значения попадают в лог и в поле ``events.action``."""
+
+    DELETE = "delete"
+    WARN = "warn"
+    MUTE = "mute"
+    KICK = "kick"
+    BAN = "ban"
+    NOTIFY_ADMINS = "notify_admins"
+    SEND_HELP = "send_help"
+
+
+@dataclass(frozen=True, slots=True)
+class ModerationAction:
+    """Одно действие, которое нужно применить к сообщению/пользователю."""
+
+    kind: ActionKind
+    chat_id: int
+    user_id: int | None = None
+    message_id: int | None = None
+    duration: int = 0
+    text: str | None = None
+    # Куда отправлять уведомление. None — в тот же чат.
+    log_channel_id: int | None = None
+
+
+@runtime_checkable
+class ActionExecutor(Protocol):
+    """Контракт исполнителя действий (реализуется в Telegram-слое)."""
+
+    async def execute(self, action: ModerationAction) -> None:
+        """Применить действие. Ошибки обрабатывает вызывающая сторона."""
+        ...
+
+
+async def apply_actions(
+    executor: ActionExecutor | None,
+    actions: tuple[ModerationAction, ...] | list[ModerationAction],
+) -> None:
+    """Применить действия по порядку. ``None`` — режим «только планировать»."""
+    if executor is None:
+        return
+    for action in actions:
+        await executor.execute(action)
+
+
+def action_label(actions: tuple[ModerationAction, ...]) -> str:
+    """Короткая метка для ``events.action``: ``delete+ban``."""
+    if not actions:
+        return "none"
+    return "+".join(action.kind.value for action in actions)

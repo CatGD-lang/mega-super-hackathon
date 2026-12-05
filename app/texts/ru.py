@@ -3,9 +3,9 @@
 START = """<b>Бот модерации</b>
 Версия: <code>{version}</code>
 
-Сейчас это каркас: я отвечаю на команды и запоминаю чаты.
-Добавь меня в группу и выдай права администратора — тогда после
-включения фильтров я смогу удалять сообщения и выдавать наказания.
+Я проверяю сообщения в группах: текст, ссылки и пересылки.
+Добавь меня в группу, выдай права администратора и выбери режим:
+/mode auto — удалять и наказывать, /mode review — только уведомлять.
 
 Список команд: /help"""
 
@@ -15,12 +15,20 @@ HELP = """<b>Команды</b>
 /ping — проверка связи
 /id — ID чата и пользователя
 /health — состояние БД
+/mode — режим модерации чата
+/check &lt;текст&gt; — проверить текст без отправки
+/stats — статистика чата
+
+<b>Режимы</b>
+<code>off</code> — бот ничего не делает
+<code>review</code> — спорное уходит админам, без наказаний
+<code>auto</code> — удаляет и наказывает по матрице
 
 <b>Как подключить</b>
 1. Добавь бота в группу.
 2. Выдай права администратора.
 3. Узнай chat_id командой /id.
-4. Пока фильтры не включены, бот ничего не удаляет."""
+4. Включи /mode auto, когда будешь готов."""
 
 PONG = "pong"
 
@@ -43,4 +51,87 @@ BOT_ADDED = """<b>Подключено</b>
 chat_id: <code>{chat_id}</code>
 
 Я в чате. Для удаления сообщений и наказаний нужны права
-администратора. Проверить связь: /ping, /id, /health."""
+администратора. Проверить связь: /ping, /id, /health.
+Режим модерации: /mode review (по умолчанию) или /mode auto."""
+
+# --- Модерация ---------------------------------------------------------
+# Плейсхолдеры в стиле %name% подставляет services.strikes.render_template.
+
+REVIEW_NOTIFY = """<b>На проверку</b>
+Чат: <code>%chat_id%</code>
+Сообщение: <code>%message_id%</code>
+Пользователь: <code>%user_id%</code>
+Score: <code>%score%</code>
+Правила: <code>%rules%</code>"""
+
+SELF_HARM_HELP = """<b>Нужна помощь</b>
+Если тебе тяжело, не оставайся один: позвони 8-800-2000-122
+(круглосуточно, бесплатно) или напиши близкому человеку."""
+
+SELF_HARM_NOTIFY = """<b>Возможное самоповреждение</b>
+Чат: <code>%chat_id%</code>
+Пользователь: <code>%user_id%</code>
+Сообщение: <code>%message_id%</code>
+Сообщение не удалено: покажи человеку контакты помощи."""
+
+STRIKE_REASON = "«%title%» (%rule_id%)"
+
+WARN_TEXT = "Предупреждение %username%: %reason% (%count%/%limit%)"
+MUTE_TEXT = "Мут %username% на %duration%: %reason%"
+KICK_TEXT = "Кик %username%: %reason%"
+BAN_TEXT = "Бан %username% (%duration%): %reason%"
+
+# --- Админ-команды -----------------------------------------------------
+
+ADMIN_ONLY = "Команда доступна только администраторам чата."
+
+GROUP_ONLY = "Команда работает только в группе."
+
+MODE_USAGE = """<b>Режим чата</b>
+Как переключить: <code>/mode off|review|auto</code>"""
+
+MODE_INVALID = """Неизвестный режим: <code>{mode}</code>
+Доступно: <code>off</code>, <code>review</code>, <code>auto</code>."""
+
+MODE_CURRENT = """<b>Режим чата</b>
+Режим: <code>{mode}</code>
+Review-порог: <code>{review}</code>
+Block-порог: <code>{block}</code>
+
+<code>off</code> — ничего не делать
+<code>review</code> — уведомлять админов
+<code>auto</code> — удалять и наказывать"""
+
+MODE_SET = """<b>Режим изменён</b>
+Было: <code>{old}</code>
+Стало: <code>{new}</code>"""
+
+CHECK_USAGE = "Использование: <code>/check текст сообщения</code>"
+
+CHECK_EMPTY_RULES = "Правила не сработали."
+
+CHECK_RESULT = """<b>Проверка</b>
+Вердикт: <code>{action}</code>
+Score: <code>{score}</code>
+Категории: <code>{categories}</code>
+
+<b>Правила</b>
+{rules}"""
+
+CHECK_RULE = "<code>{rule_id}</code> — {title} ({score})"
+
+STATS_RULE = "<code>{rule_id}</code> — {count}"
+
+STATS = """<b>Статистика чата</b>
+Режим: <code>{mode}</code>
+Событий: <code>{total}</code>
+Разрешено: <code>{allow}</code>
+На проверку: <code>{review}</code>
+Заблокировано: <code>{block}</code>
+Активных варнов: <code>{warnings}</code>
+
+<b>Топ правил</b>
+{rules}"""
+
+STATS_FAIL = """<b>Статистика</b>
+Не удалось прочитать БД. Подробности в логах."""

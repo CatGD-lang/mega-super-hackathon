@@ -90,6 +90,5 @@ def test_links_are_deduplicated() -> None:
 def test_reserved_telegram_paths_are_not_mentions() -> None:
     result = extract_links("t.me/joinchat/AbCdEf")
     assert not any(
-        link.kind is LinkKind.MENTION and link.username == "joinchat"
-        for link in result.links
+        link.kind is LinkKind.MENTION and link.username == "joinchat" for link in result.links
     )
