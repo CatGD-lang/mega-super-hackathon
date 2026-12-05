@@ -17,9 +17,9 @@ from collections.abc import Callable
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.types import ChatPermissions
+from aiogram.types import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
 
-from app.services.actions import ActionKind, ModerationAction
+from app.services.actions import ActionKind, KeyboardRows, ModerationAction
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,16 @@ MUTE_PERMISSIONS = ChatPermissions(
     can_send_other_messages=False,
     can_add_web_page_previews=False,
 )
+
+
+def build_markup(rows: KeyboardRows) -> InlineKeyboardMarkup:
+    """Превратить строки ``(текст, callback_data)`` в инлайн-клавиатуру."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=text, callback_data=data) for text, data in row]
+            for row in rows
+        ]
+    )
 
 
 class TelegramActionExecutor:
@@ -141,11 +151,10 @@ class TelegramActionExecutor:
         if not action.text:
             return
         target = action.log_channel_id or action.chat_id
-        sent = await self.bot.send_message(
-            target,
-            action.text,
-            disable_notification=True,
-        )
+        kwargs: dict[str, object] = {"disable_notification": True}
+        if action.keyboard:
+            kwargs["reply_markup"] = build_markup(action.keyboard)
+        sent = await self.bot.send_message(target, action.text, **kwargs)
         # В чате уведомление временное; в лог-канале — постоянное.
         if self.notice_ttl > 0 and target == action.chat_id:
             self._schedule_delete(target, getattr(sent, "message_id", None))

@@ -28,6 +28,7 @@ from app.analysis.base import Verdict, VerdictAction, aggregate
 from app.analysis.manager import AnalysisContext, AnalysisManager
 from app.analysis.normalize import normalize_text
 from app.db.repositories import Chat, Repositories
+from app.keyboards import admin as review_keys
 from app.services.actions import (
     ActionExecutor,
     ActionKind,
@@ -82,6 +83,17 @@ class ModerationOutcome:
     @property
     def triggered(self) -> bool:
         return self.verdict is not None and self.verdict.triggered
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewResolution:
+    """Решение админа по событию ручной проверки."""
+
+    event_id: int
+    action: str
+    actions: tuple[ModerationAction, ...] = ()
+    # False — данных не хватило (нет автора/сообщения), санкция не применена.
+    applied: bool = True
 
 
 class ModerationService:
@@ -188,6 +200,11 @@ class ModerationService:
                 user_id=request.user_id,
                 score=verdict.score,
             )
+            if notify is not None:
+                # Кнопки ссылаются на event_id, поэтому уведомление
+                # дополняется уже после записи события. notify добавлен
+                # последним — после возможного DELETE по edit_policy.
+                actions[-1] = replace(notify, keyboard=review_keys.review_keyboard(event_id))
             await self._apply(actions)
             return ModerationOutcome(
                 verdict=verdict,
@@ -240,6 +257,102 @@ class ModerationService:
             review_threshold=chat.review_threshold,
             block_threshold=chat.block_threshold,
         )
+
+    async def resolve_review(
+        self,
+        event_id: int,
+        action: str,
+        *,
+        moderator_id: int | None = None,
+    ) -> ReviewResolution | None:
+        """Применить решение админа по событию ручной проверки.
+
+        ``None`` — событие не найдено, уже обработано или устарело.
+        Повторный клик по кнопке безопасен: ``events.action`` атомарно
+        получает метку ``manual:*``. Если запись выпала из очереди после
+        перезапуска, данные берутся из таблицы ``events``.
+        """
+        if action not in review_keys.REVIEW_ACTIONS:
+            raise ValueError(f"неизвестное действие проверки: {action}")
+
+        event = await self.repos.events.get(event_id)
+        if event is None or event.action.startswith("manual:"):
+            return None
+        if not await self.repos.events.mark_action(event_id, action):
+            return None
+
+        item = self.review.pop(event_id)
+        chat = await self.repos.chats.get_or_create(
+            item.chat_id if item is not None else event.chat_id
+        )
+        message_id = item.message_id if item is not None else event.message_id
+        user_id = item.user_id if item is not None else event.user_id
+
+        actions: list[ModerationAction] = []
+        applied = True
+
+        if action is review_keys.WHITELIST:
+            if user_id is None:
+                applied = False
+            else:
+                await self.repos.whitelist.add(
+                    chat.chat_id,
+                    user_id,
+                    added_by=moderator_id,
+                    reason="review",
+                )
+        elif action is not review_keys.KEEP:
+            if user_id is None:
+                applied = False
+            if message_id is not None:
+                actions.append(
+                    ModerationAction(
+                        kind=ActionKind.DELETE,
+                        chat_id=chat.chat_id,
+                        message_id=message_id,
+                        user_id=user_id,
+                    )
+                )
+            if action is review_keys.WARN and user_id is not None:
+                await self.repos.warnings.add(
+                    chat.chat_id,
+                    user_id,
+                    moderator_id=moderator_id,
+                    rule_id=event.rule_id,
+                    reason="review",
+                    ttl_seconds=self.warn_ttl,
+                    now=int(self.clock()),
+                )
+            elif (
+                action in {review_keys.MUTE, review_keys.KICK, review_keys.BAN}
+                and user_id is not None
+            ):
+                actions.append(
+                    ModerationAction(
+                        kind=ActionKind(action),
+                        chat_id=chat.chat_id,
+                        user_id=user_id,
+                        message_id=message_id,
+                        duration=self._manual_duration(chat, action),
+                    )
+                )
+
+        await self._apply(actions)
+        return ReviewResolution(
+            event_id=event_id,
+            action=action,
+            actions=tuple(actions),
+            applied=applied,
+        )
+
+    @staticmethod
+    def _manual_duration(chat: Chat, action: str) -> int:
+        """Срок ручной санкции: мут и бан берут настройки чата."""
+        if action is review_keys.MUTE:
+            return chat.mute_duration
+        if action is review_keys.BAN:
+            return chat.ban_duration
+        return 0
 
     # --- ветки ---------------------------------------------------------
 

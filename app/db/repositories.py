@@ -426,6 +426,20 @@ class EventRepository:
             row = await cur.fetchone()
         return Event.from_row(row) if row else None
 
+    async def mark_action(self, event_id: int, action: str) -> bool:
+        """Атомарно пометить событие решением админа (``manual:*``).
+
+        Возвращает False, если событие уже обработано вручную: это
+        защищает от двойного бана при повторном клике по кнопке.
+        """
+        async with self.conn.execute(
+            "UPDATE events SET action = ? WHERE id = ? AND action NOT LIKE 'manual:%'",
+            (f"manual:{action}", event_id),
+        ) as cur:
+            changed = cur.rowcount
+        await self.conn.commit()
+        return bool(changed)
+
     async def recent(
         self,
         *,

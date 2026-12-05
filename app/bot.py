@@ -13,7 +13,7 @@ from app.analysis.manager import create_manager
 from app.analysis.rules import load_ruleset
 from app.db.database import connect, init_db
 from app.db.repositories import Repositories
-from app.handlers import commands, membership, moderation
+from app.handlers import admin, commands, membership, moderation
 from app.handlers.errors import on_error
 from app.middlewares.context import ContextMiddleware
 from app.middlewares.logging import LoggingMiddleware
@@ -77,6 +77,7 @@ def create_dispatcher(
         ContextMiddleware(conn, settings, create_moderation_service(conn, executor=executor))
     )
     dispatcher.include_router(commands.build_router())
+    dispatcher.include_router(admin.build_router())
     dispatcher.include_router(membership.build_router())
     dispatcher.include_router(moderation.build_router())
     dispatcher.errors.register(on_error)

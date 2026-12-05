@@ -13,6 +13,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol, runtime_checkable
 
+# Инлайн-клавиатура без зависимости от aiogram: строка кнопок — кортеж
+# пар (текст, callback_data). Telegram-исполнитель превращает её в
+# InlineKeyboardMarkup, а тесты проверяют как обычные данные.
+KeyboardRow = tuple[tuple[str, str], ...]
+KeyboardRows = tuple[KeyboardRow, ...]
+
 
 class ActionKind(str, Enum):
     """Тип действия. Значения попадают в лог и в поле ``events.action``."""
@@ -38,6 +44,8 @@ class ModerationAction:
     text: str | None = None
     # Куда отправлять уведомление. None — в тот же чат.
     log_channel_id: int | None = None
+    # Инлайн-кнопки уведомления (только для NOTIFY_ADMINS).
+    keyboard: KeyboardRows = ()
 
 
 @runtime_checkable
