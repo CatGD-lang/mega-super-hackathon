@@ -108,7 +108,11 @@ def test_default_deny_list_blocks_adult_domain() -> None:
 
 
 def test_deny_domain_matches_subdomain() -> None:
-    assert "link_deny" in detect("https://www.pornhub.org/watch?v=1")
+    lists = LinkLists(deny_domains=frozenset({"pornhub.org"}))
+    text = "https://www.pornhub.org/watch?v=1"
+    content = AnalysisInput(text=text, links=extract_links(text))
+    ids = [finding.rule_id for finding in LinksDetector(LINK_RULES, lists=lists).detect(content)]
+    assert "link_deny" in ids
 
 
 def test_allow_domain_wins_over_deny_domain() -> None:

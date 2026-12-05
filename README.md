@@ -10,6 +10,7 @@
 - SQLite со схемой и миграциями (WAL, foreign keys);
 - команды `/start`, `/help`, `/ping`, `/id`, `/health`;
 - админ-команды `/mode`, `/check`, `/stats`, `/wl`;
+- чёрный список доменов: `links_deny.json` + локальные host-файлы из `filters/`;
 - модерация сообщений, подписей и редактирований;
 - удаление, варн, мут, бан и уведомления админам;
 - событие «бота добавили в чат»: чат создаётся в БД и включается;
@@ -106,8 +107,21 @@ app/db/                    подключение, миграции, репоз�
 app/analysis/              ядро анализа: правила, ссылки, пересылки
 app/services/              решения, наказания, действия, Telegram-исполнитель
 app/texts/ru.py            все тексты
+filters/                   локальные host-файлы (не коммитятся)
 tests/                     тесты без Telegram
 ```
+
+Чёрный список доменов собирается из `app/analysis/data/links_deny.json`
+и, если папка есть локально, из `filters/`:
+
+```text
+filters/extensions/porn/*/hosts        hosts-формат: 0.0.0.0 domain
+filters/extensions/gambling/*/hosts    hosts-формат: 0.0.0.0 domain
+filters/blocked-sites.txt              URL или голый домен в строке
+```
+
+Белый список `links_allow.json` важнее обоих. Папка `filters/` в `.gitignore`:
+это генерируемые списки на десятки тысяч доменов, их не нужно тащить в git.
 
 ## Тесты
 

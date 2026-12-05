@@ -71,7 +71,7 @@ bot/
       manager.py              запуск детекторов, агрегация score
       registry.py             сборка детекторов из конфига
       normalize.py            NFKC, zero-width, омоглифы, leet
-      lists.py                загрузка links_allow.json и links_deny.json
+      lists.py                links_allow/deny.json + host-файлы filters/
       detectors/
         keywords.py           словари/регэкспы с весами
         links_detector.py     Telegram-инвайты, сокращатели, обфускация
