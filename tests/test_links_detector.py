@@ -102,6 +102,25 @@ def test_deny_domain_blocks_link() -> None:
     assert "link_deny" in ids
 
 
+def test_default_deny_list_blocks_adult_domain() -> None:
+    # Домен из links_deny.json: демо-сценарий со «взрослой» ссылкой.
+    assert "link_deny" in detect("https://pornhub.org/")
+
+
+def test_deny_domain_matches_subdomain() -> None:
+    assert "link_deny" in detect("https://www.pornhub.org/watch?v=1")
+
+
+def test_allow_domain_wins_over_deny_domain() -> None:
+    lists = LinkLists(
+        deny_domains=frozenset({"evil.test"}),
+        allow_domains=frozenset({"evil.test"}),
+    )
+    content = AnalysisInput(text="https://evil.test", links=extract_links("https://evil.test"))
+    ids = [finding.rule_id for finding in LinksDetector(LINK_RULES, lists=lists).detect(content)]
+    assert "link_deny" not in ids
+
+
 def test_repost_from_channel_triggers() -> None:
     forwarded = {"forward_from_chat": {"id": -100123, "username": "somechannel"}}
     assert "link_repost" in detect("...", forwarded=forwarded)

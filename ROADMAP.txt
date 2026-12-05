@@ -82,7 +82,7 @@ bot/
         rules.json            28 правил: категория, severity, score,
                               match, examples; спецификация docs/RULES.md
         links_allow.json      белые домены/каналы
-        links_deny.json       известные каналы вербовки
+        links_deny.json       взрослый контент, азартные игры, известные каналы
     db/
       database.py             подключение, init, транзакции
       repositories.py         chats / whitelist / warnings / events

@@ -618,7 +618,7 @@
     {
       "id": "link_deny",
       "title": "Ссылка из чёрного списка",
-      "category": "RECRUITMENT",
+      "category": "SUSPICIOUS",
       "detector": "links",
       "severity": "CRITICAL",
       "score": 100,
