@@ -174,8 +174,8 @@
 - `invite`, `mention`, `message_link`, `repost`, `shortener`,
   `obfuscated`, `ip`, `email` — подтипы ссылок и пересылок;
 - `deny_list` — домен/канал/инвайт из `links_deny.json`, а для доменов
-  ещё из локальных `filters/extensions/{porn,gambling}/*/hosts` и
-  `filters/blocked-sites.txt` (если папка есть);
+  ещё из локальных `filters/extensions/{porn,gambling,fakenews}/*/hosts`
+  и `filters/blocked-sites.txt` (если папка есть);
 - `deny_source` — источник пересылки из `links_deny.json`;
 - `unicode_ratio` — доля CJK/RTL в имени;
 - `length` — длина имени.

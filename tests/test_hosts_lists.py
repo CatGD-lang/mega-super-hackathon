@@ -32,6 +32,10 @@ def test_hosts_parser_reads_redirects_and_skips_localhost(tmp_path: Path) -> Non
     gambling.mkdir(parents=True)
     (gambling / "hosts").write_text("0.0.0.0 bet.example.org\n", encoding="utf-8")
 
+    fakenews = tmp_path / "extensions" / "fakenews"
+    fakenews.mkdir(parents=True)
+    (fakenews / "hosts").write_text("0.0.0.0 news.example.org\n", encoding="utf-8")
+
     assert load_hosts_domains(tmp_path) == frozenset(
         {
             "a.example.org",
@@ -39,6 +43,7 @@ def test_hosts_parser_reads_redirects_and_skips_localhost(tmp_path: Path) -> Non
             "c.example.org",
             "d.example.org",
             "bet.example.org",
+            "news.example.org",
         }
     )
 

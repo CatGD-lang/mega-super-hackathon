@@ -117,6 +117,7 @@ tests/                     тесты без Telegram
 ```text
 filters/extensions/porn/*/hosts        hosts-формат: 0.0.0.0 domain
 filters/extensions/gambling/*/hosts    hosts-формат: 0.0.0.0 domain
+filters/extensions/fakenews/hosts      hosts-формат: 0.0.0.0 domain
 filters/blocked-sites.txt              URL или голый домен в строке
 ```
 

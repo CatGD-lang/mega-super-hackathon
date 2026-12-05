@@ -3,9 +3,9 @@
 Списки лежат в `app/analysis/data/links_deny.json` и
 `app/analysis/data/links_allow.json`. Дополнительно чёрный список
 пополняется локальными host-файлами из `filters/` (если папка есть):
-это генерируемые списки взрослых и игровых доменов, в git они не входят.
-Белый список имеет приоритет: если канал или домен есть в обоих файлах,
-он считается разрешённым.
+это генерируемые списки взрослых, игровых и фейковых доменов, в git
+они не входят. Белый список имеет приоритет: если канал или домен есть
+в обоих файлах, он считается разрешённым.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ ALLOW_PATH = DATA_DIR / "links_allow.json"
 # в формате hosts и `filters/blocked-sites.txt` со списком URL.
 ROOT_DIR = Path(__file__).resolve().parents[2]
 FILTERS_DIR = ROOT_DIR / "filters"
-HOSTS_CATEGORIES = ("porn", "gambling")
+HOSTS_CATEGORIES = ("porn", "gambling", "fakenews")
 
 _HOSTS_LINE = re.compile(
     r"^(?:0\.0\.0\.0|127\.0\.0\.1|::1|255\.255\.255\.255)\s+(\S+)",
@@ -160,7 +160,9 @@ def load_hosts_domains(filters_dir: Path | None = None) -> frozenset[str]:
 
     extensions = base / "extensions"
     for category in HOSTS_CATEGORIES:
-        for hosts in sorted((extensions / category).glob("*/hosts")):
+        # rglob: у fakenews файл лежит прямо в category/hosts, у porn
+        # и gambling — в подпапках источников.
+        for hosts in sorted((extensions / category).rglob("hosts")):
             domains.update(_read_hosts(hosts))
 
     domains.update(_read_blocked_sites(base / "blocked-sites.txt"))

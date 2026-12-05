@@ -59,6 +59,14 @@ RESERVED_TELEGRAM_PATHS = frozenset(
 TRAILING_PUNCTUATION = ".,;:!?)]}>\"'"
 
 URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"'\[\]{}]+", re.IGNORECASE)
+# Голый домен без схемы: «pornhub.com», «spankbang.com/video».
+# Не матчит email и часть уже найденного URL: перед доменом не должно
+# быть буквы, цифры, «@», точки, слэша или дефиса.
+BARE_DOMAIN_RE = re.compile(
+    r"(?<![\w@./-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}"
+    r"(?:/[^\s<>\"'\[\]{}]*)?",
+    re.IGNORECASE,
+)
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 TG_INVITE_RE = re.compile(
     r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?:\+|joinchat/)([A-Za-z0-9_-]+)",
@@ -185,6 +193,20 @@ def _other_links(text: str) -> list[Link]:
         found.append(
             Link(
                 kind=LinkKind.IP if is_ip else LinkKind.URL,
+                normalized=url.lower(),
+                domain=domain,
+                is_shortener=domain in SHORTENER_DOMAINS,
+            )
+        )
+
+    for match in BARE_DOMAIN_RE.finditer(text):
+        url = _trim(match.group(0))
+        domain = _domain_of(url)
+        if domain is None:
+            continue
+        found.append(
+            Link(
+                kind=LinkKind.URL,
                 normalized=url.lower(),
                 domain=domain,
                 is_shortener=domain in SHORTENER_DOMAINS,

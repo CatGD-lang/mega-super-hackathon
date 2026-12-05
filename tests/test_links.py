@@ -87,6 +87,31 @@ def test_links_are_deduplicated() -> None:
     assert len(mentions) == 1
 
 
+def test_bare_domain_is_detected() -> None:
+    result = extract_links("Заходи на pornhub.com")
+    url = next(link for link in result.links if link.kind is LinkKind.URL)
+    assert url.domain == "pornhub.com"
+
+
+def test_bare_domain_with_path_is_detected() -> None:
+    result = extract_links("pornhub.com/video/1")
+    url = next(link for link in result.links if link.kind is LinkKind.URL)
+    assert url.normalized == "pornhub.com/video/1"
+    assert url.domain == "pornhub.com"
+
+
+def test_bare_domain_is_not_extracted_from_email() -> None:
+    result = extract_links("пишите на job@example.com")
+    assert not any(link.kind is LinkKind.URL for link in result.links)
+
+
+def test_full_url_is_not_duplicated_as_bare_domain() -> None:
+    result = extract_links("https://pornhub.com/watch")
+    urls = [link for link in result.links if link.kind is LinkKind.URL]
+    assert len(urls) == 1
+    assert urls[0].normalized == "https://pornhub.com/watch"
+
+
 def test_reserved_telegram_paths_are_not_mentions() -> None:
     result = extract_links("t.me/joinchat/AbCdEf")
     assert not any(

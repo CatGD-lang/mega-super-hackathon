@@ -107,6 +107,10 @@ def test_default_deny_list_blocks_adult_domain() -> None:
     assert "link_deny" in detect("https://pornhub.org/")
 
 
+def test_bare_domain_without_scheme_triggers_deny_list() -> None:
+    assert "link_deny" in detect("Заходи на pornhub.com")
+
+
 def test_deny_domain_matches_subdomain() -> None:
     lists = LinkLists(deny_domains=frozenset({"pornhub.org"}))
     text = "https://www.pornhub.org/watch?v=1"
