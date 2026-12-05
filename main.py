@@ -15,7 +15,9 @@ from collections.abc import Sequence
 
 from app import __version__
 from app.bot import App, build_app
+from app.db.repositories import Repositories
 from app.utils.logging import setup_logging
+from app.utils.rights import check_startup_rights
 from app.utils.settings import ConfigError, Settings, load_settings
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,15 @@ async def run(check: bool) -> int:
             return 0
 
         allowed_updates = app.dispatcher.resolve_used_update_types()
+        try:
+            problems = await check_startup_rights(
+                app.bot,
+                Repositories.from_connection(app.conn),
+            )
+            logger.info("проверка прав бота: проблемных чатов %d", len(problems))
+        except Exception:
+            # Диагностика не должна мешать запуску модерации.
+            logger.exception("проверка прав бота не удалась, продолжаю запуск")
         logger.info("polling запущен, updates: %s", ", ".join(allowed_updates))
         await app.dispatcher.start_polling(app.bot, allowed_updates=allowed_updates)
         return 0
