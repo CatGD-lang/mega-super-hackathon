@@ -1,6 +1,8 @@
 @echo off
-git add .
+cd /d "%~dp0"
+git status -s
+git add -A
 git commit -m "Update"
-git push
-echo Gotovo! Faily otpravleny.
+git push "https://github.com" main
+echo Gotovo!
 pause
