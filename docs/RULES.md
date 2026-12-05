@@ -226,6 +226,7 @@
 | `handlers/moderation.py` | сообщение -> `ModerationRequest` без решений |
 | `handlers/commands.py` `/check` | `title`, `category`, `explain` |
 | `handlers/commands.py` `/mode` `/stats` | пороги чата и журнал событий |
+| `handlers/commands.py` `/wl` | белый список пользователей в БД |
 | `texts/ru.py` | названия категорий и severity |
 
 Правило без реализации в детекторе считается ошибкой конфигурации:

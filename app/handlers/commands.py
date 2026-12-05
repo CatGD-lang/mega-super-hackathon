@@ -1,4 +1,4 @@
-"""Базовые команды: /start, /help, /ping, /id, /health, /mode, /check, /stats."""
+"""Базовые команды: /start, /help, /ping, /id, /health, /mode, /check, /stats, /wl."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ def build_router() -> Router:
     router.message.register(cmd_mode, Command("mode"))
     router.message.register(cmd_check, Command("check"))
     router.message.register(cmd_stats, Command("stats"))
+    router.message.register(cmd_wl, Command("wl"))
     return router
 
 
@@ -209,3 +210,71 @@ async def cmd_stats(
             rules=rules or "—",
         )
     )
+
+
+def _whitelist_target(message: Message, args: str) -> int | None:
+    """Кого добавить/убрать: автор сообщения в ответе или явный user_id."""
+    reply = message.reply_to_message
+    if reply is not None and reply.from_user is not None:
+        return reply.from_user.id
+
+    token = args.strip().split(maxsplit=1)[0] if args.strip() else ""
+    if token.lstrip("-").isdigit():
+        return int(token)
+    return None
+
+
+async def cmd_wl(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    repos: Repositories,
+) -> None:
+    """Белый список пользователей чата: показать, добавить, убрать.
+
+    Пользователи из белого списка пропускаются сервисом модерации
+    целиком: ни находок, ни наказаний, ни событий.
+    """
+    if not await _require_admin(message, bot):
+        return
+    if message.chat.type == "private":
+        await message.answer(ru.GROUP_ONLY)
+        return
+
+    chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
+    parts = (command.args or "").strip().split(maxsplit=1)
+    action = parts[0].lower() if parts else "list"
+    rest = parts[1] if len(parts) > 1 else ""
+
+    if action == "list":
+        entries = await repos.whitelist.list(chat.chat_id)
+        if not entries:
+            await message.answer(ru.WL_EMPTY)
+            return
+        users = "\n".join(ru.WL_ENTRY.format(user_id=entry.user_id) for entry in entries)
+        await message.answer(ru.WL_LIST.format(count=len(entries), users=users))
+        return
+
+    if action not in {"add", "remove"}:
+        await message.answer(ru.WL_USAGE)
+        return
+
+    target = _whitelist_target(message, rest)
+    if target is None:
+        await message.answer(ru.WL_BAD_TARGET)
+        return
+
+    if action == "add":
+        added = await repos.whitelist.add(
+            chat.chat_id,
+            target,
+            added_by=message.from_user.id if message.from_user else None,
+            reason="manual",
+        )
+        template = ru.WL_ADDED if added else ru.WL_EXISTS
+        await message.answer(template.format(user_id=target))
+        return
+
+    removed = await repos.whitelist.remove(chat.chat_id, target)
+    template = ru.WL_REMOVED if removed else ru.WL_NOT_FOUND
+    await message.answer(template.format(user_id=target))

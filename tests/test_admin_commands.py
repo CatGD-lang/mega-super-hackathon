@@ -9,7 +9,7 @@ from aiogram.filters import CommandObject
 
 from app.analysis.base import ActionHint, Category, Finding, Severity, aggregate
 from app.db.repositories import Repositories
-from app.handlers.commands import cmd_check, cmd_mode, cmd_stats
+from app.handlers.commands import cmd_check, cmd_mode, cmd_stats, cmd_wl
 from app.texts import ru
 
 CHAT_ID = -1001
@@ -17,9 +17,14 @@ USER_ID = 42
 
 
 class FakeMessage:
-    def __init__(self, chat_type: str = "supergroup") -> None:
+    def __init__(self, chat_type: str = "supergroup", *, reply_user_id: int | None = None) -> None:
         self.chat = SimpleNamespace(id=CHAT_ID, type=chat_type, title="Тестовый чат")
         self.from_user = SimpleNamespace(id=USER_ID)
+        self.reply_to_message = (
+            SimpleNamespace(from_user=SimpleNamespace(id=reply_user_id))
+            if reply_user_id is not None
+            else None
+        )
         self.answers: list[str] = []
 
     async def answer(self, text: str, **kwargs: object) -> None:
@@ -184,3 +189,117 @@ async def test_stats_requires_admin(db: aiosqlite.Connection) -> None:
     await cmd_stats(message, FakeBot(status="member"), db, repos)  # type: ignore[arg-type]
 
     assert message.answers == [ru.ADMIN_ONLY]
+
+
+async def test_wl_add_by_id(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_wl(  # type: ignore[arg-type]
+        message,
+        CommandObject(args="add 777"),
+        FakeBot(),
+        repos,
+    )
+
+    assert await repos.whitelist.is_whitelisted(CHAT_ID, 777)
+    assert "777" in message.answers[-1]
+
+
+async def test_wl_add_by_reply(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage(reply_user_id=555)
+
+    await cmd_wl(  # type: ignore[arg-type]
+        message,
+        CommandObject(args="add"),
+        FakeBot(),
+        repos,
+    )
+
+    assert await repos.whitelist.is_whitelisted(CHAT_ID, 555)
+
+
+async def test_wl_add_twice_reports_existing(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    await repos.whitelist.add(CHAT_ID, 777)
+    message = FakeMessage()
+
+    await cmd_wl(message, CommandObject(args="add 777"), FakeBot(), repos)  # type: ignore[arg-type]
+
+    assert message.answers == [ru.WL_EXISTS.format(user_id=777)]
+
+
+async def test_wl_remove(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    await repos.whitelist.add(CHAT_ID, 777)
+    message = FakeMessage()
+
+    await cmd_wl(  # type: ignore[arg-type]
+        message,
+        CommandObject(args="remove 777"),
+        FakeBot(),
+        repos,
+    )
+
+    assert not await repos.whitelist.is_whitelisted(CHAT_ID, 777)
+    assert message.answers == [ru.WL_REMOVED.format(user_id=777)]
+
+
+async def test_wl_list_shows_entries(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    await repos.whitelist.add(CHAT_ID, 777)
+    await repos.whitelist.add(CHAT_ID, 888)
+    message = FakeMessage()
+
+    await cmd_wl(message, CommandObject(args=None), FakeBot(), repos)  # type: ignore[arg-type]
+
+    text = message.answers[-1]
+    assert "777" in text
+    assert "888" in text
+
+
+async def test_wl_list_empty(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_wl(message, CommandObject(args="list"), FakeBot(), repos)  # type: ignore[arg-type]
+
+    assert message.answers == [ru.WL_EMPTY]
+
+
+async def test_wl_bad_target(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_wl(  # type: ignore[arg-type]
+        message,
+        CommandObject(args="add @someone"),
+        FakeBot(),
+        repos,
+    )
+
+    assert message.answers == [ru.WL_BAD_TARGET]
+
+
+async def test_wl_requires_admin(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_wl(  # type: ignore[arg-type]
+        message,
+        CommandObject(args="add 777"),
+        FakeBot(status="member"),
+        repos,
+    )
+
+    assert message.answers == [ru.ADMIN_ONLY]
+    assert not await repos.whitelist.is_whitelisted(CHAT_ID, 777)
