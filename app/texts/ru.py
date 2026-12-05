@@ -19,6 +19,10 @@ HELP = """<b>Команды</b>
 /check &lt;текст&gt; — проверить текст без отправки
 /stats — статистика чата
 /wl — белый список пользователей
+/settings — все настройки чата
+/threshold — пороги review/block
+/lastlog — последние события
+/diag — диагностика и права бота
 
 <b>Режимы</b>
 <code>off</code> — бот ничего не делает
@@ -135,6 +139,65 @@ STATS = """<b>Статистика чата</b>
 {rules}"""
 
 STATS_FAIL = """<b>Статистика</b>
+Не удалось прочитать БД. Подробности в логах."""
+
+SETTINGS = """<b>Настройки чата</b>
+Режим: <code>{mode}</code>
+Порог review: <code>{review}</code>
+Порог block: <code>{block}</code>
+Варнов до мута: <code>{max_warnings}</code>
+Мут: <code>{mute}</code>
+Бан: <code>{ban}</code>
+Первое сообщение: <code>{first}</code>
+Редактирование: <code>{edit}</code>
+Лог-канал: <code>{log}</code>
+Белый список: <code>{whitelisted}</code>"""
+
+THRESHOLD_CURRENT = """<b>Пороги</b>
+Review: <code>{review}</code>
+Block: <code>{block}</code>
+
+Изменить: <code>/threshold 30 70</code>"""
+
+THRESHOLD_SET = """<b>Пороги обновлены</b>
+Review: <code>{review}</code>
+Block: <code>{block}</code>"""
+
+THRESHOLD_USAGE = "Использование: <code>/threshold review block</code>, например 30 70"
+
+THRESHOLD_INVALID = """Нужно <code>0 &lt;= review &lt; block &lt;= 100</code>.
+Например: <code>/threshold 30 70</code>"""
+
+LASTLOG_USAGE = "Использование: <code>/lastlog [1-20]</code>"
+
+LASTLOG_EMPTY = """<b>Журнал</b>
+Событий пока нет."""
+
+LASTLOG = """<b>Последние события</b>
+{events}"""
+
+LASTLOG_ENTRY = (
+    "<code>#{event_id}</code> {time} · {verdict} · "
+    "score <code>{score}</code> · {rule_id} · {action}"
+)
+
+DIAG = """<b>Диагностика</b>
+Версия: <code>{version}</code>
+БД: <code>{db}</code>
+Чатов: <code>{chats}</code>
+Событий: <code>{events}</code>
+Активных варнов: <code>{warnings}</code>
+Правил: <code>{rules}</code>
+Запрещённых доменов: <code>{domains}</code>
+Бот в чате: <code>{bot_status}</code>
+Удаление: <code>{can_delete}</code>
+Ограничение: <code>{can_restrict}</code>"""
+
+DIAG_BOT_MISSING = """<b>Права бота</b>
+Бот не администратор: удалять сообщения и наказывать не получится.
+Выдай права администратора и проверь /diag снова."""
+
+DIAG_FAIL = """<b>Диагностика</b>
 Не удалось прочитать БД. Подробности в логах."""
 
 WL_USAGE = """<b>Белый список</b>

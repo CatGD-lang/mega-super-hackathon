@@ -9,7 +9,8 @@
 - polling и graceful shutdown;
 - SQLite со схемой и миграциями (WAL, foreign keys);
 - команды `/start`, `/help`, `/ping`, `/id`, `/health`;
-- админ-команды `/mode`, `/check`, `/stats`, `/wl`;
+- админ-команды `/mode`, `/check`, `/stats`, `/wl`, `/settings`,
+  `/threshold`, `/lastlog`, `/diag`;
 - чёрный список доменов: `links_deny.json` + локальные host-файлы из `filters/`;
 - модерация сообщений, подписей и редактирований;
 - удаление, варн, мут, бан и уведомления админам;

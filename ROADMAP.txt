@@ -185,7 +185,7 @@ bot/
   5.3 handlers/moderation.py: message, caption, edited_message,
       ссылки из entities, источник пересылки  [готово]
   5.4 handlers/commands.py: /mode /check /stats /wl  [готово]
-      /settings /threshold /lastlog /diag  [не начат]
+      /settings /threshold /lastlog /diag  [готово]
   5.5 handlers/admin.py: кнопки «Оставить / Не наказывать / Удалить / Kick /
       Мут / Бан / В белый список», callback_data с event_id
       [готово: Оставить / Удалить / Предупредить / Мут / Кик / Бан /

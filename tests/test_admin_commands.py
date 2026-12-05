@@ -9,7 +9,16 @@ from aiogram.filters import CommandObject
 
 from app.analysis.base import ActionHint, Category, Finding, Severity, aggregate
 from app.db.repositories import Repositories
-from app.handlers.commands import cmd_check, cmd_mode, cmd_stats, cmd_wl
+from app.handlers.commands import (
+    cmd_check,
+    cmd_diag,
+    cmd_lastlog,
+    cmd_mode,
+    cmd_settings,
+    cmd_stats,
+    cmd_threshold,
+    cmd_wl,
+)
 from app.texts import ru
 
 CHAT_ID = -1001
@@ -32,10 +41,28 @@ class FakeMessage:
 
 
 class FakeBot:
-    def __init__(self, status: str = "administrator") -> None:
+    def __init__(
+        self,
+        status: str = "administrator",
+        *,
+        bot_status: str | None = None,
+        can_delete: bool = True,
+        can_restrict: bool = True,
+    ) -> None:
+        self.id = 999
+        # status — роль автора команды, bot_status — роль самого бота.
         self.status = status
+        self.bot_status = bot_status or status
+        self.can_delete = can_delete
+        self.can_restrict = can_restrict
 
     async def get_chat_member(self, chat_id: int, user_id: int) -> object:
+        if user_id == self.id:
+            return SimpleNamespace(
+                status=self.bot_status,
+                can_delete_messages=self.can_delete,
+                can_restrict_members=self.can_restrict,
+            )
         return SimpleNamespace(status=self.status)
 
 
@@ -303,3 +330,131 @@ async def test_wl_requires_admin(db: aiosqlite.Connection) -> None:
 
     assert message.answers == [ru.ADMIN_ONLY]
     assert not await repos.whitelist.is_whitelisted(CHAT_ID, 777)
+
+
+async def test_settings_shows_chat_configuration(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    await repos.chats.update(
+        CHAT_ID,
+        mode="auto",
+        max_warnings=5,
+        log_channel_id=-1009,
+    )
+    await repos.whitelist.add(CHAT_ID, 777)
+    message = FakeMessage()
+
+    await cmd_settings(message, FakeBot(), repos)  # type: ignore[arg-type]
+
+    text = message.answers[-1]
+    assert "auto" in text
+    assert "<code>5</code>" in text
+    assert "<code>-1009</code>" in text
+    assert "<code>1</code>" in text  # белый список
+    assert "1 ч" in text
+
+
+async def test_settings_is_group_only(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    message = FakeMessage(chat_type="private")
+
+    await cmd_settings(message, FakeBot(), repos)  # type: ignore[arg-type]
+
+    assert message.answers == [ru.GROUP_ONLY]
+
+
+async def test_threshold_updates_chat(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_threshold(message, CommandObject(args="20 60"), FakeBot(), repos)  # type: ignore[arg-type]
+
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None
+    assert (chat.review_threshold, chat.block_threshold) == (20, 60)
+    assert "20" in message.answers[-1] and "60" in message.answers[-1]
+
+
+async def test_threshold_rejects_invalid_range(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_threshold(message, CommandObject(args="80 20"), FakeBot(), repos)  # type: ignore[arg-type]
+
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None
+    assert (chat.review_threshold, chat.block_threshold) == (30, 70)
+    assert message.answers == [ru.THRESHOLD_INVALID]
+
+
+async def test_threshold_shows_current_and_rejects_garbage(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_threshold(message, CommandObject(args=None), FakeBot(), repos)  # type: ignore[arg-type]
+    assert "<code>30</code>" in message.answers[-1]
+
+    await cmd_threshold(message, CommandObject(args="высоко 70"), FakeBot(), repos)  # type: ignore[arg-type]
+    assert message.answers[-1] == ru.THRESHOLD_USAGE
+
+
+async def test_lastlog_lists_recent_events(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    await repos.events.add(
+        CHAT_ID,
+        verdict="block",
+        score=80,
+        rule_id="spam_rule",
+        action="delete+ban",
+        message_id=10,
+    )
+    message = FakeMessage()
+
+    await cmd_lastlog(message, CommandObject(args="5"), FakeBot(), repos)  # type: ignore[arg-type]
+
+    text = message.answers[-1]
+    assert "spam_rule" in text
+    assert "block" in text
+    assert "<code>80</code>" in text
+    assert "delete+ban" in text
+
+
+async def test_lastlog_empty_and_usage(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_lastlog(message, CommandObject(args=None), FakeBot(), repos)  # type: ignore[arg-type]
+    assert message.answers == [ru.LASTLOG_EMPTY]
+
+    await cmd_lastlog(message, CommandObject(args="abc"), FakeBot(), repos)  # type: ignore[arg-type]
+    assert message.answers[-1] == ru.LASTLOG_USAGE
+
+
+async def test_diag_reports_rules_lists_and_rights(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_diag(message, FakeBot(), db, repos)  # type: ignore[arg-type]
+
+    text = message.answers[-1]
+    assert "administrator" in text
+    assert "Правил" in text
+    assert "Запрещённых доменов" in text
+    assert message.answers[-1] != ru.DIAG_BOT_MISSING
+
+
+async def test_diag_warns_when_bot_is_not_admin(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+    bot = FakeBot(bot_status="member", can_delete=False, can_restrict=False)
+
+    await cmd_diag(message, bot, db, repos)  # type: ignore[arg-type]
+
+    assert message.answers[-1] == ru.DIAG_BOT_MISSING

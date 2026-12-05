@@ -6,17 +6,23 @@ import time
 
 import aiosqlite
 from aiogram import Bot, Router
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import Message
 
 from app import __version__
+from app.analysis.lists import load_link_lists
+from app.analysis.rules import load_ruleset
 from app.db.repositories import Repositories
 from app.filters.roles import is_chat_admin
 from app.middlewares.throttle import ThrottleMiddleware
 from app.services.moderation import ModerationService
+from app.services.strikes import format_duration
 from app.texts import ru
 
 MODES = frozenset({"off", "review", "auto"})
+LASTLOG_DEFAULT = 5
+LASTLOG_MAX = 20
 
 
 def build_router() -> Router:
@@ -34,6 +40,10 @@ def build_router() -> Router:
     router.message.register(cmd_check, Command("check"))
     router.message.register(cmd_stats, Command("stats"))
     router.message.register(cmd_wl, Command("wl"))
+    router.message.register(cmd_settings, Command("settings"))
+    router.message.register(cmd_threshold, Command("threshold"))
+    router.message.register(cmd_lastlog, Command("lastlog"))
+    router.message.register(cmd_diag, Command("diag"))
     return router
 
 
@@ -282,3 +292,182 @@ async def cmd_wl(
     removed = await repos.whitelist.remove(chat.chat_id, target)
     template = ru.WL_REMOVED if removed else ru.WL_NOT_FOUND
     await message.answer(template.format(user_id=target))
+
+
+async def cmd_settings(
+    message: Message,
+    bot: Bot,
+    repos: Repositories,
+) -> None:
+    """Показать все настройки текущего чата одним сообщением."""
+    if not await _require_admin(message, bot):
+        return
+    if message.chat.type == "private":
+        await message.answer(ru.GROUP_ONLY)
+        return
+
+    chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
+    whitelisted = await repos.whitelist.list(chat.chat_id)
+    await message.answer(
+        ru.SETTINGS.format(
+            mode=chat.mode,
+            review=chat.review_threshold,
+            block=chat.block_threshold,
+            max_warnings=chat.max_warnings,
+            mute=format_duration(chat.mute_duration),
+            ban=format_duration(chat.ban_duration),
+            first=chat.first_message_action,
+            edit=chat.edit_policy,
+            log=chat.log_channel_id if chat.log_channel_id is not None else "—",
+            whitelisted=len(whitelisted),
+        )
+    )
+
+
+async def cmd_threshold(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    repos: Repositories,
+) -> None:
+    """Показать или изменить пороги review/block текущего чата."""
+    if not await _require_admin(message, bot):
+        return
+    if message.chat.type == "private":
+        await message.answer(ru.GROUP_ONLY)
+        return
+
+    chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
+    parts = (command.args or "").split()
+    if not parts:
+        await message.answer(
+            ru.THRESHOLD_CURRENT.format(
+                review=chat.review_threshold,
+                block=chat.block_threshold,
+            )
+        )
+        return
+    if len(parts) != 2:
+        await message.answer(ru.THRESHOLD_USAGE)
+        return
+
+    try:
+        review, block = int(parts[0]), int(parts[1])
+    except ValueError:
+        await message.answer(ru.THRESHOLD_USAGE)
+        return
+    if not 0 <= review < block <= 100:
+        await message.answer(ru.THRESHOLD_INVALID)
+        return
+
+    await repos.chats.update(
+        chat.chat_id,
+        review_threshold=review,
+        block_threshold=block,
+    )
+    await message.answer(ru.THRESHOLD_SET.format(review=review, block=block))
+
+
+async def cmd_lastlog(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    repos: Repositories,
+) -> None:
+    """Последние события модерации текущего чата."""
+    if not await _require_admin(message, bot):
+        return
+
+    raw = (command.args or "").strip()
+    if raw and not raw.isdigit():
+        await message.answer(ru.LASTLOG_USAGE)
+        return
+    limit = max(1, min(int(raw), LASTLOG_MAX)) if raw else LASTLOG_DEFAULT
+
+    chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
+    events = await repos.events.recent(chat_id=chat.chat_id, limit=limit)
+    if not events:
+        await message.answer(ru.LASTLOG_EMPTY)
+        return
+
+    lines = "\n".join(
+        ru.LASTLOG_ENTRY.format(
+            event_id=event.id,
+            time=time.strftime("%d.%m %H:%M", time.localtime(event.created_at)),
+            verdict=event.verdict,
+            score=event.score,
+            rule_id=event.rule_id or "—",
+            action=event.action,
+        )
+        for event in events
+    )
+    await message.answer(ru.LASTLOG.format(events=lines))
+
+
+async def cmd_diag(
+    message: Message,
+    bot: Bot,
+    db: aiosqlite.Connection,
+    repos: Repositories,
+) -> None:
+    """Диагностика: БД, правила, списки и права бота в чате."""
+    if not await _require_admin(message, bot):
+        return
+
+    chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
+    try:
+        async with db.execute("SELECT COUNT(*) AS n FROM chats") as cur:
+            chats = int((await cur.fetchone())["n"])
+        async with db.execute("SELECT COUNT(*) AS n FROM events") as cur:
+            events = int((await cur.fetchone())["n"])
+        async with db.execute(
+            """
+            SELECT COUNT(*) AS n FROM warnings
+            WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            (int(time.time()),),
+        ) as cur:
+            warnings = int((await cur.fetchone())["n"])
+    except Exception:
+        await message.answer(ru.DIAG_FAIL)
+        return
+
+    rules = len(load_ruleset().select())
+    domains = len(load_link_lists().deny_domains)
+    status, can_delete, can_restrict = await _bot_rights(bot, chat.chat_id)
+
+    await message.answer(
+        ru.DIAG.format(
+            version=__version__,
+            db="ok",
+            chats=chats,
+            events=events,
+            warnings=warnings,
+            rules=rules,
+            domains=domains,
+            bot_status=status,
+            can_delete=_yes_no(can_delete),
+            can_restrict=_yes_no(can_restrict),
+        )
+    )
+    if status not in {"administrator", "creator"}:
+        await message.answer(ru.DIAG_BOT_MISSING)
+
+
+async def _bot_rights(bot: Bot, chat_id: int) -> tuple[str, bool, bool]:
+    """Статус бота в чате и ключевые права для модерации."""
+    try:
+        member = await bot.get_chat_member(chat_id, bot.id)
+    except TelegramAPIError:
+        return "unknown", False, False
+
+    raw_status = getattr(member, "status", "unknown")
+    status = str(getattr(raw_status, "value", raw_status))
+    owner = status == "creator"
+    can_delete = owner or bool(getattr(member, "can_delete_messages", False))
+    can_restrict = owner or bool(getattr(member, "can_restrict_members", False))
+    return status, can_delete, can_restrict
+
+
+def _yes_no(value: bool) -> str:
+    return "да" if value else "нет"
