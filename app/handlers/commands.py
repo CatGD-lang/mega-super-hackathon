@@ -12,6 +12,7 @@ from aiogram.types import Message
 from app import __version__
 from app.db.repositories import Repositories
 from app.filters.roles import is_chat_admin
+from app.middlewares.throttle import ThrottleMiddleware
 from app.services.moderation import ModerationService
 from app.texts import ru
 
@@ -21,6 +22,9 @@ MODES = frozenset({"off", "review", "auto"})
 def build_router() -> Router:
     """Новый роутер на каждую сборку приложения (удобно для тестов)."""
     router = Router(name="commands")
+    # Антифлуд только для команд: модерация сообщений не должна
+    # пропускать обновления, иначе флуд обойдёт фильтр.
+    router.message.outer_middleware(ThrottleMiddleware())
     router.message.register(cmd_start, CommandStart())
     router.message.register(cmd_help, Command("help"))
     router.message.register(cmd_ping, Command("ping"))

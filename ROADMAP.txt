@@ -178,7 +178,8 @@ bot/
   5.0 runnable skeleton: main.py polling + --check, /start /help /ping
       /id /health, membership add/remove, ContextMiddleware, error handler,
       README и run.cmd/run.ps1 (запуск без активации venv)  [готово]
-  5.1 middlewares: logging [готово], throttle [не начат]
+  5.1 middlewares: logging, throttle для команд, защита от петель
+      (сообщения ботов не анализируются)  [готово]
   5.2 filters: chat.py — только включённые группы/супергруппы  [готово]
       roles.py: is_chat_admin для админ-команд  [готово]
   5.3 handlers/moderation.py: message, caption, edited_message,

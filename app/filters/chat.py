@@ -31,6 +31,11 @@ class SupportedChatFilter(BaseFilter):
         chat = message.chat
         if chat.type not in SUPPORTED_CHAT_TYPES:
             return False
+        # Защита от петель: сообщения ботов, включая анонимных админов,
+        # не анализируем и не наказываем.
+        user = message.from_user
+        if user is not None and getattr(user, "is_bot", False):
+            return False
         if app_settings.allowed_chat_ids and chat.id not in app_settings.allowed_chat_ids:
             return False
 

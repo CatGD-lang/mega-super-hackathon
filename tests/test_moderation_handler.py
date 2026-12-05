@@ -149,6 +149,17 @@ async def test_supported_chat_filter() -> None:
     assert await chat_filter(make_message(), settings, disabled) is False  # type: ignore[arg-type]
 
 
+async def test_messages_from_bots_are_skipped() -> None:
+    """Петля: бот не должен модерировать сообщения других ботов и свои."""
+    settings = Settings(bot_token="1:x", allowed_chat_ids=())
+    chat_filter = SupportedChatFilter()
+    bot_message = make_message(
+        from_user=SimpleNamespace(id=999, username="helper", full_name="Bot", is_bot=True)
+    )
+
+    assert await chat_filter(bot_message, settings, FakeRepos()) is False  # type: ignore[arg-type]
+
+
 async def test_allowed_chat_ids_restrict_processing() -> None:
     settings = Settings(bot_token="1:x", allowed_chat_ids=(-2002,))
     chat_filter = SupportedChatFilter()
