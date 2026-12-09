@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
+import logging
+import pkgutil
 import time
 
 import aiosqlite
@@ -10,6 +13,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandObject
 from aiogram.types import Message
 
+import app.handlers as _handlers_pkg
 from app import __version__
 from app.analysis.lists import load_link_lists
 from app.analysis.rules import load_ruleset
@@ -19,16 +23,23 @@ from app.filters.roles import ensure_allowed
 
 # Импорт регистрирует хендлеры в реестре: extras (стоп-слова, иммунитет, журнал,
 # правила, /me), manual (ручная модерация), pins (закрепы и настройки варнов).
-from app.handlers import (
-    extras,  # noqa: F401
-    manual,  # noqa: F401
-    pins,  # noqa: F401
-)
 from app.middlewares.command_gate import CommandGate
 from app.services.moderation import ModerationService
 from app.services.strikes import format_duration
 from app.services.warn_settings import describe_chat_limit
 from app.texts import ru
+
+# Модули с @handler(...) подключаются автоматически: достаточно положить файл в app/handlers.
+_NOT_COMMAND_MODULES = frozenset(
+    {"commands", "admin", "errors", "membership", "members", "moderation", "__init__"}
+)
+for _module in pkgutil.iter_modules(_handlers_pkg.__path__):
+    if _module.name in _NOT_COMMAND_MODULES:
+        continue
+    try:
+        importlib.import_module(f"{_handlers_pkg.__name__}.{_module.name}")
+    except Exception:  # noqa: BLE001 - сломанный модуль не должен ронять бота
+        logging.getLogger(__name__).exception("модуль команд %s не загружен", _module.name)
 
 MODES = frozenset({"off", "review", "auto"})
 LASTLOG_DEFAULT = 5

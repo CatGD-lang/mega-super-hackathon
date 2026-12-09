@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 
 from aiogram import Bot, Router
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.enums import ChatMemberStatus
 from aiogram.types import ChatMemberUpdated
 
@@ -36,8 +37,18 @@ def _is_member(member: object) -> bool:
 
 def build_router() -> Router:
     router = Router(name="members")
-    router.chat_member.register(on_member_update)
+    router.chat_member.register(_record_and_pass)
     return router
+
+
+async def _record_and_pass(event: ChatMemberUpdated, bot: Bot, repos: Repositories) -> None:
+    """Записать участника и отдать событие дальше.
+
+    Обработчик без фильтра иначе «съел» бы каждое chat_member, и следующие
+    роутеры (режим атаки ``kickall`` в ``lockdown``) его не увидели бы.
+    """
+    await on_member_update(event, bot, repos)
+    raise SkipHandler
 
 
 async def on_member_update(event: ChatMemberUpdated, bot: Bot, repos: Repositories) -> None:

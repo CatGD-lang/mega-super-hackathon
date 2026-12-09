@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from dataclasses import dataclass
 
 import aiosqlite
@@ -26,6 +27,8 @@ from app.utils.settings import Settings
 
 # Одно уведомление на пару (чат, автор) не чаще раза в 30 секунд.
 NOTIFY_COOLDOWN_SECONDS = 30
+# Необязательные модули с собственным роутером (подключаются, если файл существует).
+EXTRA_ROUTER_MODULES = ("lockdown", "queue")
 
 
 @dataclass(slots=True)
@@ -83,6 +86,16 @@ def create_dispatcher(
     dispatcher.include_router(admin.build_router())
     dispatcher.include_router(membership.build_router())
     dispatcher.include_router(members.build_router())
+    # Дополнительные роутеры (события участников и т.п.): любой модуль app/handlers/<имя>.py
+    # с функцией build_router() из списка EXTRA_ROUTER_MODULES подключается до модерации.
+    for module_name in EXTRA_ROUTER_MODULES:
+        try:
+            module = importlib.import_module(f"app.handlers.{module_name}")
+        except ModuleNotFoundError:
+            continue
+        build = getattr(module, "build_router", None)
+        if build is not None:
+            dispatcher.include_router(build())
     dispatcher.include_router(moderation.build_router())
     dispatcher.errors.register(on_error)
     return dispatcher

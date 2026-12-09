@@ -304,7 +304,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="ответом: !дел",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "report",
         ru=("репорт", "жалоба"),
         access=ALL,
@@ -363,23 +363,25 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!варнэкшн mute 2h",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "unmuteall",
         ru=("размутвсех",),
         access=ADM,
-        summary="снять ограничения со всех участников",
-        example="!размутвсех",
+        summary="снять муты, выданные ботом за последний срок",
+        args="<срок>",
+        example="!размутвсех 2h",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "unbanall",
         ru=("разбанвсех",),
         access=ADM,
-        summary="разбанить всех забаненных ботом",
-        example="!разбанвсех",
+        summary="разбанить забаненных ботом за последний срок",
+        args="<срок>",
+        example="!разбанвсех 1d",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "ro",
         ru=("тишина",),
         access=MOD,
@@ -388,7 +390,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!тишина 30м",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "rooff",
         ru=("тишинаоткл",),
         access=MOD,
@@ -396,7 +398,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!тишинаоткл",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "kickall",
         ru=("рейд",),
         access=ADM,
@@ -405,7 +407,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!рейд 15м",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "kickalloff",
         ru=("рейдстоп",),
         access=ADM,
@@ -431,7 +433,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="ответом: !иммунитет",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "staff",
         ru=("штат",),
         access=ADM,
@@ -439,7 +441,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!штат",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "staffadd",
         ru=("назначить",),
         access=ADM,
@@ -448,7 +450,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="ответом: !назначить moderator",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "staffdel",
         ru=("уволить",),
         access=ADM,
@@ -483,12 +485,13 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!я",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "status",
         ru=("статус",),
         access=AUD,
-        summary="состояние защиты чата",
-        example="!статус",
+        summary="данные участника: вход, варны, наказания",
+        args="<цель>",
+        example="!статус @user",
         scope=G,
     ),
     CommandSpec(
@@ -516,7 +519,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!логудал",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "queue",
         ru=("очередь",),
         access=AUD,
@@ -524,7 +527,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!очередь",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "case",
         ru=("случай",),
         access=AUD,
@@ -533,7 +536,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!случай 15",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "export",
         ru=("экспорт",),
         access=ADM,

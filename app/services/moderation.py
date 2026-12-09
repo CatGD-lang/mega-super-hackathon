@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -49,6 +50,12 @@ from app.services.strikes import (
     render_template,
 )
 from app.texts import ru
+
+logger = logging.getLogger(__name__)
+
+# Наказания, которые попадают в реестр ``punishments`` (основа для unmute/unban,
+# unmuteall/unbanall и журнала). Варн живёт в ``warnings``.
+_RECORDED_PUNISHMENTS = frozenset({Punishment.MUTE, Punishment.KICK, Punishment.BAN})
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +261,16 @@ class ModerationService:
             actions.append(notify)
 
         event_id = await self._record(chat, request, verdict, actions)
+        if decision.punishment in _RECORDED_PUNISHMENTS and request.user_id is not None:
+            await self._record_punishment(
+                chat.chat_id,
+                request.user_id,
+                decision.punishment.value,
+                duration=decision.duration,
+                source="auto",
+                reason=decision.reason,
+                event_id=event_id,
+            )
         await self._apply(actions)
         return ModerationOutcome(
             verdict=verdict,
@@ -357,14 +374,25 @@ class ModerationService:
                 action in {review_keys.MUTE, review_keys.KICK, review_keys.BAN}
                 and user_id is not None
             ):
+                duration = self._manual_duration(chat, action)
                 actions.append(
                     ModerationAction(
                         kind=ActionKind(action),
                         chat_id=chat.chat_id,
                         user_id=user_id,
                         message_id=message_id,
-                        duration=self._manual_duration(chat, action),
+                        duration=duration,
                     )
+                )
+                await self._record_punishment(
+                    chat.chat_id,
+                    user_id,
+                    str(action),
+                    duration=duration,
+                    source="manual",
+                    reason="review",
+                    event_id=event_id,
+                    moderator_id=moderator_id,
                 )
 
         await self._apply(actions)
@@ -374,6 +402,44 @@ class ModerationService:
             actions=tuple(actions),
             applied=applied,
         )
+
+    async def _record_punishment(
+        self,
+        chat_id: int,
+        user_id: int,
+        kind: str,
+        *,
+        duration: int,
+        source: str,
+        reason: str,
+        event_id: int | None,
+        moderator_id: int | None = None,
+    ) -> None:
+        """Записать санкцию в реестр ``punishments``.
+
+        Без этой записи ``unmuteall``/``unbanall`` не видят наказания бота.
+        Сбой записи не должен срывать модерацию: санкция всё равно применяется.
+        """
+        punishments = getattr(self.repos, "punishments", None)
+        if punishments is None:
+            return
+        now = int(self.clock())
+        # kick снимается сразу, у мута и бана 0 значит «навсегда».
+        until = now + duration if duration > 0 and kind != "kick" else None
+        try:
+            await punishments.add(
+                chat_id,
+                user_id,
+                kind,
+                source=source,
+                until=until,
+                moderator_id=moderator_id,
+                reason=reason or "",
+                event_id=event_id,
+                now=now,
+            )
+        except Exception:
+            logger.exception("не удалось записать наказание %s в чате %s", kind, chat_id)
 
     @staticmethod
     def _manual_duration(chat: Chat, action: str) -> int:
@@ -555,6 +621,22 @@ class ModerationService:
     # --- запись --------------------------------------------------------
 
     async def _record(
+        self,
+        chat: Chat,
+        request: ModerationRequest,
+        verdict: Verdict,
+        actions: list[ModerationAction],
+    ) -> int:
+        event_id = await self._record_event(chat, request, verdict, actions)
+        # Текст храним только у флаговых инцидентов (см. app.services.queue).
+        from app.services.queue import record_incident_text
+
+        await record_incident_text(
+            self.repos, event_id, chat.chat_id, request.text, verdict, now=int(self.clock())
+        )
+        return event_id
+
+    async def _record_event(
         self,
         chat: Chat,
         request: ModerationRequest,
