@@ -138,21 +138,32 @@ def make_fake_transport(corpus: Sequence[dict]):
     return transport
 
 
+def make_trained_transport(classifier):
+    """Транспорт, вызывающий обученную модель прямо в процессе (без сети и без HTTP)."""
+
+    def transport(url: str, body: bytes, timeout: float) -> bytes:
+        text = json.loads(body)["text"]
+        return json.dumps(classifier.predict(text).to_payload()).encode()
+
+    return transport
+
+
 def build_manager(
     corpus: Sequence[dict] | None = None,
     *,
     hybrid: bool = False,
     w_regex: float = DEFAULT_W_REGEX,
     w_model: float = DEFAULT_W_MODEL,
+    transport=None,
 ) -> AnalysisManager:
-    """Менеджер без внешней сети: чистый regex или гибрид с фейковой моделью."""
+    """Менеджер без внешней сети: чистый regex или гибрид (фейковая/обученная модель)."""
     manager = create_manager(load_ruleset(), classifier=ClassifierSettings())
     if hybrid:
         model = ClassifierDetector(
             FAKE_MODEL_URL,
             w_regex=w_regex,
             w_model=w_model,
-            transport=make_fake_transport(corpus or []),
+            transport=transport or make_fake_transport(corpus or []),
         )
         manager.detectors = (*manager.detectors, model)
     return manager
@@ -205,7 +216,36 @@ async def compare(corpus: Sequence[dict]) -> tuple[Metrics, Metrics]:
     return regex, hybrid
 
 
-def format_comparison(regex: Metrics, hybrid: Metrics) -> str:
+def load_trained_model():
+    """Обученная модель сервиса и отложенная часть корпуса (проверка отсутствия утечки)."""
+    from classifier_service.dataset import split_corpus, text_hash
+    from classifier_service.engine import MODEL_PATH, TextClassifier
+
+    classifier = TextClassifier.load(MODEL_PATH)
+    _, test = split_corpus(
+        load_corpus(),
+        seed=classifier.meta.get("seed", 42),
+        test_size=classifier.meta.get("test_size", 0.3),
+    )
+    trained_on = set(classifier.meta.get("train_hashes", ()))
+    if any(text_hash(item["text"]) in trained_on for item in test):
+        raise RuntimeError("утечка: отложенный пример есть в обучающей выборке, переобучите модель")
+    return classifier, test
+
+
+async def compare_trained(classifier, test: Sequence[dict]) -> tuple[Metrics, Metrics]:
+    """Regex против гибрида с настоящей моделью на отложенной части (вызов в процессе)."""
+    regex = compute_metrics(await run_corpus(test, build_manager()))
+    hybrid_manager = build_manager(hybrid=True, transport=make_trained_transport(classifier))
+    hybrid = compute_metrics(await run_corpus(test, hybrid_manager))
+    return regex, hybrid
+
+
+def format_comparison(
+    regex: Metrics,
+    hybrid: Metrics,
+    note: str = "Модель: фейковый транспорт по разметке корпуса (верхняя граница), без сети.",
+) -> str:
     rows = [
         ("Precision", regex.precision, hybrid.precision),
         ("Recall", regex.recall, hybrid.recall),
@@ -216,7 +256,7 @@ def format_comparison(regex: Metrics, hybrid: Metrics) -> str:
     ]
     lines = [f"{'Метрика':<18}{'regex':>9}{'гибрид':>9}{'дельта':>9}"]
     lines += [f"{name:<18}{a:>9.1%}{b:>9.1%}{b - a:>+9.1%}" for name, a, b in rows]
-    lines.append("Модель: фейковый транспорт по разметке корпуса (верхняя граница), без сети.")
+    lines.append(note)
     return "\n".join(lines)
 
 
@@ -227,10 +267,26 @@ async def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="сравнить чистый regex и гибрид с фейковой моделью",
     )
+    parser.add_argument(
+        "--model",
+        choices=("oracle", "trained"),
+        default="oracle",
+        help="для --compare: oracle - фейковая модель по разметке (весь корпус); "
+        "trained - обученная classifier_service на отложенной части",
+    )
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     corpus = load_corpus()
+    if args.compare and args.model == "trained":
+        classifier, test = load_trained_model()
+        regex, hybrid = await compare_trained(classifier, test)
+        note = (
+            f"Модель: обученная TF-IDF+LogReg, отложенная часть: {len(test)} сообщений "
+            f"(безопасных: {regex.safe_total}), вызов в процессе, без сети."
+        )
+        print(format_comparison(regex, hybrid, note))
+        return 0
     if args.compare:
         print(format_comparison(*await compare(corpus)))
         return 0
