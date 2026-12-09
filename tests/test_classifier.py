@@ -109,6 +109,43 @@ def test_breaker_opens_and_recovers() -> None:
     assert len(transport.calls) == 3
 
 
+def test_breaker_defaults_are_three_failures_and_30_seconds() -> None:
+    clock = Clock()
+    detector = ClassifierDetector(URL, transport=FakeTransport(OSError("down")), clock=clock)
+    assert (detector.failure_threshold, detector.cooldown) == (3, 30.0)
+    for _ in range(2):
+        detector.detect(content())
+    assert not detector.circuit_open
+    detector.detect(content())
+    assert detector.circuit_open
+    clock.now += 29
+    assert detector.circuit_open
+    clock.now += 2
+    assert not detector.circuit_open
+
+
+def test_failed_probe_reopens_breaker_immediately() -> None:
+    clock = Clock()
+    transport = FakeTransport(OSError("down"))
+    detector = make(transport, failure_threshold=3, cooldown=10, clock=clock)
+    for _ in range(3):
+        detector.detect(content())
+    assert detector.circuit_open
+    assert len(transport.calls) == 3
+
+    clock.now += 11
+    assert detector.detect(content()) == ()  # пробный запрос провалился
+    assert len(transport.calls) == 4
+    assert detector.circuit_open  # одного сбоя достаточно
+
+
+def test_assess_distinguishes_no_answer_from_clean() -> None:
+    clean = make(FakeTransport({"label": "ok", "score": 0.9, "categories": []}))
+    result = clean.assess(content())
+    assert result is not None and result.risk == 0.0 and not result.flagged
+    assert make(FakeTransport(OSError("down"))).assess(content()) is None
+
+
 def test_success_resets_failure_counter() -> None:
     transport = FakeTransport(
         OSError("down"),

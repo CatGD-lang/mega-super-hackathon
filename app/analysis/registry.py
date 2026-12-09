@@ -79,5 +79,14 @@ def build_detectors(
 
     settings = classifier if classifier is not None else ClassifierSettings.from_env()
     if settings.enabled and (only is None or CLASSIFIER_NAME in only):
-        detectors.append(ClassifierDetector(settings.url, timeout=settings.timeout))
+        detectors.append(
+            ClassifierDetector(
+                settings.url,
+                timeout=settings.timeout,
+                failure_threshold=settings.failure_threshold,
+                cooldown=settings.cooldown,
+                w_regex=settings.w_regex,
+                w_model=settings.w_model,
+            )
+        )
     return tuple(detectors)

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import math
@@ -19,7 +20,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.analysis.manager import AnalysisContext, create_manager  # noqa: E402
+from app.analysis.detectors.classifier import (  # noqa: E402
+    DEFAULT_W_MODEL,
+    DEFAULT_W_REGEX,
+    ClassifierDetector,
+    ClassifierSettings,
+)
+from app.analysis.manager import AnalysisContext, AnalysisManager, create_manager  # noqa: E402
 from app.analysis.rules import load_ruleset  # noqa: E402
 
 CORPUS_PATH = ROOT / "tests" / "corpus" / "corpus.jsonl"
@@ -110,8 +117,51 @@ def load_corpus(path: Path = CORPUS_PATH) -> list[dict]:
     return [json.loads(line) for line in lines if line.strip()]
 
 
-async def run_corpus(corpus: Sequence[dict]) -> list[Sample]:
-    manager = create_manager(load_ruleset())
+FAKE_MODEL_URL = "http://fake-model.local/classify"
+# Ответ идеализированной модели по разметке корпуса: (label, score, categories).
+_FAKE_ANSWERS = {
+    "block": ("scam", 0.95, ["SCAM"]),
+    "review": ("suspicious", 0.7, ["SUSPICIOUS"]),
+    "safe": ("ok", 0.95, []),
+}
+
+
+def make_fake_transport(corpus: Sequence[dict]):
+    """Транспорт-«модель» без сети: отвечает по метке корпуса (верхняя граница качества)."""
+    labels = {item["text"]: item["label"] for item in corpus}
+
+    def transport(url: str, body: bytes, timeout: float) -> bytes:
+        text = json.loads(body)["text"]
+        label, score, categories = _FAKE_ANSWERS[labels.get(text, "safe")]
+        return json.dumps({"label": label, "score": score, "categories": categories}).encode()
+
+    return transport
+
+
+def build_manager(
+    corpus: Sequence[dict] | None = None,
+    *,
+    hybrid: bool = False,
+    w_regex: float = DEFAULT_W_REGEX,
+    w_model: float = DEFAULT_W_MODEL,
+) -> AnalysisManager:
+    """Менеджер без внешней сети: чистый regex или гибрид с фейковой моделью."""
+    manager = create_manager(load_ruleset(), classifier=ClassifierSettings())
+    if hybrid:
+        model = ClassifierDetector(
+            FAKE_MODEL_URL,
+            w_regex=w_regex,
+            w_model=w_model,
+            transport=make_fake_transport(corpus or []),
+        )
+        manager.detectors = (*manager.detectors, model)
+    return manager
+
+
+async def run_corpus(
+    corpus: Sequence[dict], manager: AnalysisManager | None = None
+) -> list[Sample]:
+    manager = manager or create_manager(load_ruleset())
     samples: list[Sample] = []
     for item in corpus:
         started = time.perf_counter()
@@ -148,10 +198,43 @@ def format_report(m: Metrics) -> str:
     )
 
 
-async def main() -> int:
+async def compare(corpus: Sequence[dict]) -> tuple[Metrics, Metrics]:
+    """Метрики чистого regex и гибрида с фейковой моделью на одном корпусе."""
+    regex = compute_metrics(await run_corpus(corpus, build_manager()))
+    hybrid = compute_metrics(await run_corpus(corpus, build_manager(corpus, hybrid=True)))
+    return regex, hybrid
+
+
+def format_comparison(regex: Metrics, hybrid: Metrics) -> str:
+    rows = [
+        ("Precision", regex.precision, hybrid.precision),
+        ("Recall", regex.recall, hybrid.recall),
+        ("F1", regex.f1, hybrid.f1),
+        ("FPR (безопасные)", regex.false_positive_rate, hybrid.false_positive_rate),
+        ("Block precision", regex.block_precision, hybrid.block_precision),
+        ("Block recall", regex.block_recall, hybrid.block_recall),
+    ]
+    lines = [f"{'Метрика':<18}{'regex':>9}{'гибрид':>9}{'дельта':>9}"]
+    lines += [f"{name:<18}{a:>9.1%}{b:>9.1%}{b - a:>+9.1%}" for name, a, b in rows]
+    lines.append("Модель: фейковый транспорт по разметке корпуса (верхняя граница), без сети.")
+    return "\n".join(lines)
+
+
+async def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Офлайн-метрики анализа на корпусе.")
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="сравнить чистый regex и гибрид с фейковой моделью",
+    )
+    args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    samples = await run_corpus(load_corpus())
+    corpus = load_corpus()
+    if args.compare:
+        print(format_comparison(*await compare(corpus)))
+        return 0
+    samples = await run_corpus(corpus)
     print(format_report(compute_metrics(samples)))
     return 0
 

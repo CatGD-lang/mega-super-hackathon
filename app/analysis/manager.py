@@ -24,6 +24,12 @@ from app.analysis.base import (
     VerdictAction,
     aggregate,
 )
+from app.analysis.detectors.classifier import (
+    ClassifierDetector,
+    ClassifierSettings,
+    ModelAssessment,
+)
+from app.analysis.hybrid import blend_findings
 from app.analysis.links import LinkExtraction, extract_links
 from app.analysis.normalize import normalize_text
 from app.analysis.registry import build_detectors
@@ -48,6 +54,7 @@ class AnalysisContext:
     entities: tuple[dict, ...] = ()
     forward_from: str | None = None
     author_name: str | None = None
+    author_username: str | None = None
 
     normalized: str = ""
     links: LinkExtraction | None = None
@@ -62,6 +69,7 @@ class AnalysisContext:
             entities=self.entities,
             forward_from=self.forward_from,
             author_name=self.author_name,
+            author_username=self.author_username,
         )
 
 
@@ -77,6 +85,7 @@ class AnalysisManager:
         only_detectors: Sequence[str] | None = None,
         mvp_only: bool = True,
         enabled_only: bool = True,
+        classifier: ClassifierSettings | None = None,
     ) -> None:
         self.ruleset = ruleset
         self.detector_timeout = detector_timeout
@@ -86,7 +95,31 @@ class AnalysisManager:
             only=only_detectors,
             mvp_only=mvp_only,
             enabled_only=enabled_only,
+            classifier=classifier,
         )
+
+    @property
+    def model(self) -> ClassifierDetector | None:
+        """Модель, участвующая в гибридном скоре (если подключена)."""
+        for detector in self.detectors:
+            if isinstance(detector, ClassifierDetector):
+                return detector
+        return None
+
+    async def _run_model(
+        self, model: ClassifierDetector, content: AnalysisInput
+    ) -> ModelAssessment | None:
+        """Оценка модели; любой сбой или таймаут означает «модель не ответила»."""
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(model.assess, content),
+                timeout=self.detector_timeout,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("модель не уложилась в %.3f c, гибрид отключён", self.detector_timeout)
+        except Exception:
+            logger.exception("модель завершилась ошибкой, гибрид отключён")
+        return None
 
     async def _run_detector(self, detector: Detector, content: AnalysisInput) -> Sequence[Finding]:
         """Запустить один детектор с таймаутом."""
@@ -129,15 +162,21 @@ class AnalysisManager:
             entities=context.entities,
             forward_from=context.forward_from,
             author_name=context.author_name,
+            author_username=context.author_username,
             normalized=normalized,
             links=links,
         )
         content = prepared.to_input()
 
         # 3. Параллельный запуск детекторов
+        model = self.model
+        regex_detectors = [d for d in self.detectors if d is not model]
         try:
-            results = await asyncio.wait_for(
-                asyncio.gather(*(self._run_detector(d, content) for d in self.detectors)),
+            *results, assessment = await asyncio.wait_for(
+                asyncio.gather(
+                    *(self._run_detector(d, content) for d in regex_detectors),
+                    self._run_model(model, content) if model else _no_model(),
+                ),
                 timeout=self.total_timeout,
             )
         except asyncio.TimeoutError:
@@ -157,6 +196,18 @@ class AnalysisManager:
         for findings in results:
             all_findings.extend(findings)
 
+        # 4a. Гибридный скор: только если модель ответила, иначе чистый regex.
+        if model is not None:
+            all_findings = list(
+                blend_findings(
+                    all_findings,
+                    assessment,
+                    w_regex=model.w_regex,
+                    w_model=model.w_model,
+                    max_model_only_score=model.max_finding_score,
+                )
+            )
+
         # 5. Агрегация с порогами из ruleset
         verdict = aggregate(
             all_findings,
@@ -175,6 +226,10 @@ class AnalysisManager:
         return verdict
 
 
+async def _no_model() -> None:
+    return None
+
+
 def create_manager(
     ruleset: Ruleset,
     *,
@@ -183,6 +238,7 @@ def create_manager(
     only_detectors: Sequence[str] | None = None,
     mvp_only: bool = True,
     enabled_only: bool = True,
+    classifier: ClassifierSettings | None = None,
 ) -> AnalysisManager:
     """Фабрика для создания менеджера (удобно для тестов и DI)."""
     return AnalysisManager(
@@ -192,4 +248,5 @@ def create_manager(
         only_detectors=only_detectors,
         mvp_only=mvp_only,
         enabled_only=enabled_only,
+        classifier=classifier,
     )

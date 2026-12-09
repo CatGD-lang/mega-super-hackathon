@@ -155,6 +155,7 @@ class ModerationService:
                 entities=request.entities,
                 forward_from=request.forward_from,
                 author_name=request.author_name,
+                author_username=request.username,
                 normalized=normalized,
             )
         )

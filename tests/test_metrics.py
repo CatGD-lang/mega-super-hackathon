@@ -11,9 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from metrics import (  # noqa: E402
     Sample,
+    compare,
     compute_metrics,
+    format_comparison,
     format_report,
     load_corpus,
+    main,
     percentile,
     run_corpus,
 )
@@ -72,3 +75,18 @@ async def test_real_corpus() -> None:
     assert 0 < m.f1 <= 1
     assert m.top_categories and m.top_detectors
     assert "F1" in format_report(m)
+
+
+async def test_compare_regex_vs_hybrid_without_network() -> None:
+    corpus = load_corpus()
+    regex, hybrid = await compare(corpus)
+    assert regex.total == hybrid.total == len(corpus)
+    # Модель-оракул не должна ухудшать обнаружение небезопасного.
+    assert hybrid.recall >= regex.recall
+    report = format_comparison(regex, hybrid)
+    assert "regex" in report and "гибрид" in report and "F1" in report
+
+
+async def test_main_compare_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    assert await main(["--compare"]) == 0
+    assert "гибрид" in capsys.readouterr().out
