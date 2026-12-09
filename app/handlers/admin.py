@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import logging
 
+import aiosqlite
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery
 
+from app.commands import Access
 from app.db.repositories import Repositories
-from app.filters.roles import is_chat_admin
+from app.filters.roles import user_access
 from app.keyboards import admin as review_keys
 from app.keyboards.admin import parse_review_callback
 from app.services.moderation import ModerationService
@@ -46,8 +48,9 @@ async def on_review_callback(
     bot: Bot,
     moderation: ModerationService,
     repos: Repositories,
+    db: aiosqlite.Connection | None = None,
 ) -> None:
-    """Применить решение админа и обновить уведомление."""
+    """Применить решение админа или модератора и обновить уведомление."""
     parsed = parse_review_callback(callback.data or "")
     user = callback.from_user
     if parsed is None or user is None:
@@ -63,7 +66,8 @@ async def on_review_callback(
         await _answer(callback, ru.REVIEW_STALE, alert=True)
         await _drop_keyboard(callback)
         return
-    if not await is_chat_admin(bot, event.chat_id, user.id):
+    # Кнопки нажимают админы Telegram и сотрудники с ролью moderator; auditor только читает.
+    if await user_access(bot, event.chat_id, user.id, db) < Access.MODERATOR:
         await _answer(callback, ru.ADMIN_ONLY, alert=True)
         return
 

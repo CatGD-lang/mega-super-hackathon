@@ -48,10 +48,12 @@ class CommandGate(BaseMiddleware):
         self,
         throttle: ThrottleMiddleware | None = None,
         *,
-        resolver: AccessResolver = resolve_access,
+        resolver: AccessResolver | None = None,
     ) -> None:
         self.throttle = throttle if throttle is not None else ThrottleMiddleware()
-        self.resolver = resolver
+        # Свой резолвер (тесты) получает (bot, message); штатный ещё и БД — для ролей staff.
+        self.resolver = resolver if resolver is not None else resolve_access
+        self._pass_db = resolver is None
         # Последний уровень по паре (чат, автор): нужен только для повторов в окне.
         self._recent: dict[tuple[int | None, int | None], Access] = {}
 
@@ -71,7 +73,10 @@ class CommandGate(BaseMiddleware):
                 return None
             raise SkipHandler
 
-        access = await self.resolver(data["bot"], event)
+        if self._pass_db:
+            access = await self.resolver(data["bot"], event, data.get("db"))  # type: ignore[call-arg]
+        else:
+            access = await self.resolver(data["bot"], event)
         self._remember(key, access)
         denial = denial_text(spec, access, event.chat.type)
         if denial is not None:

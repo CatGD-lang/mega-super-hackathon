@@ -24,7 +24,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from app.analysis.base import Verdict, VerdictAction, aggregate
+from app.analysis.base import AnalysisInput, Finding, Verdict, VerdictAction, aggregate
 from app.analysis.manager import AnalysisContext, AnalysisManager
 from app.analysis.normalize import normalize_text
 from app.db.repositories import Chat, Repositories
@@ -39,6 +39,7 @@ from app.services.actions import (
 from app.services.cooldown import Cooldown
 from app.services.dedup import DedupCache
 from app.services.review import ReviewQueue
+from app.services.stopwords import StopwordService
 from app.services.strikes import (
     DEFAULT_WARN_TTL,
     Punishment,
@@ -119,6 +120,8 @@ class ModerationService:
         self.notify_cooldown = notify_cooldown
         self.warn_ttl = warn_ttl
         self.clock = clock
+        # Стоп-слова чата читаются из chat_filters и подмешиваются к находкам ядра.
+        self.stopwords = StopwordService(repos.filters)
 
     async def handle(
         self,
@@ -140,6 +143,11 @@ class ModerationService:
             chat.chat_id, request.user_id
         ):
             return ModerationOutcome(skipped="whitelisted")
+        # Иммунитет (/un): пока не истёк, автоматическая модерация не трогает автора.
+        if request.user_id is not None and await self.repos.immunities.is_active(
+            chat.chat_id, request.user_id, now=int(self.clock())
+        ):
+            return ModerationOutcome(skipped="immune")
 
         normalized = request.normalized or normalize_text(request.text)
         if not request.is_edit and self.dedup.is_duplicate(
@@ -159,9 +167,10 @@ class ModerationService:
                 normalized=normalized,
             )
         )
+        chat_findings = await self._chat_findings(chat.chat_id, request.text, normalized)
         # Пороги задаются чатом, а ядро анализа считает по умолчанию.
         verdict = aggregate(
-            verdict.findings,
+            (*verdict.findings, *chat_findings),
             review_threshold=chat.review_threshold,
             block_threshold=chat.block_threshold,
         )
@@ -228,6 +237,13 @@ class ModerationService:
                     ttl_seconds=self.warn_ttl,
                     now=int(self.clock()),
                 )
+                if decision.reset_warnings:
+                    # Мут/кик на лимите «закрывают» счёт: дальше с нуля.
+                    await self.repos.warnings.revoke_all_active(
+                        chat.chat_id,
+                        request.user_id,
+                        now=int(self.clock()),
+                    )
 
         if decision.punishment is Punishment.NONE:
             notify_text = self._review_text(request, verdict)
@@ -253,11 +269,24 @@ class ModerationService:
         с порогами именно этого чата, но сообщение никуда не уходит.
         """
         verdict = await self.manager.analyze(AnalysisContext(text=text))
+        chat_findings = await self._chat_findings(chat.chat_id, text, normalize_text(text))
         return aggregate(
-            verdict.findings,
+            (*verdict.findings, *chat_findings),
             review_threshold=chat.review_threshold,
             block_threshold=chat.block_threshold,
         )
+
+    async def _chat_findings(
+        self,
+        chat_id: int,
+        text: str,
+        normalized: str,
+    ) -> tuple[Finding, ...]:
+        """Находки правил самого чата (стоп-слова); пусто, если у чата их нет."""
+        detector = await self.stopwords.detector_for(chat_id)
+        if detector is None:
+            return ()
+        return tuple(detector.detect(AnalysisInput(text=text, normalized=normalized)))
 
     async def resolve_review(
         self,

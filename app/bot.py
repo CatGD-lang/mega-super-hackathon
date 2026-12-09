@@ -13,10 +13,11 @@ from app.analysis.manager import create_manager
 from app.analysis.rules import load_ruleset
 from app.db.database import connect, init_db
 from app.db.repositories import PendingDeleteRepository, Repositories
-from app.handlers import admin, commands, membership, moderation
+from app.handlers import admin, commands, members, membership, moderation
 from app.handlers.errors import on_error
 from app.middlewares.context import ContextMiddleware
 from app.middlewares.logging import LoggingMiddleware
+from app.middlewares.seen_users import SeenUsersMiddleware
 from app.services.actions import ActionExecutor
 from app.services.cooldown import Cooldown
 from app.services.moderation import ModerationService
@@ -76,9 +77,12 @@ def create_dispatcher(
     dispatcher.update.outer_middleware(
         ContextMiddleware(conn, settings, create_moderation_service(conn, executor=executor))
     )
+    # Внешний middleware сообщений: запоминает участников до команд и модерации.
+    dispatcher.message.outer_middleware(SeenUsersMiddleware())
     dispatcher.include_router(commands.build_router())
     dispatcher.include_router(admin.build_router())
     dispatcher.include_router(membership.build_router())
+    dispatcher.include_router(members.build_router())
     dispatcher.include_router(moderation.build_router())
     dispatcher.errors.register(on_error)
     return dispatcher

@@ -21,6 +21,8 @@ from app.utils.settings import Settings
 
 CHAT_ID = -1001
 NOW = 10_000
+# Все миграции после 001: тест не привязан к их числу, новые файлы подхватываются сами.
+LATER_MIGRATIONS = [path.stem for path in sorted(MIGRATIONS_DIR.glob("*.sql"))][1:]
 
 
 class FakeBot:
@@ -83,7 +85,7 @@ async def test_migration_002_is_idempotent_and_backward_compatible(tmp_path: Pat
         await conn.execute("INSERT INTO settings(key, value, updated_at) VALUES ('k', 'v', 1)")
         await conn.commit()
 
-        assert await init_db(conn) == ["002_pending_deletes"]
+        assert await init_db(conn) == LATER_MIGRATIONS
         assert await init_db(conn) == []
         # Повторный прогон самого SQL тоже безопасен.
         sql = (MIGRATIONS_DIR / "002_pending_deletes.sql").read_text(encoding="utf-8")
@@ -230,9 +232,17 @@ def api_error(kind: type[TelegramBadRequest | TelegramForbiddenError], text: str
     return kind(method=SimpleNamespace(), message=text)  # type: ignore[arg-type]
 
 
-async def dump(conn: aiosqlite.Connection, table: str) -> list[tuple]:
-    async with conn.execute(f"SELECT * FROM {table} ORDER BY rowid") as cur:
+async def dump(
+    conn: aiosqlite.Connection, table: str, columns: tuple[str, ...] | None = None
+) -> list[tuple]:
+    cols = ", ".join(columns) if columns else "*"
+    async with conn.execute(f"SELECT {cols} FROM {table} ORDER BY rowid") as cur:
         return [tuple(row) for row in await cur.fetchall()]
+
+
+async def columns_of(conn: aiosqlite.Connection, table: str) -> tuple[str, ...]:
+    async with conn.execute(f"PRAGMA table_info({table})") as cur:
+        return tuple(row["name"] for row in await cur.fetchall())
 
 
 async def first_done(executor: TelegramActionExecutor) -> None:
@@ -272,19 +282,23 @@ async def test_db_with_only_001_and_data_migrates_without_loss(tmp_path: Path) -
             """
         )
         before = {table: await dump(conn, table) for table in TABLES_001}
+        # Поздние миграции добавляют колонки (например, в chats): сравниваем 001-колонки.
+        old_columns = {table: await columns_of(conn, table) for table in TABLES_001}
         old_versions = await dump(conn, "schema_migrations")
     finally:
         await conn.close()
     assert all(before.values())
 
-    # Первый старт новой версии: применяется только 002, данные на месте.
+    # Первый старт новой версии: применяются все миграции после 001, данные на месте.
     conn = await connect(path)
     try:
-        assert await init_db(conn) == ["002_pending_deletes"]
-        assert {table: await dump(conn, table) for table in TABLES_001} == before
+        assert await init_db(conn) == LATER_MIGRATIONS
+        assert {
+            table: await dump(conn, table, old_columns[table]) for table in TABLES_001
+        } == before
         versions = await dump(conn, "schema_migrations")
         assert versions[0] == old_versions[0]
-        assert [row[0] for row in versions] == ["001_init", "002_pending_deletes"]
+        assert [row[0] for row in versions] == ["001_init", *LATER_MIGRATIONS]
         async with conn.execute("PRAGMA integrity_check") as cur:
             assert (await cur.fetchone())[0] == "ok"
         async with conn.execute("PRAGMA foreign_key_check") as cur:
@@ -297,7 +311,9 @@ async def test_db_with_only_001_and_data_migrates_without_loss(tmp_path: Path) -
     conn = await connect(path)
     try:
         assert await init_db(conn) == []
-        assert {table: await dump(conn, table) for table in TABLES_001} == before
+        assert {
+            table: await dump(conn, table, old_columns[table]) for table in TABLES_001
+        } == before
         assert await PendingDeleteRepository(conn).list_all() == [PendingDelete(CHAT_ID, 1, 100)]
     finally:
         await conn.close()

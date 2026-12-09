@@ -232,71 +232,75 @@ COMMANDS: tuple[CommandSpec, ...] = (
         scope=G,
     ),
     # --- Запланированные: Фаза 2 и далее, хендлеров пока нет ---------------
-    planned(
+    # --- Ручная модерация (app/handlers/manual.py) -------------------------
+    CommandSpec(
         "mute",
         ru=("мут",),
         access=MOD,
-        summary="ограничить участника на время",
-        args="[время] [причина]",
-        example="ответом: !мут 1ч спам",
+        summary="ограничить участника (без срока — бессрочно)",
+        args="[срок] [цель] [причина]",
+        example="ответом: !мут 2h спам; !мут @ник 1д",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "unmute",
         ru=("размут",),
         access=MOD,
-        summary="снять ограничение с участника",
+        summary="вернуть участнику права чата по умолчанию",
+        args="[цель]",
         example="ответом: !размут",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "ban",
         ru=("бан",),
         access=MOD,
-        summary="забанить участника",
-        args="[время] [причина]",
-        example="ответом: !бан реклама",
+        summary="забанить участника (без срока — навсегда)",
+        args="[срок] [цель] [причина]",
+        example="ответом: !бан реклама; !бан 1w @ник",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "unban",
         ru=("разбан",),
         access=MOD,
         summary="разбанить участника",
-        args="<user_id>",
+        args="[цель]",
         example="!разбан 123456789",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "kick",
         ru=("кик",),
         access=MOD,
-        summary="исключить участника без бана",
+        summary="исключить участника без бана (можно сразу вернуться)",
+        args="[цель] [причина]",
         example="ответом: !кик",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "warn",
         ru=("варн",),
         access=MOD,
-        summary="выдать предупреждение",
-        args="[причина]",
+        summary="выдать предупреждение (на лимите — мера чата)",
+        args="[цель] [причина]",
         example="ответом: !варн флуд",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "unwarn",
         ru=("анварн",),
         access=MOD,
-        summary="снять последнее предупреждение",
+        summary="снять все активные предупреждения",
+        args="[цель]",
         example="ответом: !анварн",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "dm",
         ru=("дел",),
         access=MOD,
-        summary="удалить сообщение из ответа",
+        summary="удалить сообщение из ответа и саму команду",
         example="ответом: !дел",
         scope=G,
     ),
@@ -309,7 +313,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="ответом: !репорт спам",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "pin",
         ru=("закреп",),
         access=MOD,
@@ -317,7 +321,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="ответом: !закреп",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "npin",
         ru=("нзакреп",),
         access=MOD,
@@ -325,7 +329,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="ответом: .нзакреп",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "unpin",
         ru=("откреп",),
         access=MOD,
@@ -333,7 +337,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!откреп",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "unpinall",
         ru=("открепвсе",),
         access=MOD,
@@ -341,7 +345,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!открепвсе",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "warnlimit",
         ru=("варнлимит",),
         access=ADM,
@@ -350,13 +354,13 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!варнлимит 3",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "warnaction",
         ru=("варнэкшн",),
         access=ADM,
         summary="что делать при лимите предупреждений",
-        args="[mute/ban/kick]",
-        example="!варнэкшн mute",
+        args="[mute/kick/ban/default] [срок]",
+        example="!варнэкшн mute 2h",
         scope=G,
     ),
     planned(
@@ -409,21 +413,21 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!рейдстоп",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "stopword",
         ru=("стопслово",),
-        access=ADM,
+        access=MOD,
         summary="стоп-слова чата",
-        args="[add/remove] <слово>",
+        args="[add/del/list/weight] <слово>",
         example="!стопслово add казино",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "un",
         ru=("иммунитет",),
         access=MOD,
         summary="иммунитет участнику на 5 минут",
-        args="[user_id]",
+        args="[цель]",
         example="ответом: !иммунитет",
         scope=G,
     ),
@@ -453,7 +457,7 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="ответом: !уволить",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "rules",
         ru=("правила",),
         access=ALL,
@@ -461,20 +465,21 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!правила",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "setrules",
         ru=("правка",),
-        access=ADM,
+        access=MOD,
         summary="задать правила чата",
-        args="<текст>",
+        args="<текст/off>",
         example="!правка 1. Без рекламы",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "me",
         ru=("я",),
         access=ALL,
-        summary="мои предупреждения и статус в чате",
+        summary="предупреждения и статус в чате",
+        args="[цель]",
         example="!я",
         scope=G,
     ),
@@ -486,27 +491,27 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!статус",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "setlog",
         ru=("лог",),
-        access=ADM,
+        access=MOD,
         summary="назначить канал журнала",
-        args="<chat_id>",
+        args="<chat_id/@канал>",
         example="!лог -1001234567890",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "testlog",
         ru=("логтест",),
-        access=ADM,
+        access=MOD,
         summary="отправить пробную запись в канал журнала",
         example="!логтест",
         scope=G,
     ),
-    planned(
+    CommandSpec(
         "dellog",
         ru=("логудал",),
-        access=ADM,
+        access=MOD,
         summary="отвязать канал журнала",
         example="!логудал",
         scope=G,

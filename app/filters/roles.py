@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
+import aiosqlite
 from aiogram import Bot
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message
 
 from app.commands import Access, CommandSpec, Scope
+from app.services.staff import staff_access
 from app.texts import ru
+
+logger = logging.getLogger(__name__)
 
 ADMIN_STATUSES = frozenset(
     {
@@ -33,14 +38,38 @@ async def is_chat_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
     return member.status in ADMIN_STATUSES
 
 
-async def resolve_access(bot: Bot, message: Message) -> Access:
+async def user_access(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    db: aiosqlite.Connection | None = None,
+) -> Access:
+    """Уровень пользователя в группе: админ Telegram, иначе роль из БД, иначе ALL.
+
+    Для админов Telegram запроса к БД нет; для остальных — один запрос по
+    первичному ключу ``staff``. Сбой БД не повышает права: уровень ALL.
+    """
+    if await is_chat_admin(bot, chat_id, user_id):
+        return Access.ADMIN
+    try:
+        return await staff_access(db, chat_id, user_id)
+    except aiosqlite.Error:
+        logger.exception("не удалось прочитать роль сотрудника %s в чате %s", user_id, chat_id)
+        return Access.ALL
+
+
+async def resolve_access(
+    bot: Bot,
+    message: Message,
+    db: aiosqlite.Connection | None = None,
+) -> Access:
     """Уровень автора сообщения — единая точка определения прав на команды.
 
-    Сейчас уровень берётся только из Telegram: в личке пользователь хозяин
-    диалога (ADMIN); в группе ADMIN — админ или владелец чата, а также
-    анонимный админ (пишет от имени самой группы); остальные — ALL.
-    Фаза 4: роли сотрудников из БД (AUDITOR, MODERATOR) добавляются здесь,
-    после проверки Telegram-админов.
+    В личке пользователь хозяин диалога (ADMIN). В группе ADMIN — админ или
+    владелец чата, а также анонимный админ (пишет от имени самой группы).
+    Остальным уровень дают роли сотрудников из таблицы ``staff``: moderator ->
+    MODERATOR, auditor -> AUDITOR; без роли — ALL. Роль auditor никогда не
+    даёт прав MODERATOR. ``db=None`` (прямой вызов без БД) — только Telegram.
     """
     chat = message.chat
     if chat.type == "private":
@@ -51,9 +80,7 @@ async def resolve_access(bot: Bot, message: Message) -> Access:
     user = message.from_user
     if user is None:
         return Access.ALL
-    if await is_chat_admin(bot, chat.id, user.id):
-        return Access.ADMIN
-    return Access.ALL
+    return await user_access(bot, chat.id, user.id, db)
 
 
 def denial_text(spec: CommandSpec, access: Access, chat_type: str) -> str | None:
@@ -72,14 +99,15 @@ async def ensure_allowed(
     bot: Any,
     spec: CommandSpec,
     access: Access | None = None,
+    db: aiosqlite.Connection | None = None,
 ) -> bool:
     """Проверка внутри хендлера для прямых вызовов (тесты, переиспользование).
 
     Через диспетчер права уже проверил шлюз и передал ``access``, поэтому
-    повторного запроса к Telegram нет.
+    повторного запроса к Telegram и БД нет.
     """
     if access is None:
-        access = await resolve_access(bot, message)
+        access = await resolve_access(bot, message, db)
     denial = denial_text(spec, access, message.chat.type)
     if denial is None:
         return True

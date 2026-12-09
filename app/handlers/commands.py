@@ -16,9 +16,18 @@ from app.analysis.rules import load_ruleset
 from app.commands import Access, bind_commands, get_spec, handler, render_help
 from app.db.repositories import Repositories
 from app.filters.roles import ensure_allowed
+
+# Импорт регистрирует хендлеры в реестре: extras (стоп-слова, иммунитет, журнал,
+# правила, /me), manual (ручная модерация), pins (закрепы и настройки варнов).
+from app.handlers import (
+    extras,  # noqa: F401
+    manual,  # noqa: F401
+    pins,  # noqa: F401
+)
 from app.middlewares.command_gate import CommandGate
 from app.services.moderation import ModerationService
 from app.services.strikes import format_duration
+from app.services.warn_settings import describe_chat_limit
 from app.texts import ru
 
 MODES = frozenset({"off", "review", "auto"})
@@ -350,6 +359,7 @@ async def cmd_settings(
             review=chat.review_threshold,
             block=chat.block_threshold,
             max_warnings=chat.max_warnings,
+            limit_action=describe_chat_limit(chat),
             mute=format_duration(chat.mute_duration),
             ban=format_duration(chat.ban_duration),
             first=chat.first_message_action,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import aiosqlite
 import pytest
 
-from app.db.database import init_db
+from app.db.database import MIGRATIONS_DIR, init_db
 from app.db.repositories import (
     ChatRepository,
     EventRepository,
@@ -20,7 +20,7 @@ async def test_migrations_are_idempotent(db: aiosqlite.Connection) -> None:
     assert await init_db(db) == []
     async with db.execute("SELECT COUNT(*) FROM schema_migrations") as cur:
         row = await cur.fetchone()
-    assert row[0] == 2
+    assert row[0] == len(list(MIGRATIONS_DIR.glob("*.sql")))
 
 
 async def test_all_tables_exist(db: aiosqlite.Connection) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 import aiosqlite
@@ -30,12 +30,17 @@ class Chat:
     edit_policy: str
     created_at: int
     updated_at: int
+    # Миграция 004: действие на лимите варнов (None — по умолчанию: мут, затем бан).
+    limit_action: str | None = None
+    limit_duration: int = 0
 
     @classmethod
     def from_row(cls, row: aiosqlite.Row) -> Chat:
         data = dict(row)
         data["enabled"] = bool(data["enabled"])
-        return cls(**data)
+        # Колонки, добавленные чужими миграциями, этой строке не мешают.
+        known = {field.name for field in fields(cls)}
+        return cls(**{name: value for name, value in data.items() if name in known})
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +124,8 @@ class ChatRepository:
             "log_channel_id",
             "first_message_action",
             "edit_policy",
+            "limit_action",
+            "limit_duration",
         }
     )
 
@@ -364,6 +371,21 @@ class WarningRepository:
         await self.conn.commit()
         return bool(changed)
 
+    async def revoke_all_active(self, chat_id: int, user_id: int, *, now: int | None = None) -> int:
+        """Обнулить счётчик: отозвать все действующие варны (история остаётся)."""
+        timestamp = _now(now)
+        async with self.conn.execute(
+            """
+            UPDATE warnings SET revoked_at = ?
+            WHERE chat_id = ? AND user_id = ? AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > ?)
+            """,
+            (timestamp, chat_id, user_id, timestamp),
+        ) as cur:
+            changed = cur.rowcount
+        await self.conn.commit()
+        return int(changed)
+
     async def purge_expired(self, *, now: int | None = None) -> int:
         async with self.conn.execute(
             "DELETE FROM warnings WHERE expires_at IS NOT NULL AND expires_at <= ?",
@@ -555,6 +577,71 @@ class PendingDeleteRepository:
         return [PendingDelete.from_row(row) for row in rows]
 
 
+class ImmunityRepository:
+    """Временный иммунитет участника: пока ``until > now``, модерация его не трогает."""
+
+    def __init__(self, conn: aiosqlite.Connection) -> None:
+        self.conn = conn
+
+    async def grant(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        until: int,
+        granted_by: int | None = None,
+        now: int | None = None,
+    ) -> None:
+        """Выдать иммунитет до ``until``; повторная выдача продлевает срок.
+
+        Заодно чистит протухшие записи, поэтому отдельного фонового
+        процесса не нужно.
+        """
+        timestamp = _now(now)
+        await self.conn.execute("DELETE FROM immunities WHERE until <= ?", (timestamp,))
+        await self.conn.execute(
+            """
+            INSERT INTO immunities(chat_id, user_id, until, granted_by, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                until = excluded.until,
+                granted_by = excluded.granted_by,
+                created_at = excluded.created_at
+            """,
+            (chat_id, user_id, int(until), granted_by, timestamp),
+        )
+        await self.conn.commit()
+
+    async def until(self, chat_id: int, user_id: int, *, now: int | None = None) -> int | None:
+        """Момент окончания иммунитета; ``None``, если его нет или он истёк."""
+        async with self.conn.execute(
+            "SELECT until FROM immunities WHERE chat_id = ? AND user_id = ? AND until > ?",
+            (chat_id, user_id, _now(now)),
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row["until"]) if row else None
+
+    async def is_active(self, chat_id: int, user_id: int, *, now: int | None = None) -> bool:
+        return await self.until(chat_id, user_id, now=now) is not None
+
+    async def revoke(self, chat_id: int, user_id: int) -> bool:
+        async with self.conn.execute(
+            "DELETE FROM immunities WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        ) as cur:
+            deleted = cur.rowcount
+        await self.conn.commit()
+        return bool(deleted)
+
+    async def purge_expired(self, *, now: int | None = None) -> int:
+        async with self.conn.execute(
+            "DELETE FROM immunities WHERE until <= ?", (_now(now),)
+        ) as cur:
+            deleted = cur.rowcount
+        await self.conn.commit()
+        return int(deleted)
+
+
 def _limit(value: int) -> int:
     return max(1, min(int(value), 500))
 
@@ -570,6 +657,9 @@ class Repositories:
     events: EventRepository
     settings: SettingsRepository
     pending_deletes: PendingDeleteRepository
+    seen_users: SeenUsersRepository
+    punishments: PunishmentRepository
+    immunities: ImmunityRepository
 
     @classmethod
     def from_connection(cls, conn: aiosqlite.Connection) -> Repositories:
@@ -581,4 +671,235 @@ class Repositories:
             events=EventRepository(conn),
             settings=SettingsRepository(conn),
             pending_deletes=PendingDeleteRepository(conn),
+            seen_users=SeenUsersRepository(conn),
+            punishments=PunishmentRepository(conn),
+            immunities=ImmunityRepository(conn),
         )
+
+
+# --- manual moderation: seen_users, punishments (миграция 003) -----------------
+
+
+@dataclass(frozen=True, slots=True)
+class SeenUser:
+    chat_id: int
+    user_id: int
+    username: str | None
+    full_name: str
+    first_seen: int
+    last_seen: int
+    joined_at: int | None
+
+    @classmethod
+    def from_row(cls, row: aiosqlite.Row) -> SeenUser:
+        return cls(**dict(row))
+
+
+class SeenUsersRepository:
+    """Кого бот видел в чате: поиск по @нику и время вступления."""
+
+    def __init__(self, conn: aiosqlite.Connection) -> None:
+        self.conn = conn
+
+    async def touch(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        username: str | None = None,
+        full_name: str = "",
+        joined: bool = False,
+        now: int | None = None,
+    ) -> None:
+        """Запомнить или обновить участника; ``joined`` — только что вступил."""
+        timestamp = _now(now)
+        name = (username or "").lstrip("@") or None
+        await self.conn.execute(
+            """
+            INSERT INTO seen_users(chat_id, user_id, username, full_name,
+                                   first_seen, last_seen, joined_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                username = excluded.username,
+                full_name = excluded.full_name,
+                last_seen = excluded.last_seen,
+                joined_at = COALESCE(excluded.joined_at, seen_users.joined_at)
+            """,
+            (
+                chat_id,
+                user_id,
+                name,
+                full_name,
+                timestamp,
+                timestamp,
+                timestamp if joined else None,
+            ),
+        )
+        if name is not None:
+            # Ник мог перейти к другому человеку: у прежнего владельца он устарел.
+            await self.conn.execute(
+                """
+                UPDATE seen_users SET username = NULL
+                WHERE chat_id = ? AND user_id <> ? AND username = ? COLLATE NOCASE
+                """,
+                (chat_id, user_id, name),
+            )
+        await self.conn.commit()
+
+    async def get(self, chat_id: int, user_id: int) -> SeenUser | None:
+        async with self.conn.execute(
+            "SELECT * FROM seen_users WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        ) as cur:
+            row = await cur.fetchone()
+        return SeenUser.from_row(row) if row else None
+
+    async def find_by_username(self, chat_id: int, username: str) -> SeenUser | None:
+        """Участник чата по нику без учёта регистра и ``@``; самый свежий из совпавших."""
+        name = username.lstrip("@")
+        if not name:
+            return None
+        async with self.conn.execute(
+            """
+            SELECT * FROM seen_users
+            WHERE chat_id = ? AND username = ? COLLATE NOCASE
+            ORDER BY last_seen DESC LIMIT 1
+            """,
+            (chat_id, name),
+        ) as cur:
+            row = await cur.fetchone()
+        return SeenUser.from_row(row) if row else None
+
+
+@dataclass(frozen=True, slots=True)
+class PunishmentRecord:
+    id: int
+    chat_id: int
+    user_id: int
+    kind: str
+    until: int | None
+    source: str
+    moderator_id: int | None
+    reason: str
+    event_id: int | None
+    created_at: int
+    revoked_at: int | None
+
+    @classmethod
+    def from_row(cls, row: aiosqlite.Row) -> PunishmentRecord:
+        return cls(**dict(row))
+
+
+class PunishmentRepository:
+    """Журнал наказаний: автоматических (конвейер) и ручных (команды)."""
+
+    KINDS = frozenset({"mute", "ban", "kick", "warn"})
+    SOURCES = frozenset({"auto", "manual"})
+
+    def __init__(self, conn: aiosqlite.Connection) -> None:
+        self.conn = conn
+
+    async def add(
+        self,
+        chat_id: int,
+        user_id: int,
+        kind: str,
+        *,
+        source: str,
+        until: int | None = None,
+        moderator_id: int | None = None,
+        reason: str = "",
+        event_id: int | None = None,
+        now: int | None = None,
+    ) -> int:
+        if kind not in self.KINDS:
+            raise ValueError(f"неизвестный вид наказания: {kind}")
+        if source not in self.SOURCES:
+            raise ValueError(f"неизвестный источник наказания: {source}")
+        async with self.conn.execute(
+            """
+            INSERT INTO punishments(chat_id, user_id, kind, until, source, moderator_id,
+                                    reason, event_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (chat_id, user_id, kind, until, source, moderator_id, reason, event_id, _now(now)),
+        ) as cur:
+            punishment_id = cur.lastrowid
+        await self.conn.commit()
+        assert punishment_id is not None
+        return punishment_id
+
+    async def get(self, punishment_id: int) -> PunishmentRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM punishments WHERE id = ?", (punishment_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return PunishmentRecord.from_row(row) if row else None
+
+    async def list_for_user(
+        self, chat_id: int, user_id: int, *, limit: int = 50
+    ) -> list[PunishmentRecord]:
+        """История наказаний участника, сначала новые."""
+        async with self.conn.execute(
+            """
+            SELECT * FROM punishments WHERE chat_id = ? AND user_id = ?
+            ORDER BY created_at DESC, id DESC LIMIT ?
+            """,
+            (chat_id, user_id, _limit(limit)),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [PunishmentRecord.from_row(row) for row in rows]
+
+    async def list_active(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        kinds: tuple[str, ...] = ("mute", "ban"),
+        now: int | None = None,
+    ) -> list[PunishmentRecord]:
+        """Не снятые и не истёкшие наказания указанных видов."""
+        marks = ", ".join("?" for _ in kinds)
+        async with self.conn.execute(
+            f"""
+            SELECT * FROM punishments
+            WHERE chat_id = ? AND user_id = ? AND kind IN ({marks})
+              AND revoked_at IS NULL AND (until IS NULL OR until > ?)
+            ORDER BY created_at DESC, id DESC
+            """,
+            (chat_id, user_id, *kinds, _now(now)),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [PunishmentRecord.from_row(row) for row in rows]
+
+    async def revoke(self, punishment_id: int, *, now: int | None = None) -> bool:
+        async with self.conn.execute(
+            "UPDATE punishments SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+            (_now(now), punishment_id),
+        ) as cur:
+            changed = cur.rowcount
+        await self.conn.commit()
+        return bool(changed)
+
+    async def revoke_active(
+        self,
+        chat_id: int,
+        user_id: int,
+        kinds: tuple[str, ...],
+        *,
+        now: int | None = None,
+    ) -> int:
+        """Пометить снятыми все действующие наказания видов ``kinds`` (unmute/unban/unwarn)."""
+        timestamp = _now(now)
+        marks = ", ".join("?" for _ in kinds)
+        async with self.conn.execute(
+            f"""
+            UPDATE punishments SET revoked_at = ?
+            WHERE chat_id = ? AND user_id = ? AND kind IN ({marks})
+              AND revoked_at IS NULL AND (until IS NULL OR until > ?)
+            """,
+            (timestamp, chat_id, user_id, *kinds, timestamp),
+        ) as cur:
+            changed = cur.rowcount
+        await self.conn.commit()
+        return int(changed)

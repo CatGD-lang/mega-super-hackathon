@@ -6,9 +6,11 @@ import aiosqlite
 from aiogram import Bot, Dispatcher
 
 from app.bot import build_app, create_bot, create_dispatcher
+from app.db.database import MIGRATIONS_DIR
 from app.utils.settings import Settings
 
 FAKE_TOKEN = "123456789:" + "A" * 35
+ROUTERS = {"commands", "admin", "membership", "members", "moderation"}
 
 
 def make_settings(database_path=None) -> Settings:
@@ -30,7 +32,7 @@ async def test_factories_create_objects_without_network(db: aiosqlite.Connection
         assert bot.token == FAKE_TOKEN
         dispatcher = create_dispatcher(db, settings)
         assert isinstance(dispatcher, Dispatcher)
-        assert len(dispatcher.sub_routers) == 4
+        assert {r.name for r in dispatcher.sub_routers} >= ROUTERS
     finally:
         await bot.session.close()
 
@@ -41,7 +43,7 @@ async def test_build_app_runs_migrations(tmp_path) -> None:
     try:
         async with app.conn.execute("SELECT COUNT(*) FROM schema_migrations") as cur:
             row = await cur.fetchone()
-        assert row[0] == 2
-        assert len(app.dispatcher.sub_routers) == 4
+        assert row[0] == len(list(MIGRATIONS_DIR.glob("*.sql")))
+        assert {r.name for r in app.dispatcher.sub_routers} >= ROUTERS
     finally:
         await app.close()

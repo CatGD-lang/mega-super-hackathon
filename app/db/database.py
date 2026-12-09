@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from pathlib import Path
 
@@ -33,6 +34,44 @@ async def connect(
     return conn
 
 
+def _split_statements(script: str) -> list[str]:
+    """Разбить SQL-скрипт на выражения (учитывает ``;`` внутри строк и комментариев)."""
+    statements: list[str] = []
+    buffer = ""
+    for line in script.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            statements.append(buffer.strip())
+            buffer = ""
+    if buffer.strip():
+        statements.append(buffer.strip())
+    return statements
+
+
+async def _run_script(conn: aiosqlite.Connection, script: str) -> None:
+    """Выполнить миграцию; уже существующие колонки (``ADD COLUMN``) не ошибка.
+
+    SQLite не умеет ``ADD COLUMN IF NOT EXISTS``. Если БД восстановлена из
+    копии, где колонка уже есть, а записи в ``schema_migrations`` нет,
+    повторяем скрипт по одному выражению и пропускаем только такие ALTER.
+    """
+    try:
+        await conn.executescript(script)
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc):
+            raise
+    else:
+        return
+
+    for statement in _split_statements(script):
+        try:
+            await conn.execute(statement)
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc):
+                raise
+    await conn.commit()
+
+
 async def init_db(
     conn: aiosqlite.Connection,
     migrations_dir: Path | str = MIGRATIONS_DIR,
@@ -59,7 +98,7 @@ async def init_db(
         version = migration.stem
         if version in applied:
             continue
-        await conn.executescript(migration.read_text(encoding="utf-8"))
+        await _run_script(conn, migration.read_text(encoding="utf-8"))
         await conn.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
             (version, int(time.time())),

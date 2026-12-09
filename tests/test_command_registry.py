@@ -25,6 +25,7 @@ from app.commands import (
     COMMANDS,
     HANDLERS,
     LATIN_NAME,
+    REGISTRY,
     RU_WORD,
     Access,
     CommandSpec,
@@ -67,62 +68,33 @@ FORBIDDEN_NAMES = frozenset(
         "mute_pools",
     }
 )
-# Команды, описанные в реестре заранее (Фаза 2 и далее).
-EXPECTED_PLANNED = {
-    "mute": "мут",
-    "unmute": "размут",
-    "ban": "бан",
-    "unban": "разбан",
-    "kick": "кик",
-    "warn": "варн",
-    "unwarn": "анварн",
-    "dm": "дел",
-    "report": "репорт",
-    "pin": "закреп",
-    "npin": "нзакреп",
-    "unpin": "откреп",
-    "unpinall": "открепвсе",
-    "warnlimit": "варнлимит",
-    "warnaction": "варнэкшн",
-    "unmuteall": "размутвсех",
-    "unbanall": "разбанвсех",
-    "ro": "тишина",
-    "rooff": "тишинаоткл",
-    "kickall": None,
-    "kickalloff": None,
-    "stopword": "стопслово",
-    "un": "иммунитет",
-    "staff": "штат",
-    "staffadd": None,
-    "staffdel": None,
-    "rules": "правила",
-    "setrules": None,
-    "me": "я",
-    "status": None,
-    "setlog": None,
-    "testlog": None,
-    "dellog": None,
-    "queue": "очередь",
-    "case": None,
-    "export": "экспорт",
-}
-EXPECTED_IMPLEMENTED = {
-    "start",
-    "help",
-    "ping",
-    "id",
-    "health",
-    "mode",
-    "on",
-    "off",
-    "check",
-    "stats",
-    "wl",
-    "settings",
-    "threshold",
-    "lastlog",
-    "diag",
-}
+# Что точно реализовано: тест не должен молча «потерять» ядро при правке реестра.
+CORE_IMPLEMENTED = frozenset(
+    {"start", "help", "ping", "id", "health", "mode", "on", "off", "check", "stats", "wl"}
+    | {"settings", "threshold", "lastlog", "diag", "mute", "unmute", "ban", "unban", "kick"}
+    | {"warn", "unwarn", "dm", "pin", "npin", "unpin", "unpinall", "warnlimit", "warnaction"}
+)
+
+
+def implemented_names() -> set[str]:
+    return {spec.name for spec in COMMANDS if spec.implemented}
+
+
+def planned_specs() -> list[CommandSpec]:
+    """Команды без хендлера: список меняется по мере реализации фаз, не хардкодим."""
+    return [spec for spec in COMMANDS if not spec.implemented]
+
+
+def names_for(access: Access, chat_type: str = "supergroup") -> set[str]:
+    """Независимый от ``visible_commands`` расчёт: кто что видит в справке и меню."""
+    scope = Scope.PRIVATE if chat_type == "private" else Scope.GROUP
+    return {
+        spec.name
+        for spec in COMMANDS
+        if spec.implemented and spec.access <= access and spec.scope in (Scope.ANY, scope)
+    }
+
+
 PREFIX_LIST = ("/", "!", ".")
 
 
@@ -248,20 +220,24 @@ def test_no_placeholder_commands() -> None:
 
 
 def test_planned_commands_registered_without_handlers() -> None:
-    by_name = {spec.name: spec for spec in COMMANDS}
-    for name, synonym in EXPECTED_PLANNED.items():
-        spec = by_name[name]
-        assert spec.implemented is False, name
-        assert spec.handler is None, name
-        if synonym is not None:
-            assert synonym in spec.ru, name
-    assert {spec.name for spec in implemented_commands()} == EXPECTED_IMPLEMENTED
+    """Инвариант: у planned-команды нет хендлера, и в видимые команды она не попадает."""
+    visible = {spec.name for spec in visible_commands(Access.ADMIN)}
+    for spec in planned_specs():
+        assert spec.implemented is False, spec.name
+        assert spec.handler is None, spec.name
+        assert spec.name not in HANDLERS, spec.name
+        assert spec.name not in implemented_names(), spec.name
+        assert spec.name not in visible, spec.name
 
 
 def test_implemented_commands_have_handlers() -> None:
-    assert set(HANDLERS) == EXPECTED_IMPLEMENTED
+    """Инвариант: у implemented-команды есть @handler, и других хендлеров нет."""
+    assert set(HANDLERS) == implemented_names()
+    assert CORE_IMPLEMENTED <= implemented_names()
     for spec in implemented_commands():
-        assert spec.handler is HANDLERS[spec.name]
+        assert spec.implemented is True
+        assert spec.handler is HANDLERS[spec.name], spec.name
+        assert callable(spec.handler), spec.name
 
 
 def test_on_off_follow_mode_access() -> None:
@@ -286,15 +262,18 @@ def test_check_registry_rejects_bad_entries() -> None:
         check_registry([CommandSpec("aa", ru=("раз", "два", "три"))])
 
 
-def test_handler_decorator_guards() -> None:
+def test_handler_decorator_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     async def stub() -> None: ...
 
+    # Временная planned-запись: тест не зависит от того, какие команды ещё не готовы.
+    monkeypatch.setitem(REGISTRY, "zzplanned", planned("zzplanned", summary="тест"))
     with pytest.raises(ValueError, match="нет в реестре"):
         handler("no_such_command")(stub)
     with pytest.raises(ValueError, match="planned"):
-        handler("mute")(stub)
+        handler("zzplanned")(stub)
     with pytest.raises(ValueError, match="уже есть"):
         handler("ping")(stub)
+    assert "zzplanned" not in HANDLERS
 
 
 def test_bind_commands_requires_exact_match() -> None:
@@ -303,7 +282,11 @@ def test_bind_commands_requires_exact_match() -> None:
     with pytest.raises(ValueError, match="нет хендлера"):
         bind_commands(Router(), {k: v for k, v in stubs.items() if k != "ping"})
     with pytest.raises(ValueError, match="лишние"):
-        bind_commands(Router(), {**stubs, "mute": lambda: None})
+        bind_commands(Router(), {**stubs, "no_such_command": lambda: None})
+    if planned_specs():  # хендлер у запланированной команды — тоже расхождение
+        with pytest.raises(ValueError, match="лишние"):
+            bind_commands(Router(), {**stubs, planned_specs()[0].name: lambda: None})
+    bind_commands(Router(), stubs)  # точное совпадение собирается без ошибок
 
 
 def test_planned_helper_marks_not_implemented() -> None:
@@ -394,9 +377,6 @@ async def test_other_prefixes_do_not_work(stand: Stand, text: str) -> None:
         ".реклама t.me/spam",
         "/ping2",
         "/pingg",
-        "!мут",  # запланирована, хендлера нет
-        "/ban 123",
-        ".бан",
         "/purge",
         "/mute_media",
         "...",
@@ -410,6 +390,22 @@ async def test_unknown_command_is_silent(stand: Stand, text: str) -> None:
     assert stand.answers == []
     # Но модерация текст видит: командный слой не обход фильтра.
     assert stand.moderated == [text]
+
+
+def test_planned_words_are_not_routed() -> None:
+    """Слова planned-команд не попадают в роутер: хендлеров ровно по implemented."""
+    router = Router()
+    bind_commands(router, {name: (lambda: None) for name in implemented_names()})
+    assert len(router.message.handlers) == len(implemented_names())
+
+
+async def test_planned_commands_are_silent(stand: Stand) -> None:
+    sent = [f"!{word}" for spec in planned_specs() for word in spec.words]
+    for text in sent:
+        await stand.send(text)
+    assert stand.calls == []
+    assert stand.answers == []
+    assert stand.moderated == sent
 
 
 async def test_unknown_command_is_silent_for_regular_user(stand: Stand) -> None:
@@ -504,7 +500,8 @@ def _slash_commands(text: str) -> set[str]:
 
 def test_help_for_regular_user() -> None:
     text = render_help(Access.ALL)
-    assert _slash_commands(text) == {"start", "help", "ping", "id", "health"}
+    assert _slash_commands(text) == names_for(Access.ALL)
+    assert {"start", "help", "ping", "id", "health"} <= _slash_commands(text)
     assert ru.HELP_STAFF not in text
     assert ru.HELP_ADMIN not in text
     assert ru.HELP_ADMIN_TAIL not in text
@@ -515,18 +512,22 @@ def test_help_for_staff() -> None:
     text = render_help(Access.MODERATOR)
     shown = _slash_commands(text)
     assert {"ping", "check", "stats", "lastlog", "diag", "wl", "settings"} <= shown
-    assert not {"mode", "on", "off", "threshold"} & shown
+    assert not {"mode", "on", "off", "threshold", "warnlimit", "warnaction"} & shown
+    assert {"mute", "ban", "warn", "pin"} <= shown  # меры — уровень модератора
+    assert shown == names_for(Access.MODERATOR)
     assert ru.HELP_STAFF in text
     assert ru.HELP_ADMIN not in text
 
     auditor = _slash_commands(render_help(Access.AUDITOR))
     assert "stats" in auditor
     assert "wl" not in auditor  # изменение списка — уже не чтение
+    assert not {"mute", "ban", "kick", "warn"} & auditor
+    assert auditor == names_for(Access.AUDITOR)
 
 
 def test_help_for_admin() -> None:
     text = render_help(Access.ADMIN)
-    assert _slash_commands(text) == EXPECTED_IMPLEMENTED
+    assert _slash_commands(text) == implemented_names() == names_for(Access.ADMIN)
     assert ru.HELP_ADMIN in text
     assert ru.HELP_ADMIN_TAIL in text
     assert "режим" in text
@@ -541,17 +542,24 @@ def test_help_differs_by_role() -> None:
 def test_help_in_private_hides_group_only_commands() -> None:
     shown = _slash_commands(render_help(Access.ADMIN, chat_type="private"))
     assert {"check", "stats", "diag", "lastlog"} <= shown
-    assert not {"mode", "settings", "wl", "threshold", "on", "off"} & shown
+    assert not {"mode", "settings", "wl", "threshold", "on", "off", "mute", "ban"} & shown
+    assert shown == names_for(Access.ADMIN, "private")
 
 
 def test_help_and_docs_skip_planned_commands() -> None:
     help_text = render_help(Access.ADMIN)
     markdown = render_markdown()
-    for name, synonym in EXPECTED_PLANNED.items():
-        assert f"/{name} " not in help_text + " "
-        assert f"`/{name}`" not in markdown
-        if synonym is not None:
-            assert synonym not in markdown.replace("`", " ").split()
+    for spec in planned_specs():
+        assert f"/{spec.name} " not in help_text + " ", spec.name
+        assert f"`/{spec.name}`" not in markdown, spec.name
+    # Синоним может встретиться в описании другой команды, поэтому смотрим колонку «Синонимы».
+    documented = set()
+    for line in markdown.splitlines():
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) == 7 and cells[0].startswith("`/"):
+            documented.update(word.strip() for word in cells[1].split(","))
+    for spec in planned_specs():
+        assert not set(spec.ru) & documented, spec.name
 
 
 async def test_help_command_uses_caller_role() -> None:
@@ -585,14 +593,16 @@ def test_menu_is_latin_only(access: Access, scope: Scope | None) -> None:
 
 def test_menu_content_by_level() -> None:
     everyone = {command.command for command in menu_commands(Access.ALL)}
-    assert everyone == {"start", "help", "ping", "id", "health"}
+    assert everyone == names_for(Access.ALL)
+    assert {"start", "help", "ping", "id", "health"} <= everyone
     admin = {command.command for command in menu_commands(Access.ADMIN)}
-    assert admin == EXPECTED_IMPLEMENTED
+    assert admin == implemented_names()
     group = {command.command for command in menu_commands(Access.ADMIN, scope=Scope.GROUP)}
     private = {command.command for command in menu_commands(Access.ADMIN, scope=Scope.PRIVATE)}
     assert "mode" in group
     assert "mode" not in private
-    assert "mute" not in admin  # запланированные в меню не попадают
+    assert "mute" in group and "mute" not in private  # ручные меры — только в группе
+    assert not {spec.name for spec in planned_specs()} & admin  # planned в меню не попадают
 
 
 async def test_publish_bot_commands_sends_latin_menus() -> None:
@@ -679,7 +689,8 @@ async def test_real_dispatcher_routes_commands_and_stays_silent_on_unknown(
         await send("/ping@ModBot", 2)
         await send("пинг", 3)
         await send("!что-то", 4)
-        await send("!мут", 5)
+        # Незнакомое слово и (если есть) запланированная команда: оба молчат.
+        await send("!" + (planned_specs()[0].words[-1] if planned_specs() else "несуществует"), 5)
         await send("!помощь", 6)
         await send(".вкл", 7)  # группа нужна: в личке отказ
     finally:
