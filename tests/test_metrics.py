@@ -68,10 +68,11 @@ def test_percentile() -> None:
 
 async def test_real_corpus() -> None:
     corpus = load_corpus()
-    assert 60 <= len(corpus) <= 100
+    assert 120 <= len(corpus) <= 300
     m = compute_metrics(await run_corpus(corpus))
     assert m.total == len(corpus)
-    assert m.false_positive_rate < 0.05
+    assert m.false_positive_rate < 0.03
+    assert m.recall >= 0.80
     assert 0 < m.f1 <= 1
     assert m.top_categories and m.top_detectors
     assert "F1" in format_report(m)

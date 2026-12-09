@@ -16,7 +16,9 @@ import unicodedata
 CYRILLIC_RE = re.compile(r"[а-яё]")
 LATIN_RE = re.compile(r"[a-z]")
 TOKEN_RE = re.compile(r"\w+", re.UNICODE)
-SPACED_LETTERS_RE = re.compile(r"(?<!\w)(?:[^\W\d_] ){2,}[^\W\d_](?!\w)", re.UNICODE)
+# Разрядка пробелами и разделителями: «у б е й», «у-б-е-й», «у.б.е.й», «у_б_е_й».
+LETTER_SEPARATORS = " .-_*"
+SPACED_LETTERS_RE = re.compile(r"(?<!\w)(?:[^\W\d_][ .\-_*]){2,}[^\W\d_](?!\w)", re.UNICODE)
 REPEATS_RE = re.compile(r"(\w)\1{2,}", re.UNICODE)
 
 LATIN_TO_CYRILLIC = str.maketrans(
@@ -71,6 +73,9 @@ BRACKET_DOT_RE = re.compile(r"\s*[\[({<]\s*[.。．]\s*[\])}>]\s*")
 HXXP_RE = re.compile(r"\bhxxp(s?)", re.IGNORECASE)
 SPACED_DOT_RE = re.compile(r"\s*(?:\.|\bdot\b|\bточка\b)\s*", re.IGNORECASE)
 SPACED_SLASH_RE = re.compile(r"\s*/\s*")
+# «t.me/+ AbCd»: пробел между плюсом инвайта и хешем.
+INVITE_PLUS_SPACE_RE = re.compile(r"(?i:(t\.me|telegram\.me|telegram\.dog))/\+\s+(?=[\w-])")
+IDEOGRAPHIC_DOTS = "。｡"
 
 
 def _strip_invisible(text: str) -> str:
@@ -111,7 +116,10 @@ def _decode_token(token: str) -> str:
 
 def _join_spaced_letters(text: str) -> str:
     """«у б е й» -> «убей», не трогая обычные короткие слова."""
-    return SPACED_LETTERS_RE.sub(lambda match: match.group(0).replace(" ", ""), text)
+    return SPACED_LETTERS_RE.sub(
+        lambda match: "".join(char for char in match.group(0) if char not in LETTER_SEPARATORS),
+        text,
+    )
 
 
 def normalize_text(text: str) -> str:
@@ -136,10 +144,13 @@ def normalize_link_text(text: str, *, casefold: bool = True) -> str:
         return ""
     value = unicodedata.normalize("NFKC", text)
     value = _strip_invisible(value)
+    for dot in IDEOGRAPHIC_DOTS:
+        value = value.replace(dot, ".")
     value = HXXP_RE.sub(lambda match: "http" + match.group(1), value)
     value = BRACKET_DOT_RE.sub(".", value)
     value = SPACED_DOT_RE.sub(".", value)
     value = SPACED_SLASH_RE.sub("/", value)
+    value = INVITE_PLUS_SPACE_RE.sub(lambda match: f"{match.group(1)}/+", value)
     if casefold:
         value = value.casefold()
     return value.translate(CYRILLIC_TO_LATIN)
@@ -157,6 +168,8 @@ def has_obfuscation(text: str) -> bool:
     if any(unicodedata.category(char) in {"Cf", "Mn"} for char in text):
         return True
     if BRACKET_DOT_RE.search(text) or HXXP_RE.search(text):
+        return True
+    if any(dot in text for dot in IDEOGRAPHIC_DOTS):
         return True
     if re.search(r"(?<!\S)[\w-]+\s+\.\s+[\w-]+", text, re.UNICODE):
         return True

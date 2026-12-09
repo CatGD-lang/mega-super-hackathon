@@ -15,9 +15,10 @@ from app.analysis.rules import load_ruleset
 
 CORPUS_PATH = Path(__file__).parent / "corpus" / "corpus.jsonl"
 LABELS = {"safe", "review", "block"}
-MAX_SAFE_FALSE_POSITIVE_RATE = 0.05
+MAX_SAFE_FALSE_POSITIVE_RATE = 0.03
 MIN_BLOCK_PRECISION = 0.90
-MIN_BLOCK_RECALL = 0.75
+MIN_BLOCK_RECALL = 0.90
+MIN_DETECTION_RECALL = 0.80
 
 
 def load_corpus() -> list[dict]:
@@ -49,7 +50,7 @@ def test_default_thresholds(ruleset) -> None:
 
 
 def test_corpus_shape() -> None:
-    assert 60 <= len(CORPUS) <= 100
+    assert 120 <= len(CORPUS) <= 300
     for item in CORPUS:
         assert item["label"] in LABELS
         assert isinstance(item["text"], str) and item["text"].strip()
@@ -70,6 +71,13 @@ async def test_safe_false_positive_rate(predictions) -> None:
 async def test_safe_never_blocked(predictions) -> None:
     blocked = [i["text"] for i, a in predictions if i["label"] == "safe" and a == "block"]
     assert not blocked, blocked
+
+
+async def test_detection_recall(predictions) -> None:
+    unsafe = [(item, action) for item, action in predictions if item["label"] != "safe"]
+    missed = [item["text"] for item, action in unsafe if action == "allow"]
+    recall = 1 - len(missed) / len(unsafe)
+    assert recall >= MIN_DETECTION_RECALL, (recall, missed)
 
 
 async def test_block_precision_recall(predictions) -> None:

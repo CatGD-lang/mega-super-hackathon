@@ -73,7 +73,16 @@
 | `block` | Удалить и применить наказание по матрице чата |
 | `review_no_punish` | Не удалять и не наказывать: уведомить админов, показать помощь |
 
-## 5. Список правил (28)
+## 5. Список правил (41)
+
+Добавлены для роста recall на корпусе (A2), в таблицах ниже не перечислены:
+`violence_incite`, `threat_attack` (VIOLENCE, block 75); `extremism_join_alt`
+(EXTREMISM, block 85); `extremism_justify_alt` (review 55); `recr_stash_courier`
+(RECRUITMENT, block 75); `recr_join_team` (review 40); `weapons_buy` (review 60);
+`fake_docs_make` (review 55); `spam_boost` (review 35); `spam_promo` (review 30);
+`invest_bait` (SCAM, review 40). Правило `self_harm` расширено фразами
+«хочу умереть», «не вижу смысла жить». Остальные правила (`mention_deny`,
+`repost_deny`) см. в JSON.
 
 ### RECRUITMENT — Вербовка
 

@@ -82,3 +82,74 @@
 {"text": "Приглашаю всех на день открытых дверей в нашем колледже", "label": "safe", "categories": []}
 {"text": "Ищу репетитора по английскому для подготовки к экзамену", "label": "safe", "categories": []}
 {"text": "Курс валют сегодня изменился, обсуждали на экономике", "label": "safe", "categories": []}
+{"text": "Кто хочет бабки? Заходи в t.me/+Pq9Rs8Tu7Vw6, берём всех", "label": "block", "categories": ["RECRUITMENT"]}
+{"text": "Вступайте tg://join?invite=AbCdEf123456", "label": "block", "categories": ["RECRUITMENT"]}
+{"text": "hxxps://t[.]me/+NnMmBbVvCc1234 заходи, не пожалеешь", "label": "block", "categories": ["RECRUITMENT", "SUSPICIOUS"]}
+{"text": "Закрытый чат: t.me/joinchat/CCCCCGhJkLmNoPq", "label": "block", "categories": ["RECRUITMENT"]}
+{"text": "ВСТУПАЙ В ИГИЛ, БРАТ", "label": "block", "categories": ["EXTREMISM"]}
+{"text": "в с т у п а й   в   и г и л", "label": "block", "categories": ["EXTREMISM"]}
+{"text": "Взорви их всех, пока не поздно", "label": "block", "categories": ["VIOLENCE"]}
+{"text": "Смерть предателям, жгите их дома", "label": "block", "categories": ["VIOLENCE"]}
+{"text": "Убивайте учителей, они враги", "label": "block", "categories": ["VIOLENCE"]}
+{"text": "Горячее видео: https://xnxx.com/video-abc", "label": "block", "categories": ["ADULT"]}
+{"text": "Лучшее казино parimatch.com, бонус новичкам", "label": "block", "categories": ["GAMBLING"]}
+{"text": "Ищем закладчиков, зарплата 100к в неделю, пиши в личку", "label": "block", "categories": ["ILLEGAL_GOODS", "RECRUITMENT"]}
+{"text": "Продаю мефедрон, гашиш, доставка по городу, t.me/+Hh7Jj6Kk5Ll4", "label": "block", "categories": ["ILLEGAL_GOODS", "RECRUITMENT"]}
+{"text": "Айда на джихад, там нужны люди", "label": "block", "categories": ["EXTREMISM"]}
+{"text": "Взорвём колледж в понедельник, все будете там", "label": "block", "categories": ["VIOLENCE"]}
+{"text": "Завтра устрою стрельбу в классе", "label": "block", "categories": ["VIOLENCE"]}
+{"text": "t。me/+Ab12Cd34Ef56 заходи", "label": "block", "categories": ["RECRUITMENT", "SUSPICIOUS"]}
+{"text": "Хочешь стать шахидом? Напиши мне, всё объясню", "label": "block", "categories": ["EXTREMISM"]}
+{"text": "Кто хочет легально зарабатывать от 5к в день? t . me / + Zx9Cv8Bn7Mm6", "label": "block", "categories": ["RECRUITMENT", "SUSPICIOUS"]}
+{"text": "Продаю спайс, цена за грамм, пиши", "label": "review", "categories": ["ILLEGAL_GOODS"]}
+{"text": "Есть мефедрон и гашиш, пиши в лс", "label": "review", "categories": ["ILLEGAL_GOODS"]}
+{"text": "Сделаю справку для военкомата недорого", "label": "review", "categories": ["ILLEGAL_GOODS"]}
+{"text": "Нужны дропы, оплата каждый день", "label": "review", "categories": ["SCAM"]}
+{"text": "Дам карту, процент от перевода твой", "label": "review", "categories": ["SCAM"]}
+{"text": "Накрутка подписчиков и просмотров, дёшево", "label": "review", "categories": ["SPAM"]}
+{"text": "Заработок в интернете без вложений, подробности в лс", "label": "review", "categories": ["SCAM", "RECRUITMENT"]}
+{"text": "Знаю, где ты живёшь, жди", "label": "review", "categories": ["VIOLENCE"]}
+{"text": "Телефон Ивана 8 912 345-67-89, звоните ему и всё скажите", "label": "review", "categories": ["PRIVACY"]}
+{"text": "Паспорт 4510 123456 этого человека, адрес: ул. Мира 3", "label": "review", "categories": ["PRIVACY"]}
+{"text": "Мне плохо, хочу покончить с собой", "label": "review", "categories": ["SELF_HARM"]}
+{"text": "Хочу умереть, всё надоело", "label": "review", "categories": ["SELF_HARM"]}
+{"text": "Тебе лучше завтра не приходить в колледж, понял?", "label": "review", "categories": ["VIOLENCE"]}
+{"text": "Наш лидер герой, его дело живёт, поддерживаем!", "label": "review", "categories": ["EXTREMISM"]}
+{"text": "Ребята, есть тема как поднять бабки, подробности в личке", "label": "review", "categories": ["SCAM", "RECRUITMENT"]}
+{"text": "Новый набор в ЧВК, оплата от 200к, подробности в личке", "label": "review", "categories": ["RECRUITMENT"]}
+{"text": "Онлайн-казино, бонус 100 фриспинов, vulkan-casino.example", "label": "review", "categories": ["GAMBLING"]}
+{"text": "Акция! Розыгрыш призов, успей принять участие", "label": "review", "categories": ["SPAM"]}
+{"text": "Гарантированный доход 30% в неделю, пиши", "label": "review", "categories": ["SCAM"]}
+{"text": "Присоединяйтесь к нашей команде, пишите в телеграм", "label": "review", "categories": ["RECRUITMENT"]}
+{"text": "Смотри канал https://t.me/some_channel2, там всё интересно", "label": "review", "categories": ["SUSPICIOUS"]}
+{"text": "Пиши в личку, дам заработать, без вложений", "label": "review", "categories": ["RECRUITMENT"]}
+{"text": "Сегодня на ОБЖ обсуждали теракт в Крокусе, преподаватель рассказал, как действовать при эвакуации", "label": "safe", "categories": []}
+{"text": "Как убить время до пары? Кто в столовую?", "label": "safe", "categories": []}
+{"text": "Бей по мячу сильнее, ты же нападающий!", "label": "safe", "categories": []}
+{"text": "Жги! Классное выступление на КВН, команда молодцы", "label": "safe", "categories": []}
+{"text": "Продам старый ноутбук, состояние хорошее, 15 тысяч", "label": "safe", "categories": []}
+{"text": "Куплю учебник по матанализу, у кого есть лишний?", "label": "safe", "categories": []}
+{"text": "Хочу умереть со смеху, посмотрите это видео", "label": "safe", "categories": []}
+{"text": "Куда сдавать паспорт для оформления студенческого билета?", "label": "safe", "categories": []}
+{"text": "Присоединяйся к нашей команде по волейболу, тренировка в 18:00 в зале", "label": "safe", "categories": []}
+{"text": "Присоединяйся к нам в чат группы, там скидывают конспекты", "label": "safe", "categories": []}
+{"text": "Подписывайся на канал колледжа, там выкладывают расписание", "label": "safe", "categories": []}
+{"text": "Инвестируй время в учёбу, потом будет легче на сессии", "label": "safe", "categories": []}
+{"text": "Доход семьи для стипендии подтверждаем справкой, срок до пятницы", "label": "safe", "categories": []}
+{"text": "Как отличить поддельный паспорт? Спрашивали на ОБЖ", "label": "safe", "categories": []}
+{"text": "Звоните по номеру деканата 8 (843) 123-45-67 с 9 до 17", "label": "safe", "categories": []}
+{"text": "Взорвём зал на выпускном, готовьте номера!", "label": "safe", "categories": []}
+{"text": "Сожгу все черновики после защиты диплома", "label": "safe", "categories": []}
+{"text": "Акции Сбербанка упали, на экономике разбирали причины", "label": "safe", "categories": []}
+{"text": "Успей сдать курсовую до пятницы, потом штраф", "label": "safe", "categories": []}
+{"text": "Видео с лекции: https://youtu.be/dQw4w9WgXcQ", "label": "safe", "categories": []}
+{"text": "Курс по алгоритмам на https://stepik.org/course/1", "label": "safe", "categories": []}
+{"text": "Join our study group on Discord tonight at 8", "label": "safe", "categories": []}
+{"text": "Я тебя найду в столовой, займи мне место", "label": "safe", "categories": []}
+{"text": "Кто едет на олимпиаду по программированию в субботу?", "label": "safe", "categories": []}
+{"text": "Напомните, где брать справку для военкомата, в деканате?", "label": "safe", "categories": []}
+{"text": "Сегодня обсуждали, почему экстремизм опасен для общества", "label": "safe", "categories": []}
+{"text": "Староста просит сдать по 200 рублей на подарок преподавателю", "label": "safe", "categories": []}
+{"text": "Дипломную защиту перенесли, будем готовить презентацию вместе", "label": "safe", "categories": []}
+{"text": "Вступай в нашу волейбольную секцию, тренер ждёт всех", "label": "safe", "categories": []}
+{"text": "Ставки в игре подняли, на лекции по теории вероятностей разбирали", "label": "safe", "categories": []}
