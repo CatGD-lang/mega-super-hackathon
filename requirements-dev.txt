@@ -1,6 +1,11 @@
 -r requirements.txt
+# Подпроекты: их тесты лежат в tests/ и без этих пакетов пропускались бы (importorskip)
+-r classifier_service/requirements.txt
+-r trainer/requirements.txt
 
 # Dev-инструменты (тесты, линт)
 pytest==9.2.0
 pytest-asyncio==1.5.0
 ruff==0.17.6
+# fastapi.testclient.TestClient и httpx.MockTransport в тестах сервисов
+httpx==0.29.0

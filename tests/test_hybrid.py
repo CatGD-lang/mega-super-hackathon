@@ -182,6 +182,10 @@ async def test_manager_hybrid_blends_when_model_answers() -> None:
     assert clean >= regex_score  # модель сказала «чисто» — скор не падает ниже regex
     assert blended >= regex_score  # модель подтвердила spam — скор не ниже regex
     assert answering.calls == 1
+    # Смесь реально применяется: risk=1.0 поднимает скор (regex < 100), «чисто» его не меняет.
+    assert regex_score < 100
+    assert blended > regex_score
+    assert clean == regex_score
 
 
 async def test_model_only_message_goes_to_review_not_block() -> None:

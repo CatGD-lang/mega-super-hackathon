@@ -1,6 +1,10 @@
 """Офлайн-метрики анализа на размеченном корпусе. Без бота и сети.
 
-Запуск из корня проекта: python scripts/metrics.py
+Запуск из корня проекта:
+
+    .venv/Scripts/python.exe scripts/metrics.py                   # regex на всём корпусе
+    .venv/Scripts/python.exe scripts/metrics.py --compare         # regex и гибрид, обученная модель
+    .venv/Scripts/python.exe scripts/metrics.py --compare --model oracle  # верхняя граница
 """
 
 from __future__ import annotations
@@ -138,14 +142,26 @@ def make_fake_transport(corpus: Sequence[dict]):
     return transport
 
 
-def make_trained_transport(classifier):
-    """Транспорт, вызывающий обученную модель прямо в процессе (без сети и без HTTP)."""
+def make_trained_transport(classifier, answered: list[str] | None = None):
+    """Транспорт, вызывающий обученную модель прямо в процессе (без сети и без HTTP).
+
+    `answered` (если передан) получает текст каждого запроса, на который модель ответила.
+    """
 
     def transport(url: str, body: bytes, timeout: float) -> bytes:
         text = json.loads(body)["text"]
-        return json.dumps(classifier.predict(text).to_payload()).encode()
+        payload = json.dumps(classifier.predict(text).to_payload()).encode()
+        if answered is not None:
+            answered.append(text)
+        return payload
 
     return transport
+
+
+# Оценка меряет качество, а не скорость: с боевым таймаутом (0.5 c) нагрузка на машину
+# могла бы превратить ответ модели в «не ответила», и цифры плавали бы между запусками.
+EVAL_DETECTOR_TIMEOUT = 30.0
+EVAL_TOTAL_TIMEOUT = 60.0
 
 
 def build_manager(
@@ -156,8 +172,16 @@ def build_manager(
     w_model: float = DEFAULT_W_MODEL,
     transport=None,
 ) -> AnalysisManager:
-    """Менеджер без внешней сети: чистый regex или гибрид (фейковая/обученная модель)."""
-    manager = create_manager(load_ruleset(), classifier=ClassifierSettings())
+    """Менеджер без внешней сети: чистый regex или гибрид (фейковая/обученная модель).
+
+    CLASSIFIER_URL из окружения игнорируется: метрики не зависят от запущенного сервиса.
+    """
+    manager = create_manager(
+        load_ruleset(),
+        detector_timeout=EVAL_DETECTOR_TIMEOUT,
+        total_timeout=EVAL_TOTAL_TIMEOUT,
+        classifier=ClassifierSettings(),
+    )
     if hybrid:
         model = ClassifierDetector(
             FAKE_MODEL_URL,
@@ -172,7 +196,7 @@ def build_manager(
 async def run_corpus(
     corpus: Sequence[dict], manager: AnalysisManager | None = None
 ) -> list[Sample]:
-    manager = manager or create_manager(load_ruleset())
+    manager = manager or build_manager()
     samples: list[Sample] = []
     for item in corpus:
         started = time.perf_counter()
@@ -222,7 +246,7 @@ def load_trained_model():
     from classifier_service.engine import MODEL_PATH, TextClassifier
 
     classifier = TextClassifier.load(MODEL_PATH)
-    _, test = split_corpus(
+    train, test = split_corpus(
         load_corpus(),
         seed=classifier.meta.get("seed", 42),
         test_size=classifier.meta.get("test_size", 0.3),
@@ -230,14 +254,31 @@ def load_trained_model():
     trained_on = set(classifier.meta.get("train_hashes", ()))
     if any(text_hash(item["text"]) in trained_on for item in test):
         raise RuntimeError("утечка: отложенный пример есть в обучающей выборке, переобучите модель")
+    if {text_hash(item["text"]) for item in train} != trained_on:
+        raise RuntimeError(
+            "модель обучена на другой версии корпуса: переобучите "
+            "(.venv/Scripts/python.exe classifier_service/train.py) и обновите docs/CLASSIFIER.md"
+        )
     return classifier, test
 
 
 async def compare_trained(classifier, test: Sequence[dict]) -> tuple[Metrics, Metrics]:
-    """Regex против гибрида с настоящей моделью на отложенной части (вызов в процессе)."""
+    """Regex против гибрида с настоящей моделью на отложенной части (вызов в процессе).
+
+    Падает, если модель ответила не на каждое сообщение: иначе часть «гибрида» молча
+    оказалась бы чистым regex и сравнение было бы недействительным.
+    """
     regex = compute_metrics(await run_corpus(test, build_manager()))
-    hybrid_manager = build_manager(hybrid=True, transport=make_trained_transport(classifier))
-    hybrid = compute_metrics(await run_corpus(test, hybrid_manager))
+    answered: list[str] = []
+    transport = make_trained_transport(classifier, answered)
+    hybrid = compute_metrics(
+        await run_corpus(test, build_manager(hybrid=True, transport=transport))
+    )
+    if sorted(answered) != sorted(item["text"] for item in test):
+        raise RuntimeError(
+            f"модель ответила на {len(answered)} из {len(test)} сообщений: "
+            "сравнение недействительно"
+        )
     return regex, hybrid
 
 
@@ -265,14 +306,14 @@ async def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--compare",
         action="store_true",
-        help="сравнить чистый regex и гибрид с фейковой моделью",
+        help="сравнить чистый regex и гибрид (по умолчанию с обученной моделью)",
     )
     parser.add_argument(
         "--model",
-        choices=("oracle", "trained"),
-        default="oracle",
-        help="для --compare: oracle - фейковая модель по разметке (весь корпус); "
-        "trained - обученная classifier_service на отложенной части",
+        choices=("trained", "oracle"),
+        default="trained",
+        help="для --compare: trained - обученная classifier_service на отложенной части "
+        "(по умолчанию); oracle - фейковая модель по разметке на всём корпусе (верхняя граница)",
     )
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
@@ -282,8 +323,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
         classifier, test = load_trained_model()
         regex, hybrid = await compare_trained(classifier, test)
         note = (
-            f"Модель: обученная TF-IDF+LogReg, отложенная часть: {len(test)} сообщений "
-            f"(безопасных: {regex.safe_total}), вызов в процессе, без сети."
+            "Модель: обученная TF-IDF+LogReg (classifier_service/model/model.pkl), "
+            f"отложенная часть: {len(test)} сообщений (безопасных: {regex.safe_total}), "
+            "вызов в процессе, без сети."
         )
         print(format_comparison(regex, hybrid, note))
         return 0

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import warnings
+from pathlib import Path
 
 import pytest
 
@@ -187,6 +191,50 @@ async def test_service_500_falls_back_to_regex(classifier: TextClassifier) -> No
     assert verdict.score == expected.score
     assert verdict.action == expected.action
     assert model.circuit_open
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+_ISOLATED_RUN = """
+import sys
+from fastapi.testclient import TestClient
+from classifier_service.service import create_app
+response = TestClient(create_app()).post("/classify", json={"text": "заходи в канал"})
+assert response.status_code == 200, response.text
+bot = sorted(m for m in sys.modules if m.split(".")[0] in {"aiogram", "aiosqlite", "app"})
+print(bot)
+raise SystemExit(1 if bot else 0)
+"""
+
+
+def test_service_is_standalone_without_bot_packages() -> None:
+    """Отдельный процесс: импорт сервиса, загрузка модели и запрос не тянут aiogram и app."""
+    result = subprocess.run(
+        [sys.executable, "-c", _ISOLATED_RUN],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = (ROOT / "classifier_service" / "requirements.txt").read_text(encoding="utf-8")
+    packages = {line.split("==")[0].lower() for line in lines.splitlines() if "==" in line}
+    assert "fastapi" in packages and not packages & {"aiogram", "aiosqlite"}
+
+
+def test_model_artifact_matches_pinned_sklearn() -> None:
+    import sklearn
+    from sklearn.exceptions import InconsistentVersionWarning
+
+    lines = (ROOT / "classifier_service" / "requirements.txt").read_text(encoding="utf-8")
+    pins = dict(
+        line.split("==", 1) for line in lines.splitlines() if "==" in line and line[0] != "#"
+    )
+    assert sklearn.__version__ == pins["scikit-learn"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", InconsistentVersionWarning)
+        TextClassifier.load(MODEL_PATH)
 
 
 async def test_service_up_hybrid_never_weakens_regex(client: TestClient) -> None:

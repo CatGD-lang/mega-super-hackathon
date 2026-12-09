@@ -1,10 +1,15 @@
-# Зависимости сервиса-классификатора (Python 3.10+). aiogram не нужен.
+# Рантайм сервиса-классификатора (Python 3.10+). aiogram и ядро бота не нужны.
+# Тестовые зависимости (httpx для TestClient, pytest) - в requirements-dev.txt в корне.
 fastapi==0.166.0
 uvicorn==0.56.0
+# service.py импортирует pydantic напрямую (схемы запроса и ответа)
+pydantic==2.14.4
+# Модель: pickle sklearn-пайплайнов читается только той же версией scikit-learn
 scikit-learn==1.9.1
+# Зависимости scikit-learn 1.9.1 (narwhals) и joblib 1.6.0 (cloudpickle), как в .venv
 numpy==2.5.5
 scipy==1.18.1
 joblib==1.6.0
 threadpoolctl==3.8.0
-# Нужен для fastapi.testclient.TestClient и httpx.MockTransport (только тесты)
-httpx==0.29.0
+narwhals==2.31.0
+cloudpickle==3.1.3

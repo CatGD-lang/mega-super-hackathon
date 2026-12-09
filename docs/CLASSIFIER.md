@@ -18,8 +18,20 @@
 .venv/Scripts/python.exe classifier_service/train.py
 ```
 
-Команда обучает модель на train-части, считает метрики на отложенной части и перезаписывает
-`classifier_service/model/model.pkl` и `classifier_service/model/metrics.json`.
+Команда обучает модель на train-части, печатает метрики на отложенной части и перезаписывает
+`classifier_service/model/model.pkl` (около 610 КБ, лежит в репозитории, сервис работает сразу после
+клонирования) и `classifier_service/model/metrics.json`. Повторный запуск даёт те же цифры и тот же
+файл модели побайтно (проверено на scikit-learn 1.9.1, Python 3.14, Windows).
+
+Проверить воспроизводимость, ничего не перезаписывая (код возврата 1 при расхождении метрик, split
+или предсказаний на корпусе):
+
+```
+.venv/Scripts/python.exe classifier_service/train.py --check
+```
+
+Pickle читается только той же версией scikit-learn: версии зафиксированы в
+`classifier_service/requirements.txt`.
 
 ## Метрики модели (отложенная часть, 46 сообщений)
 
@@ -41,12 +53,15 @@
 Команда:
 
 ```
-.venv/Scripts/python.exe scripts/metrics.py --compare --model trained
+.venv/Scripts/python.exe scripts/metrics.py --compare
 ```
 
-Сравнение идёт на той же отложенной части (тот же seed и split, что в `train.py`). Перед запуском
-скрипт проверяет, что ни один тестовый текст не входит в `train_hashes` модели, иначе падает с
-ошибкой об утечке. Модель вызывается в процессе, без сети.
+Сравнение идёт на той же отложенной части (тот же seed и split, что в `train.py`) с настоящей
+обученной моделью из `classifier_service/model/model.pkl`. Перед запуском скрипт проверяет, что ни
+один тестовый текст не входит в `train_hashes` модели и что модель обучена на текущем корпусе, иначе
+падает. Модель вызывается в процессе, без сети, `CLASSIFIER_URL` из окружения игнорируется. Если
+модель не ответила хотя бы на одно сообщение, скрипт падает, а не выдаёт regex за гибрид.
+Таблица ниже совпадает с выводом команды (сверяет `tests/test_classifier_artifacts.py`).
 
 | Метрика           | regex | гибрид | дельта |
 |-------------------|------:|-------:|-------:|
@@ -57,7 +72,7 @@
 | Block precision   | 100.0%| 100.0% | +0.0%  |
 | Block recall      | 100.0%| 100.0% | +0.0%  |
 
-Вариант `--compare` (без `--model`) использует «идеальную» модель по разметке корпуса на всём
+Вариант `--compare --model oracle` использует «идеальную» модель по разметке корпуса на всём
 корпусе; это верхняя граница, а не оценка качества.
 
 ## Контракт API
@@ -92,13 +107,26 @@
 ## Тесты
 
 ```
-.venv/Scripts/python.exe -m pytest tests/test_classifier_service.py tests/test_classifier_train.py -q
+.venv/Scripts/python.exe -m pytest -q tests/test_classifier.py tests/test_classifier_service.py tests/test_classifier_train.py tests/test_classifier_e2e.py tests/test_classifier_artifacts.py tests/test_hybrid.py
 ```
 
-Покрыто: контракт и валидация API, совместимость адаптера с реальным приложением сервиса (через
-`TestClient`, без запуска uvicorn), недоступный сервис (ошибка соединения и HTTP 500): вердикт равен
-чистому regex, circuit breaker открывается, дальнейшие запросы не отправляются. Тесты пропускаются,
-если не установлены fastapi/httpx/scikit-learn.
+Покрыто:
+
+- контракт и валидация API через `TestClient` (без запуска uvicorn), сервис не тянет aiogram и `app`
+  (импорт и запрос в отдельном процессе), модель читается установленной scikit-learn без
+  `InconsistentVersionWarning`;
+- адаптер с моками (`tests/test_classifier.py`, `httpx.MockTransport`);
+- сквозной сценарий `tests/test_classifier_e2e.py`: настройки как из окружения -> реестр ->
+  настоящий `urllib`-транспорт адаптера -> `ModerationService` с БД. Сервис недоступен
+  (`URLError(ConnectionRefusedError)`): вердикты, удаления и варны те же, что у чистого regex, после
+  2 сбоев breaker разомкнут и запросов больше нет. Сервис работает (запросы адаптера уходят в
+  настоящее приложение с обученной моделью): на отложенной части гибрид нигде не слабее regex,
+  хотя бы один вердикт усилен, из allow модель поднимает только до review;
+- воспроизводимость обучения и совпадение чисел этого документа с `metrics.json` и выводом
+  `scripts/metrics.py --compare` (`tests/test_classifier_artifacts.py`).
+
+Тесты сервиса пропускаются, если не установлены fastapi/httpx/scikit-learn; `requirements-dev.txt`
+ставит их вместе с остальными dev-зависимостями.
 
 ## Ограничения
 

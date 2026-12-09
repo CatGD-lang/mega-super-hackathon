@@ -4,12 +4,19 @@
 
 Стратифицированный split (seed фиксирован), обучение на train, метрики на
 отложенной части, сохранение модели и metrics.json в classifier_service/model/.
+
+Проверка воспроизводимости без перезаписи закоммиченного артефакта:
+
+    .venv/Scripts/python.exe classifier_service/train.py --check
+    .venv/Scripts/python.exe classifier_service/train.py --out-dir <другой каталог>
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,9 +34,13 @@ from classifier_service.dataset import (  # noqa: E402
 )
 from classifier_service.engine import (  # noqa: E402
     METRICS_PATH,
+    MODEL_DIR,
     MODEL_PATH,
     TextClassifier,
 )
+
+# Допуск на score: он округлён до 4 знаков, разные BLAS могут сдвинуть последний.
+SCORE_TOLERANCE = 1e-4
 
 
 def binary_metrics(truth: list[bool], predicted: list[bool]) -> dict:
@@ -96,16 +107,67 @@ def train(corpus: list[dict] | None = None) -> tuple[TextClassifier, dict]:
     return model, metrics
 
 
-def main() -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-    model, metrics = train()
-    model.save(MODEL_PATH)
-    METRICS_PATH.write_text(
+def save(model: TextClassifier, metrics: dict, out_dir: Path = MODEL_DIR) -> tuple[Path, Path]:
+    """Записать model.pkl и metrics.json в `out_dir` (по умолчанию classifier_service/model)."""
+    model_path, metrics_path = out_dir / MODEL_PATH.name, out_dir / METRICS_PATH.name
+    model.save(model_path)
+    metrics_path.write_text(
         json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    return model_path, metrics_path
+
+
+def compare_with_saved(
+    model: TextClassifier, metrics: dict, corpus: Sequence[dict], model_dir: Path = MODEL_DIR
+) -> list[str]:
+    """Расхождения свежей модели с сохранённой: метрики, split и предсказания на всём корпусе."""
+    saved = TextClassifier.load(model_dir / MODEL_PATH.name)
+    saved_metrics = json.loads((model_dir / METRICS_PATH.name).read_text(encoding="utf-8"))
+    problems: list[str] = []
+    if saved_metrics != metrics:
+        problems.append(f"metrics.json: сохранено {saved_metrics}, получено {metrics}")
+    if saved.meta != model.meta:
+        problems.append("meta модели (seed, test_size, train_hashes) отличается")
+    for item in corpus:
+        old, new = saved.predict(item["text"]), model.predict(item["text"])
+        same = (old.label, old.categories) == (new.label, new.categories)
+        if not same or abs(old.score - new.score) > SCORE_TOLERANCE:
+            problems.append(f"предсказание для {item['text'][:40]!r}: {old} != {new}")
+    return problems
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Обучить классификатор на tests/corpus.")
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=MODEL_DIR,
+        help="куда записать model.pkl и metrics.json (по умолчанию classifier_service/model)",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="ничего не записывать: обучить в памяти и сравнить с моделью из --out-dir",
+    )
+    args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    corpus = load_corpus()
+    model, metrics = train(corpus)
     print(json.dumps(metrics, ensure_ascii=False, indent=2))
-    print(f"Модель: {MODEL_PATH}")
+    if args.check:
+        problems = compare_with_saved(model, metrics, corpus, args.out_dir)
+        for problem in problems:
+            print(f"РАСХОЖДЕНИЕ: {problem}")
+        if problems:
+            print("Сохранённая модель НЕ воспроизводится: переобучите без --check.")
+            return 1
+        print(f"Модель воспроизводится: метрики и предсказания совпадают ({args.out_dir}).")
+        return 0
+
+    model_path, _ = save(model, metrics, args.out_dir)
+    print(f"Модель: {model_path}")
     return 0
 
 
