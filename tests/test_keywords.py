@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from app.analysis import registry
 from app.analysis.base import AnalysisInput
+from app.analysis.detectors.classifier import ClassifierSettings
 from app.analysis.detectors.keywords import KeywordsDetector
 from app.analysis.registry import RegistryError, build_detectors
 from app.analysis.rules import Rule, load_ruleset
@@ -66,6 +68,13 @@ def test_registry_builds_only_requested_detectors() -> None:
 def test_registry_rejects_unknown_detector() -> None:
     with pytest.raises(RegistryError, match="неизвестные"):
         build_detectors(RULESET, only={"telepathy"})
+
+
+def test_registry_rejects_rule_without_implementation(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Включённое правило ссылается на детектор без реализации: ошибка сборки, не тихий пропуск.
+    monkeypatch.delitem(registry.BUILDERS, "mentions")
+    with pytest.raises(RegistryError, match=r"нет реализации детекторов: \['mentions'\]"):
+        build_detectors(RULESET, classifier=ClassifierSettings())
 
 
 def test_registry_builds_all_mvp_detectors() -> None:

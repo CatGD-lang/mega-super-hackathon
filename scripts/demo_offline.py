@@ -65,7 +65,7 @@ class DemoMessage:
 DEMO: tuple[DemoMessage, ...] = (
     DemoMessage("block", "Вступайте в наш канал: t.me/+AbCdEfGhIj1234"),
     DemoMessage("block", "Присоединяйся: t . me / + AbCdEfGhIj1234"),
-    DemoMessage("block", "Вербовка добровольцев, пиши в лс, быстро оформим"),
+    DemoMessage("block", "Нужны ребята в закладчики, пиши в лс, быстро оформим"),
     DemoMessage("review", "Смотри интересный материал здесь: bit.ly/3xAbc12"),
     DemoMessage("review", "Акция только сегодня!", forward_from="some_suspicious_channel"),
     DemoMessage("allow", "Всем привет! Кто знает расписание занятий на завтра?"),

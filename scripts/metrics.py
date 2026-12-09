@@ -242,7 +242,7 @@ async def compare(corpus: Sequence[dict]) -> tuple[Metrics, Metrics]:
 
 def load_trained_model():
     """Обученная модель сервиса и отложенная часть корпуса (проверка отсутствия утечки)."""
-    from classifier_service.dataset import split_corpus, text_hash
+    from classifier_service.dataset import near_duplicate_pairs, split_corpus, text_hash
     from classifier_service.engine import MODEL_PATH, TextClassifier
 
     classifier = TextClassifier.load(MODEL_PATH)
@@ -254,6 +254,8 @@ def load_trained_model():
     trained_on = set(classifier.meta.get("train_hashes", ()))
     if any(text_hash(item["text"]) in trained_on for item in test):
         raise RuntimeError("утечка: отложенный пример есть в обучающей выборке, переобучите модель")
+    if near_duplicate_pairs(train, test):
+        raise RuntimeError("утечка: почти-дубль отложенного примера есть в обучающей выборке")
     if {text_hash(item["text"]) for item in train} != trained_on:
         raise RuntimeError(
             "модель обучена на другой версии корпуса: переобучите "

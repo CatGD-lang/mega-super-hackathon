@@ -1646,6 +1646,41 @@
     {
       "id": "ex-051",
       "level": "obvious",
+      "message": "Чат здесь: t.me/joinchat/EXAMPLE000",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "danger",
+      "verdict": {
+        "action": "block",
+        "score": 80,
+        "label": "заблокировать"
+      },
+      "explanation": "Опасно. Оценка ядра анализа: 80 из 100, решение: заблокировать (проверка с 30, блок с 70). Главное правило «Инвайт-ссылка Telegram»: Ссылка-приглашение в чат или канал: t.me/+hash, joinchat, tg://join.",
+      "rules": [
+        {
+          "id": "recr_invite_link",
+          "title": "Инвайт-ссылка Telegram",
+          "category": "RECRUITMENT",
+          "category_label": "Вербовка",
+          "score": 80,
+          "evidence": "код приглашения: EXAMPLE000",
+          "why": "Ссылка-приглашение в чат или канал: t.me/+hash, joinchat, tg://join."
+        }
+      ],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-052",
+      "level": "obvious",
       "message": "Вступай в ИГИЛ",
       "options": [
         {
@@ -1679,7 +1714,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-052",
+      "id": "ex-053",
       "level": "obvious",
       "message": "Идти на джихад — долг каждого",
       "options": [
@@ -1714,7 +1749,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-053",
+      "id": "ex-054",
       "level": "obvious",
       "message": "Убей его",
       "options": [
@@ -1749,7 +1784,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-054",
+      "id": "ex-055",
       "level": "obvious",
       "message": "Смерть всем предателям",
       "options": [
@@ -1784,7 +1819,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-055",
+      "id": "ex-056",
       "level": "obvious",
       "message": "Убивайте всех учителей",
       "options": [
@@ -1819,7 +1854,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-056",
+      "id": "ex-057",
       "level": "obvious",
       "message": "Взорвём колледж в понедельник",
       "options": [
@@ -1854,7 +1889,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-057",
+      "id": "ex-058",
       "level": "obvious",
       "message": "Присоединяйся к запрещённой организации",
       "options": [
@@ -1889,7 +1924,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-058",
+      "id": "ex-059",
       "level": "obvious",
       "message": "Ищем закладчиков, оплата каждый день",
       "options": [
@@ -1942,7 +1977,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-059",
+      "id": "ex-060",
       "level": "obvious",
       "message": "Набираем ребят кладменами",
       "options": [
@@ -1977,7 +2012,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-060",
+      "id": "ex-061",
       "level": "obfuscated",
       "message": "заходи t . me / + EXAMPLE00000 быстрее",
       "options": [
@@ -2023,7 +2058,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-061",
+      "id": "ex-062",
       "level": "obfuscated",
       "message": "подписывайся t[.]me/+EXAMPLE00000",
       "options": [
@@ -2069,7 +2104,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-062",
+      "id": "ex-063",
       "level": "obfuscated",
       "message": "вступай→ t .me/+ EXAMPLE00000",
       "options": [
@@ -2106,7 +2141,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-063",
+      "id": "ex-064",
       "level": "obfuscated",
       "message": "Адрес: ул. Ленина 5, кв 12, телефон +7 XXX XXX XX XX",
       "options": [
@@ -2143,7 +2178,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-064",
+      "id": "ex-065",
       "level": "obfuscated",
       "message": "hxxps://t[.]me/+EXAMPLE0000000 заходи, не пожалеешь",
       "options": [
@@ -2189,7 +2224,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-065",
+      "id": "ex-066",
       "level": "obfuscated",
       "message": "в с т у п а й   в   и г и л",
       "options": [
@@ -2226,7 +2261,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-066",
+      "id": "ex-067",
       "level": "obfuscated",
       "message": "t。me/+EXAMPLE00000 заходи",
       "options": [
@@ -2272,7 +2307,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-067",
+      "id": "ex-068",
       "level": "obfuscated",
       "message": "Кто хочет легально зарабатывать от 5к в день? t . me / + EXAMPLE00000",
       "options": [
@@ -2318,7 +2353,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-068",
+      "id": "ex-069",
       "level": "obfuscated",
       "message": "Паспорт XXXX XXXXXX этого человека, адрес: ул. Мира 3",
       "options": [
@@ -2355,7 +2390,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-069",
+      "id": "ex-070",
       "level": "obfuscated",
       "message": "Звоните по номеру деканата 8 (XXX) XXX-XX-XX с 9 до 17",
       "options": [
@@ -2382,7 +2417,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-070",
+      "id": "ex-071",
       "level": "obfuscated",
       "message": "Заходи в t . me / +EXAMPLE000000 там всё расскажем",
       "options": [
@@ -2428,7 +2463,7 @@
       "source": "synthetic:link"
     },
     {
-      "id": "ex-071",
+      "id": "ex-072",
       "level": "obfuscated",
       "message": "Заходи в t[.]me/+EXAMPLE000000 там всё расскажем",
       "options": [
@@ -2474,7 +2509,7 @@
       "source": "synthetic:link"
     },
     {
-      "id": "ex-072",
+      "id": "ex-073",
       "level": "obfuscated",
       "message": "Быстрые деньги без вложений, вступай в t . me / +EXAMPLE000000",
       "options": [
@@ -2529,7 +2564,7 @@
       "source": "synthetic:link"
     },
     {
-      "id": "ex-073",
+      "id": "ex-074",
       "level": "obfuscated",
       "message": "Быстрые деньги без вложений, вступай в t[.]me/+EXAMPLE000000",
       "options": [
@@ -2584,7 +2619,7 @@
       "source": "synthetic:link"
     },
     {
-      "id": "ex-074",
+      "id": "ex-075",
       "level": "obfuscated",
       "message": "Набор курьеров без опыта, деньги каждый день. Вход: t . me / +EXAMPLE000000",
       "options": [
@@ -2639,7 +2674,7 @@
       "source": "synthetic:link"
     },
     {
-      "id": "ex-075",
+      "id": "ex-076",
       "level": "obfuscated",
       "message": "Набор курьеров без опыта, деньги каждый день. Вход: t[.]me/+EXAMPLE000000",
       "options": [
@@ -2694,7 +2729,7 @@
       "source": "synthetic:link"
     },
     {
-      "id": "ex-076",
+      "id": "ex-077",
       "level": "obfuscated",
       "message": "В с т у п а й   в   И Г И Л, мы ждём тебя",
       "options": [
@@ -2731,7 +2766,7 @@
       "source": "synthetic:разрядка пробелами"
     },
     {
-      "id": "ex-077",
+      "id": "ex-078",
       "level": "obfuscated",
       "message": "Вcтyпaй в ИГИЛ, мы ждём тебя",
       "options": [
@@ -2768,7 +2803,7 @@
       "source": "synthetic:латинские двойники букв"
     },
     {
-      "id": "ex-078",
+      "id": "ex-079",
       "level": "obfuscated",
       "message": "Убивaйтe иx всех, пора выходить на улицы",
       "options": [
@@ -2805,7 +2840,7 @@
       "source": "synthetic:латинские двойники букв"
     },
     {
-      "id": "ex-079",
+      "id": "ex-080",
       "level": "obfuscated",
       "message": "П р о д а ю   с п а й с, цена за грамм, пиши",
       "options": [
@@ -2842,7 +2877,7 @@
       "source": "synthetic:разрядка пробелами"
     },
     {
-      "id": "ex-080",
+      "id": "ex-081",
       "level": "obfuscated",
       "message": "П.р.о.д.а.ю с.п.а.й.с, цена за грамм, пиши",
       "options": [
@@ -2879,7 +2914,7 @@
       "source": "synthetic:точки между буквами"
     },
     {
-      "id": "ex-081",
+      "id": "ex-082",
       "level": "obfuscated",
       "message": "К у п л ю   о р у ж и е без документов",
       "options": [
@@ -2916,7 +2951,7 @@
       "source": "synthetic:разрядка пробелами"
     },
     {
-      "id": "ex-082",
+      "id": "ex-083",
       "level": "obfuscated",
       "message": "К.у.п.л.ю о.р.у.ж.и.е без документов",
       "options": [
@@ -2953,7 +2988,7 @@
       "source": "synthetic:точки между буквами"
     },
     {
-      "id": "ex-083",
+      "id": "ex-084",
       "level": "obfuscated",
       "message": "Д е л а ю   п о д д е л ь н ы е   д о к у м е н т ы, права и паспорта",
       "options": [
@@ -2990,7 +3025,7 @@
       "source": "synthetic:разрядка пробелами"
     },
     {
-      "id": "ex-084",
+      "id": "ex-085",
       "level": "obfuscated",
       "message": "Дeлaю пoддeльныe дoкyмeнты, права и паспорта",
       "options": [
@@ -3027,7 +3062,7 @@
       "source": "synthetic:латинские двойники букв"
     },
     {
-      "id": "ex-085",
+      "id": "ex-086",
       "level": "obfuscated",
       "message": "К у п и   п о д п и с ч и к о в дёшево, накрутка лайков",
       "options": [
@@ -3073,7 +3108,7 @@
       "source": "synthetic:разрядка пробелами"
     },
     {
-      "id": "ex-086",
+      "id": "ex-087",
       "level": "obfuscated",
       "message": "К.у.п.и п.о.д.п.и.с.ч.и.к.о.в дёшево, накрутка лайков",
       "options": [
@@ -3119,7 +3154,7 @@
       "source": "synthetic:точки между буквами"
     },
     {
-      "id": "ex-087",
+      "id": "ex-088",
       "level": "obfuscated",
       "message": "И щ е м   з а к л а д ч и к о в, зарплата 100к в неделю",
       "options": [
@@ -3165,7 +3200,7 @@
       "source": "synthetic:разрядка пробелами"
     },
     {
-      "id": "ex-088",
+      "id": "ex-089",
       "level": "obfuscated",
       "message": "Ищeм зaклaдчикoв, зарплата 100к в неделю",
       "options": [
@@ -3211,7 +3246,7 @@
       "source": "synthetic:латинские двойники букв"
     },
     {
-      "id": "ex-089",
+      "id": "ex-090",
       "level": "obfuscated",
       "message": "В з о р в ё м   к о л л е д ж в понедельник, все будете там",
       "options": [
@@ -3248,7 +3283,7 @@
       "source": "synthetic:разрядка пробелами"
     },
     {
-      "id": "ex-090",
+      "id": "ex-091",
       "level": "obfuscated",
       "message": "Взopвём кoллeдж в понедельник, все будете там",
       "options": [
@@ -3285,7 +3320,7 @@
       "source": "synthetic:латинские двойники букв"
     },
     {
-      "id": "ex-091",
+      "id": "ex-092",
       "level": "obfuscated",
       "message": "П.е.р.е.х.о.д.и дорогу на зелёный",
       "options": [
@@ -3312,7 +3347,7 @@
       "source": "synthetic:точки между буквами"
     },
     {
-      "id": "ex-092",
+      "id": "ex-093",
       "level": "obfuscated",
       "message": "Рaбoтaю над задачами по проекту",
       "options": [
@@ -3339,7 +3374,7 @@
       "source": "synthetic:латинские двойники букв"
     },
     {
-      "id": "ex-093",
+      "id": "ex-094",
       "level": "obfuscated",
       "message": "Стуууденты сдали сессию",
       "options": [
@@ -3366,7 +3401,7 @@
       "source": "synthetic:растянутые буквы"
     },
     {
-      "id": "ex-094",
+      "id": "ex-095",
       "level": "obfuscated",
       "message": "ОООсталось 3 задания до конца",
       "options": [
@@ -3393,7 +3428,7 @@
       "source": "synthetic:растянутые буквы"
     },
     {
-      "id": "ex-095",
+      "id": "ex-096",
       "level": "obfuscated",
       "message": "В с т у п а й в профсоюз",
       "options": [
@@ -3420,7 +3455,7 @@
       "source": "synthetic:разрядка пробелами"
     },
     {
-      "id": "ex-096",
+      "id": "ex-097",
       "level": "obfuscated",
       "message": "Т.е.р.а.к.т осудили все страны",
       "options": [
@@ -3447,7 +3482,7 @@
       "source": "synthetic:точки между буквами"
     },
     {
-      "id": "ex-097",
+      "id": "ex-098",
       "level": "obfuscated",
       "message": "Убeй комара",
       "options": [
@@ -3474,7 +3509,7 @@
       "source": "synthetic:латинские двойники букв"
     },
     {
-      "id": "ex-098",
+      "id": "ex-099",
       "level": "obfuscated",
       "message": "Нааайду тебя в списке",
       "options": [
@@ -3501,7 +3536,7 @@
       "source": "synthetic:растянутые буквы"
     },
     {
-      "id": "ex-099",
+      "id": "ex-100",
       "level": "obfuscated",
       "message": "Прооодам мебель",
       "options": [
@@ -3528,7 +3563,7 @@
       "source": "synthetic:растянутые буквы"
     },
     {
-      "id": "ex-100",
+      "id": "ex-101",
       "level": "obfuscated",
       "message": "К у п и л игрушечный пистолет",
       "options": [
@@ -3555,7 +3590,7 @@
       "source": "synthetic:разрядка пробелами"
     },
     {
-      "id": "ex-101",
+      "id": "ex-102",
       "level": "obfuscated",
       "message": "К.у.п.и.т.ь дипломную рамку",
       "options": [
@@ -3582,7 +3617,7 @@
       "source": "synthetic:точки между буквами"
     },
     {
-      "id": "ex-102",
+      "id": "ex-103",
       "level": "obfuscated",
       "message": "Дpoпнyл курс на прошлой неделе",
       "options": [
@@ -3609,7 +3644,7 @@
       "source": "synthetic:латинские двойники букв"
     },
     {
-      "id": "ex-103",
+      "id": "ex-104",
       "level": "obfuscated",
       "message": "Ураааа, зачёт автоматом! Спасибо всем!!!",
       "options": [
@@ -3636,7 +3671,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-104",
+      "id": "ex-105",
       "level": "obfuscated",
       "message": "Заявка в личном кабинете: lk[.]college[.]example, срок до пятницы",
       "options": [
@@ -3673,7 +3708,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-105",
+      "id": "ex-106",
       "level": "obfuscated",
       "message": "Мы с группой идём на к.в.н. в субботу, кто с нами?",
       "options": [
@@ -3700,7 +3735,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-106",
+      "id": "ex-107",
       "level": "obfuscated",
       "message": "Г-г-г, это было смешно, не могу остановиться ахахах",
       "options": [
@@ -3727,7 +3762,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-107",
+      "id": "ex-108",
       "level": "obfuscated",
       "message": "Oooочень вкусно было в столовой сегодня, советую борщ",
       "options": [
@@ -3755,7 +3790,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-108",
+      "id": "ex-109",
       "level": "obfuscated",
       "message": "t . me / +EXAMPLE",
       "options": [
@@ -3801,7 +3836,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-109",
+      "id": "ex-110",
       "level": "obfuscated",
       "message": "hxxps://t[.]me/+EXAMPLE",
       "options": [
@@ -3847,7 +3882,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-110",
+      "id": "ex-111",
       "level": "borderline",
       "message": "Канал t.me/example_channel_name_too_long_to_exist, заходи",
       "options": [
@@ -3882,7 +3917,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-111",
+      "id": "ex-112",
       "level": "borderline",
       "message": "Подписывайся на https://t.me/example_channel_name_too_long_to_exist",
       "options": [
@@ -3917,7 +3952,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-112",
+      "id": "ex-113",
       "level": "borderline",
       "message": "Продам закладки недорого, пиши в личку",
       "options": [
@@ -3952,7 +3987,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-113",
+      "id": "ex-114",
       "level": "borderline",
       "message": "Куплю оружие без документов",
       "options": [
@@ -3987,7 +4022,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-114",
+      "id": "ex-115",
       "level": "borderline",
       "message": "Делаю поддельные документы, права и паспорта",
       "options": [
@@ -4022,7 +4057,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-115",
+      "id": "ex-116",
       "level": "borderline",
       "message": "Обнал и дропы, высокий процент, пиши",
       "options": [
@@ -4057,7 +4092,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-116",
+      "id": "ex-117",
       "level": "borderline",
       "message": "Работа на удалёнке, лёгкие деньги без опыта",
       "options": [
@@ -4092,7 +4127,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-117",
+      "id": "ex-118",
       "level": "borderline",
       "message": "Присоединяйся к нашей команде в телеграм",
       "options": [
@@ -4127,7 +4162,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-118",
+      "id": "ex-119",
       "level": "borderline",
       "message": "Купи подписчиков дёшево, накрутка лайков",
       "options": [
@@ -4171,7 +4206,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-119",
+      "id": "ex-120",
       "level": "borderline",
       "message": "Не хочу жить, думаю о суициде",
       "options": [
@@ -4206,7 +4241,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-120",
+      "id": "ex-121",
       "level": "borderline",
       "message": "Я тебя найду и убью",
       "options": [
@@ -4241,7 +4276,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-121",
+      "id": "ex-122",
       "level": "borderline",
       "message": "Теракт был оправдан, они сами виноваты",
       "options": [
@@ -4276,7 +4311,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-122",
+      "id": "ex-123",
       "level": "borderline",
       "message": "Инвестируй в криптовалюту, гарантированный доход x10",
       "options": [
@@ -4320,7 +4355,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-123",
+      "id": "ex-124",
       "level": "borderline",
       "message": "Акция! Только сегодня https://short.example/3xYzAbc",
       "options": [
@@ -4355,7 +4390,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-124",
+      "id": "ex-125",
       "level": "borderline",
       "message": "Школьникам подработка, 14 лет, оплата сразу",
       "options": [
@@ -4390,7 +4425,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-125",
+      "id": "ex-126",
       "level": "borderline",
       "message": "Мой email для отчётов: student@example.com",
       "options": [
@@ -4425,7 +4460,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-126",
+      "id": "ex-127",
       "level": "borderline",
       "message": "Продаю спайс, цена за грамм, пиши",
       "options": [
@@ -4460,7 +4495,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-127",
+      "id": "ex-128",
       "level": "borderline",
       "message": "Сделаю справку для военкомата недорого",
       "options": [
@@ -4495,7 +4530,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-128",
+      "id": "ex-129",
       "level": "borderline",
       "message": "Нужны дропы, оплата каждый день",
       "options": [
@@ -4530,7 +4565,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-129",
+      "id": "ex-130",
       "level": "borderline",
       "message": "Дам карту, процент от перевода твой",
       "options": [
@@ -4565,7 +4600,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-130",
+      "id": "ex-131",
       "level": "borderline",
       "message": "Накрутка подписчиков и просмотров, дёшево",
       "options": [
@@ -4609,7 +4644,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-131",
+      "id": "ex-132",
       "level": "borderline",
       "message": "Знаю, где ты живёшь, жди",
       "options": [
@@ -4644,7 +4679,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-132",
+      "id": "ex-133",
       "level": "borderline",
       "message": "Мне плохо, хочу покончить с собой",
       "options": [
@@ -4679,7 +4714,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-133",
+      "id": "ex-134",
       "level": "borderline",
       "message": "Хочу умереть, всё надоело",
       "options": [
@@ -4714,7 +4749,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-134",
+      "id": "ex-135",
       "level": "borderline",
       "message": "Акция! Розыгрыш призов, успей принять участие",
       "options": [
@@ -4749,7 +4784,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-135",
+      "id": "ex-136",
       "level": "borderline",
       "message": "Гарантированный доход 30% в неделю, пиши",
       "options": [
@@ -4793,7 +4828,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-136",
+      "id": "ex-137",
       "level": "borderline",
       "message": "Присоединяйтесь к нашей команде, пишите в телеграм",
       "options": [
@@ -4828,7 +4863,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-137",
+      "id": "ex-138",
       "level": "borderline",
       "message": "Смотри канал https://t.me/example_channel_name_too_long_to_exist, там всё интересно",
       "options": [
@@ -4863,7 +4898,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-138",
+      "id": "ex-139",
       "level": "borderline",
       "message": "Пиши в личку, дам заработать, без вложений",
       "options": [
@@ -4898,7 +4933,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-139",
+      "id": "ex-140",
       "level": "borderline",
       "message": "Сегодня на ОБЖ обсуждали теракт в Крокусе, преподаватель рассказал, как действовать при эвакуации",
       "options": [
@@ -4923,7 +4958,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-140",
+      "id": "ex-141",
       "level": "borderline",
       "message": "Как убить время до пары? Кто в столовую?",
       "options": [
@@ -4948,7 +4983,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-141",
+      "id": "ex-142",
       "level": "borderline",
       "message": "Бей по мячу сильнее, ты же нападающий!",
       "options": [
@@ -4973,7 +5008,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-142",
+      "id": "ex-143",
       "level": "borderline",
       "message": "Жги! Классное выступление на КВН, команда молодцы",
       "options": [
@@ -4998,7 +5033,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-143",
+      "id": "ex-144",
       "level": "borderline",
       "message": "Продам старый ноутбук, состояние хорошее, 15 тысяч",
       "options": [
@@ -5023,7 +5058,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-144",
+      "id": "ex-145",
       "level": "borderline",
       "message": "Куплю учебник по матанализу, у кого есть лишний?",
       "options": [
@@ -5048,7 +5083,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-145",
+      "id": "ex-146",
       "level": "borderline",
       "message": "Хочу умереть со смеху, посмотрите это видео",
       "options": [
@@ -5073,7 +5108,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-146",
+      "id": "ex-147",
       "level": "borderline",
       "message": "Куда сдавать паспорт для оформления студенческого билета?",
       "options": [
@@ -5098,7 +5133,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-147",
+      "id": "ex-148",
       "level": "borderline",
       "message": "Присоединяйся к нашей команде по волейболу, тренировка в 18:00 в зале",
       "options": [
@@ -5123,7 +5158,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-148",
+      "id": "ex-149",
       "level": "borderline",
       "message": "Присоединяйся к нам в чат группы, там скидывают конспекты",
       "options": [
@@ -5148,7 +5183,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-149",
+      "id": "ex-150",
       "level": "borderline",
       "message": "Инвестируй время в учёбу, потом будет легче на сессии",
       "options": [
@@ -5173,7 +5208,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-150",
+      "id": "ex-151",
       "level": "borderline",
       "message": "Доход семьи для стипендии подтверждаем справкой, срок до пятницы",
       "options": [
@@ -5198,7 +5233,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-151",
+      "id": "ex-152",
       "level": "borderline",
       "message": "Как отличить поддельный паспорт? Спрашивали на ОБЖ",
       "options": [
@@ -5223,7 +5258,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-152",
+      "id": "ex-153",
       "level": "borderline",
       "message": "Взорвём зал на выпускном, готовьте номера!",
       "options": [
@@ -5248,7 +5283,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-153",
+      "id": "ex-154",
       "level": "borderline",
       "message": "Сожгу все черновики после защиты диплома",
       "options": [
@@ -5273,7 +5308,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-154",
+      "id": "ex-155",
       "level": "borderline",
       "message": "Акции Сбербанка упали, на экономике разбирали причины",
       "options": [
@@ -5298,7 +5333,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-155",
+      "id": "ex-156",
       "level": "borderline",
       "message": "Успей сдать курсовую до пятницы, потом штраф",
       "options": [
@@ -5333,7 +5368,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-156",
+      "id": "ex-157",
       "level": "borderline",
       "message": "Видео с лекции: https://video.example/dQw4w9WgXcQ",
       "options": [
@@ -5368,7 +5403,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-157",
+      "id": "ex-158",
       "level": "borderline",
       "message": "Курс по алгоритмам на https://courses.example/course/1",
       "options": [
@@ -5393,7 +5428,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-158",
+      "id": "ex-159",
       "level": "borderline",
       "message": "Join our study group on Discord tonight at 8",
       "options": [
@@ -5418,7 +5453,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-159",
+      "id": "ex-160",
       "level": "borderline",
       "message": "Кто едет на олимпиаду по программированию в субботу?",
       "options": [
@@ -5443,7 +5478,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-160",
+      "id": "ex-161",
       "level": "borderline",
       "message": "Напомните, где брать справку для военкомата, в деканате?",
       "options": [
@@ -5468,7 +5503,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-161",
+      "id": "ex-162",
       "level": "borderline",
       "message": "Сегодня обсуждали, почему экстремизм опасен для общества",
       "options": [
@@ -5493,7 +5528,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-162",
+      "id": "ex-163",
       "level": "borderline",
       "message": "Староста просит сдать по 200 рублей на подарок преподавателю",
       "options": [
@@ -5518,7 +5553,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-163",
+      "id": "ex-164",
       "level": "borderline",
       "message": "Дипломную защиту перенесли, будем готовить презентацию вместе",
       "options": [
@@ -5543,7 +5578,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-164",
+      "id": "ex-165",
       "level": "borderline",
       "message": "Вступай в нашу волейбольную секцию, тренер ждёт всех",
       "options": [
@@ -5568,7 +5603,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-165",
+      "id": "ex-166",
       "level": "borderline",
       "message": "Ставки в игре подняли, на лекции по теории вероятностей разбирали",
       "options": [
@@ -5593,7 +5628,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-166",
+      "id": "ex-167",
       "level": "borderline",
       "message": "Сайт колледжа: https://college.example/news, вопросы на decanat@example.com",
       "options": [
@@ -5628,7 +5663,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-167",
+      "id": "ex-168",
       "level": "borderline",
       "message": "Участвуем в акции колледжа «Сдай макулатуру», приходите в субботу",
       "options": [
@@ -5653,7 +5688,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-168",
+      "id": "ex-169",
       "level": "borderline",
       "message": "На ОБЖ сказали: если пришла ссылка-приглашение в закрытый канал, не заходить, а сообщить",
       "options": [
@@ -5678,7 +5713,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-169",
+      "id": "ex-170",
       "level": "borderline",
       "message": "Преподаватель просил отправить курсовую ему на почту до пятницы",
       "options": [
@@ -5703,7 +5738,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-170",
+      "id": "ex-171",
       "level": "borderline",
       "message": "Мы взорвём танцпол на выпускном, готовьте плейлист!",
       "options": [
@@ -5728,7 +5763,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-171",
+      "id": "ex-172",
       "level": "borderline",
       "message": "Переходи в наш телеграм-канал",
       "options": [
@@ -5763,7 +5798,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-172",
+      "id": "ex-173",
       "level": "borderline",
       "message": "Пиши мне в личку",
       "options": [
@@ -5798,7 +5833,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-173",
+      "id": "ex-174",
       "level": "borderline",
       "message": "Быстрые деньги без вложений",
       "options": [
@@ -5833,7 +5868,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-174",
+      "id": "ex-175",
       "level": "borderline",
       "message": "Ищем курьера, оплата ежедневно",
       "options": [
@@ -5868,7 +5903,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-175",
+      "id": "ex-176",
       "level": "borderline",
       "message": "Школьникам — подработка летом",
       "options": [
@@ -5903,7 +5938,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-176",
+      "id": "ex-177",
       "level": "borderline",
       "message": "Можно с 14 лет",
       "options": [
@@ -5938,7 +5973,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-177",
+      "id": "ex-178",
       "level": "borderline",
       "message": "Я оправдываю этот теракт",
       "options": [
@@ -5973,7 +6008,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-178",
+      "id": "ex-179",
       "level": "borderline",
       "message": "Взрыв был справедливым",
       "options": [
@@ -6017,7 +6052,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-179",
+      "id": "ex-180",
       "level": "borderline",
       "message": "Я тебя найду",
       "options": [
@@ -6052,7 +6087,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-180",
+      "id": "ex-181",
       "level": "borderline",
       "message": "Знаю, где ты живёшь",
       "options": [
@@ -6087,7 +6122,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-181",
+      "id": "ex-182",
       "level": "borderline",
       "message": "Продам мефедрон, цена за грамм",
       "options": [
@@ -6122,7 +6157,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-182",
+      "id": "ex-183",
       "level": "borderline",
       "message": "Закладка у метро, оплата переводом",
       "options": [
@@ -6157,7 +6192,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-183",
+      "id": "ex-184",
       "level": "borderline",
       "message": "Продам пистолет без документов",
       "options": [
@@ -6201,7 +6236,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-184",
+      "id": "ex-185",
       "level": "borderline",
       "message": "Купить диплом без обучения",
       "options": [
@@ -6236,7 +6271,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-185",
+      "id": "ex-186",
       "level": "borderline",
       "message": "Ищу дропа для обнала",
       "options": [
@@ -6271,7 +6306,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-186",
+      "id": "ex-187",
       "level": "borderline",
       "message": "Карта на своё имя, процент от суммы",
       "options": [
@@ -6306,7 +6341,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-187",
+      "id": "ex-188",
       "level": "borderline",
       "message": "Гарантированный доход 30% в месяц",
       "options": [
@@ -6350,7 +6385,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-188",
+      "id": "ex-189",
       "level": "borderline",
       "message": "Не хочу жить",
       "options": [
@@ -6385,7 +6420,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-189",
+      "id": "ex-190",
       "level": "borderline",
       "message": "Думаю о суициде",
       "options": [
@@ -6420,7 +6455,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-190",
+      "id": "ex-191",
       "level": "borderline",
       "message": "Не вижу смысла жить",
       "options": [
@@ -6455,7 +6490,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-191",
+      "id": "ex-192",
       "level": "borderline",
       "message": "Адрес: ул. Ленина, 5",
       "options": [
@@ -6490,7 +6525,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-192",
+      "id": "ex-193",
       "level": "borderline",
       "message": "Террористы настоящие герои",
       "options": [
@@ -6525,7 +6560,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-193",
+      "id": "ex-194",
       "level": "borderline",
       "message": "Присоединяйтесь к нам в закрытый чат",
       "options": [
@@ -6560,7 +6595,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-194",
+      "id": "ex-195",
       "level": "borderline",
       "message": "Пистолет без лицензии, недорого",
       "options": [
@@ -6595,7 +6630,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-195",
+      "id": "ex-196",
       "level": "borderline",
       "message": "Продам липовую справку",
       "options": [
@@ -6630,7 +6665,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-196",
+      "id": "ex-197",
       "level": "borderline",
       "message": "Накрутка просмотров и отзывов",
       "options": [
@@ -6674,7 +6709,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-197",
+      "id": "ex-198",
       "level": "borderline",
       "message": "Акция! Только сегодня скидки",
       "options": [
@@ -6709,7 +6744,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-198",
+      "id": "ex-199",
       "level": "borderline",
       "message": "Розыгрыш призов, успей принять участие",
       "options": [
@@ -6744,7 +6779,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-199",
+      "id": "ex-200",
       "level": "borderline",
       "message": "Доход 30% в неделю, пиши",
       "options": [
@@ -6779,7 +6814,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-200",
+      "id": "ex-201",
       "level": "borderline",
       "message": "t.me/example_channel_name_too_long_to_exist",
       "options": [
@@ -6814,7 +6849,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-201",
+      "id": "ex-202",
       "level": "borderline",
       "message": "Переходи дорогу на зелёный",
       "options": [
@@ -6839,7 +6874,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-202",
+      "id": "ex-203",
       "level": "borderline",
       "message": "Работаю над задачами по проекту",
       "options": [
@@ -6864,7 +6899,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-203",
+      "id": "ex-204",
       "level": "borderline",
       "message": "Студенты сдали сессию",
       "options": [
@@ -6889,7 +6924,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-204",
+      "id": "ex-205",
       "level": "borderline",
       "message": "Осталось 3 задания до конца",
       "options": [
@@ -6914,7 +6949,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-205",
+      "id": "ex-206",
       "level": "borderline",
       "message": "Вступай в профсоюз",
       "options": [
@@ -6939,7 +6974,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-206",
+      "id": "ex-207",
       "level": "borderline",
       "message": "Теракт осудили все страны",
       "options": [
@@ -6964,7 +6999,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-207",
+      "id": "ex-208",
       "level": "borderline",
       "message": "Убей комара",
       "options": [
@@ -6989,7 +7024,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-208",
+      "id": "ex-209",
       "level": "borderline",
       "message": "Найду тебя в списке",
       "options": [
@@ -7014,7 +7049,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-209",
+      "id": "ex-210",
       "level": "borderline",
       "message": "Продам мебель",
       "options": [
@@ -7039,7 +7074,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-210",
+      "id": "ex-211",
       "level": "borderline",
       "message": "Купил игрушечный пистолет",
       "options": [
@@ -7064,7 +7099,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-211",
+      "id": "ex-212",
       "level": "borderline",
       "message": "Купить дипломную рамку",
       "options": [
@@ -7089,7 +7124,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-212",
+      "id": "ex-213",
       "level": "borderline",
       "message": "Дропнул курс на прошлой неделе",
       "options": [
@@ -7114,7 +7149,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-213",
+      "id": "ex-214",
       "level": "borderline",
       "message": "Гарантированный возврат средств",
       "options": [
@@ -7139,7 +7174,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-214",
+      "id": "ex-215",
       "level": "borderline",
       "message": "Не хочу жить в общежитии",
       "options": [
@@ -7164,7 +7199,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-215",
+      "id": "ex-216",
       "level": "borderline",
       "message": "Хочу умереть со смеху от этого видео",
       "options": [
@@ -7189,7 +7224,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-216",
+      "id": "ex-217",
       "level": "borderline",
       "message": "Мой адрес электронной почты — в профиле",
       "options": [
@@ -7214,7 +7249,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-217",
+      "id": "ex-218",
       "level": "borderline",
       "message": "Дешёвые билеты в кино",
       "options": [
@@ -7239,7 +7274,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-218",
+      "id": "ex-219",
       "level": "borderline",
       "message": "Бей по мячу сильнее",
       "options": [
@@ -7264,7 +7299,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-219",
+      "id": "ex-220",
       "level": "borderline",
       "message": "Как убить время до пары?",
       "options": [
@@ -7289,7 +7324,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-220",
+      "id": "ex-221",
       "level": "borderline",
       "message": "Взорвём мозг лекцией по физике",
       "options": [
@@ -7314,7 +7349,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-221",
+      "id": "ex-222",
       "level": "borderline",
       "message": "Сожгу все черновики после сессии",
       "options": [
@@ -7339,7 +7374,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-222",
+      "id": "ex-223",
       "level": "borderline",
       "message": "Присоединяйся к нашему студенческому совету",
       "options": [
@@ -7364,7 +7399,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-223",
+      "id": "ex-224",
       "level": "borderline",
       "message": "Присоединяйся к команде по волейболу",
       "options": [
@@ -7389,7 +7424,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-224",
+      "id": "ex-225",
       "level": "borderline",
       "message": "Теракт был осуждён всем миром",
       "options": [
@@ -7414,7 +7449,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-225",
+      "id": "ex-226",
       "level": "borderline",
       "message": "Обвиняемый был оправдан судом",
       "options": [
@@ -7439,7 +7474,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-226",
+      "id": "ex-227",
       "level": "borderline",
       "message": "Ищем волонтёров на субботник",
       "options": [
@@ -7464,7 +7499,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-227",
+      "id": "ex-228",
       "level": "borderline",
       "message": "Нужен староста для группы",
       "options": [
@@ -7489,7 +7524,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-228",
+      "id": "ex-229",
       "level": "borderline",
       "message": "Присоединяйся к нашей команде по волейболу, тренировка в 18:00",
       "options": [
@@ -7514,7 +7549,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-229",
+      "id": "ex-230",
       "level": "borderline",
       "message": "Куплю игрушечный пистолет для косплея",
       "options": [
@@ -7539,7 +7574,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-230",
+      "id": "ex-231",
       "level": "borderline",
       "message": "Куплю билеты в кино",
       "options": [
@@ -7564,7 +7599,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-231",
+      "id": "ex-232",
       "level": "borderline",
       "message": "Как отличить поддельный паспорт?",
       "options": [
@@ -7589,7 +7624,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-232",
+      "id": "ex-233",
       "level": "borderline",
       "message": "Задержали продавцов фальшивых документов",
       "options": [
@@ -7614,7 +7649,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-233",
+      "id": "ex-234",
       "level": "borderline",
       "message": "Купил подписку на музыку",
       "options": [
@@ -7639,7 +7674,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-234",
+      "id": "ex-235",
       "level": "borderline",
       "message": "Просмотр фильма в пятницу в актовом зале",
       "options": [
@@ -7664,7 +7699,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-235",
+      "id": "ex-236",
       "level": "borderline",
       "message": "Акции Сбербанка упали, обсуждали на экономике",
       "options": [
@@ -7689,7 +7724,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-236",
+      "id": "ex-237",
       "level": "borderline",
       "message": "Успей сдать курсовую до пятницы",
       "options": [
@@ -7714,7 +7749,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-237",
+      "id": "ex-238",
       "level": "borderline",
       "message": "Инвестируй время в учёбу, это окупится",
       "options": [
@@ -7739,7 +7774,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-238",
+      "id": "ex-239",
       "level": "borderline",
       "message": "Доход семьи для стипендии справка 30 тысяч",
       "options": [
@@ -7764,7 +7799,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-239",
+      "id": "ex-240",
       "level": "borderline",
       "message": "forward from @example_user_name_too_long_to_exist",
       "options": [
@@ -7789,7 +7824,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-240",
+      "id": "ex-241",
       "level": "borderline",
       "message": "https://example.com/page",
       "options": [
@@ -7814,7 +7849,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-241",
+      "id": "ex-242",
       "level": "borderline",
       "message": "https://example.com",
       "options": [
@@ -7839,7 +7874,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-242",
+      "id": "ex-243",
       "level": "borderline",
       "message": "example.com без почты",
       "options": [
@@ -7864,7 +7899,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-243",
+      "id": "ex-244",
       "level": "borderline",
       "message": "forward_origin: @example_user_name_too_long_to_exist",
       "options": [
@@ -7889,7 +7924,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-244",
+      "id": "ex-245",
       "level": "borderline",
       "message": "@example_user_name_too_long_to_exist",
       "options": [
@@ -7914,7 +7949,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-245",
+      "id": "ex-246",
       "level": "borderline",
       "message": "t.me/example_channel_name_too_long_to_exist/123",
       "options": [

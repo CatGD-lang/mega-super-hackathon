@@ -206,7 +206,17 @@ def _parse_rule(raw: Mapping[str, Any]) -> Rule:
     if force_action not in {None, "block"}:
         raise RuleError(f"{rule_id}: force_action {force_action!r}")
 
-    examples = raw.get("examples") or {}
+    # Примеры обязательны (docs/RULES.md): по ним тесты проверяют каждое правило.
+    examples = raw.get("examples")
+    if not isinstance(examples, dict):
+        raise RuleError(f"{rule_id}: нет examples (нужны positive и negative)")
+    for key in ("positive", "negative"):
+        values = examples.get(key)
+        if not isinstance(values, list) or not values:
+            raise RuleError(f"{rule_id}: examples.{key} должен быть непустым списком")
+        if not all(isinstance(value, str) and value.strip() for value in values):
+            raise RuleError(f"{rule_id}: examples.{key} содержит пустую строку или не строку")
+
     return Rule(
         id=rule_id,
         title=str(raw.get("title", rule_id)),

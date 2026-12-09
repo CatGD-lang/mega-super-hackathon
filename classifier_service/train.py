@@ -28,6 +28,8 @@ from classifier_service.dataset import (  # noqa: E402
     TEST_SIZE,
     is_unsafe,
     load_corpus,
+    near_duplicate_groups,
+    near_duplicate_pairs,
     primary_category,
     split_corpus,
     text_hash,
@@ -68,6 +70,9 @@ def binary_metrics(truth: list[bool], predicted: list[bool]) -> dict:
 def train(corpus: list[dict] | None = None) -> tuple[TextClassifier, dict]:
     corpus = corpus if corpus is not None else load_corpus()
     train_set, test_set = split_corpus(corpus, seed=SEED, test_size=TEST_SIZE)
+    if near_duplicate_pairs(train_set, test_set):
+        raise RuntimeError("утечка: почти-дубль тестового примера попал в обучающую выборку")
+    groups = near_duplicate_groups(corpus)
     meta = {
         "name": "tfidf-logreg",
         "seed": SEED,
@@ -97,6 +102,8 @@ def train(corpus: list[dict] | None = None) -> tuple[TextClassifier, dict]:
         "corpus_examples": len(corpus),
         "train_examples": len(train_set),
         "test_examples": len(test_set),
+        # Группы почти-дублей (2+ сообщения): каждая целиком в train или в test.
+        "near_duplicate_groups": sum(1 for g in set(groups) if groups.count(g) > 1),
         "decision_threshold": 0.5,
         "test": binary_metrics(truth, flagged),
         "category_accuracy_on_detected": (

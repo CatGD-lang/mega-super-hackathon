@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import time
+import threading
 
 import pytest
 
 from app.analysis.base import AnalysisInput, Finding, VerdictAction
+from app.analysis.detectors.classifier import ClassifierSettings
 from app.analysis.links import Link, LinkExtraction, LinkKind
 from app.analysis.manager import AnalysisContext, AnalysisManager, create_manager
 from app.analysis.rules import load_ruleset
@@ -85,39 +86,61 @@ async def test_manager_uses_precomputed_normalization(manager: AnalysisManager) 
     assert any(f.rule_id == "extremism_join" for f in verdict.findings)
 
 
+class HungDetector:
+    """Детектор, который не вернётся, пока тест не выставит событие.
+
+    Событие выставляется только после ответа менеджера, поэтому таймаут
+    срабатывает без гонок на sleep. Если таймаут сломан, через RELEASE_LIMIT
+    секунд детектор вернёт блокирующую находку и вердикт станет BLOCK.
+    """
+
+    name = "hung"
+    RELEASE_LIMIT = 10.0
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+
+    def detect(self, content: AnalysisInput) -> list[Finding]:
+        self.release.wait(timeout=self.RELEASE_LIMIT)
+        return [RULESET.by_id["recr_invite_link"].to_finding(self.name, "hung")]
+
+
 @pytest.mark.asyncio
 async def test_manager_total_timeout_returns_allow() -> None:
-    # Реальные детекторы работают быстро, поэтому подменяем их медленным:
-    # общий таймаут должен сработать раньше таймаута детектора.
-    class SlowDetector:
-        name = "slow"
-
-        def detect(self, content: AnalysisInput) -> list[Finding]:
-            time.sleep(0.3)
-            return []
-
+    # Общий таймаут намного меньше таймаута детектора: срабатывает именно он.
+    hung = HungDetector()
     slow_manager = create_manager(
-        RULESET,
-        detector_timeout=2.0,
-        total_timeout=0.05,
-        only_detectors=["keywords"],
+        RULESET, detector_timeout=60.0, total_timeout=0.05, classifier=ClassifierSettings()
     )
-    slow_manager.detectors = [SlowDetector()]  # type: ignore[list-item]
-    context = AnalysisContext(text="Переходи в наш телеграм-канал")
-    verdict = await slow_manager.analyze(context)
-    # При общем таймауте возвращается ALLOW
+    slow_manager.detectors = [hung]  # type: ignore[list-item]
+    try:
+        verdict = await slow_manager.analyze(AnalysisContext(text="Переходи в наш телеграм-канал"))
+    finally:
+        hung.release.set()
+    # Находка зависшего детектора (80, block) не учтена: ALLOW без находок.
     assert verdict.action == VerdictAction.ALLOW
     assert not verdict.findings
 
 
 @pytest.mark.asyncio
 async def test_manager_detector_timeout_isolated() -> None:
-    # Один детектор завис, остальные должны отработать
-    # (проверяем, что timeout не роняет весь конвейер)
-    manager = create_manager(RULESET, only_detectors=["keywords", "links"])
-    context = AnalysisContext(text="Тест")
-    verdict = await manager.analyze(context)
-    assert verdict is not None
+    # Зависший детектор отрезается своим таймаутом, остальные отрабатывают.
+    hung = HungDetector()
+    manager = create_manager(
+        RULESET,
+        detector_timeout=0.3,
+        total_timeout=60.0,
+        only_detectors=["keywords"],
+        classifier=ClassifierSettings(),
+    )
+    manager.detectors = [*manager.detectors, hung]  # type: ignore[list-item]
+    try:
+        verdict = await manager.analyze(AnalysisContext(text="Переходи в наш телеграм-канал"))
+    finally:
+        hung.release.set()
+    assert "recr_join_call" in {finding.rule_id for finding in verdict.findings}
+    assert all(finding.detector != "hung" for finding in verdict.findings)
+    assert verdict.action == VerdictAction.REVIEW
 
 
 def test_create_manager_factory() -> None:

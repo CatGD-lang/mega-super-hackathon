@@ -5,7 +5,12 @@
 дают пустой список находок: модель лишь дополняет правила и не должна ронять
 конвейер. После `failure_threshold` подряд ошибок срабатывает простой circuit
 breaker: `cooldown` секунд запросы не отправляются вообще, затем идёт один
-пробный запрос (его сбой снова открывает breaker сразу).
+пробный запрос (его сбой снова открывает breaker сразу; пока он в полёте,
+остальные сообщения идут без модели).
+
+Детектор работает в общем пуле потоков вместе с regex-детекторами, поэтому
+одновременно в полёте не больше `max_in_flight` запросов: зависший сервис
+не может занять пул и оставить сообщения без проверки правилами.
 
 Для гибридного скора (`app/analysis/hybrid.py`) детектор отдаёт сырую оценку
 модели через `assess()`: `None` означает «модель не ответила».
@@ -44,7 +49,9 @@ ENV_COOLDOWN = "CLASSIFIER_COOLDOWN"
 ENV_W_REGEX = "CLASSIFIER_W_REGEX"
 ENV_W_MODEL = "CLASSIFIER_W_MODEL"
 
-DEFAULT_TIMEOUT = 1.5  # секунды
+# Не больше таймаута детектора в менеджере (0.5 c): дольше менеджер всё равно не ждёт.
+DEFAULT_TIMEOUT = 0.5  # секунды
+DEFAULT_MAX_IN_FLIGHT = 2
 DEFAULT_FAILURE_THRESHOLD = 3
 DEFAULT_COOLDOWN = 30.0  # секунды
 DEFAULT_W_REGEX = 0.6
@@ -145,9 +152,12 @@ class ClassifierDetector:
         w_model: float = DEFAULT_W_MODEL,
         transport: Transport = urllib_transport,
         clock: Callable[[], float] = time.monotonic,
+        max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
     ) -> None:
         self.url = (url or "").strip() or None
         self.timeout = timeout
+        self.max_in_flight = max(1, max_in_flight)
+        self._in_flight = 0
         self.failure_threshold = max(1, failure_threshold)
         self.cooldown = cooldown
         self.min_score = min_score
@@ -180,7 +190,7 @@ class ClassifierDetector:
         """Оценка модели или `None`, если она не ответила (выключена, breaker, сбой)."""
         if not self.enabled or not content.text.strip():
             return None
-        if self.circuit_open:
+        if not self._acquire():
             return None
         try:
             assessment = self._parse(self._request(content.text))
@@ -199,14 +209,26 @@ class ClassifierDetector:
             raise ValueError("classifier: ответ не JSON-объект")
         return payload
 
+    def _acquire(self) -> bool:
+        """Слот на запрос: breaker закрыт, пробный запрос не в полёте, лимит не исчерпан."""
+        with self._lock:
+            if self._clock() < self._open_until:
+                return False
+            if (self._probing and self._in_flight) or self._in_flight >= self.max_in_flight:
+                return False
+            self._in_flight += 1
+            return True
+
     def _record_success(self) -> None:
         with self._lock:
+            self._in_flight -= 1
             self._failures = 0
             self._open_until = 0.0
             self._probing = False
 
     def _record_failure(self, exc: Exception) -> None:
         with self._lock:
+            self._in_flight -= 1
             self._failures += 1
             # Сбой пробного запроса после cooldown открывает breaker сразу.
             tripped = self._probing or self._failures >= self.failure_threshold

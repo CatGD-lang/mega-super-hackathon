@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from app.analysis.base import ActionHint, AnalysisInput, Category
 from app.analysis.detectors.classifier import ClassifierDetector, ClassifierSettings
@@ -177,7 +179,7 @@ def test_settings_from_env() -> None:
     settings = ClassifierSettings.from_env({"CLASSIFIER_URL": URL, "CLASSIFIER_TIMEOUT": "0.8"})
     assert settings.enabled and settings.timeout == 0.8
     broken = ClassifierSettings.from_env({"CLASSIFIER_URL": URL, "CLASSIFIER_TIMEOUT": "x"})
-    assert broken.timeout == 1.5
+    assert broken.timeout == 0.5
 
 
 def test_registry_adds_classifier_only_when_configured(monkeypatch) -> None:
@@ -192,3 +194,29 @@ def test_registry_adds_classifier_only_when_configured(monkeypatch) -> None:
 
     excluded = build_detectors(ruleset, only={"keywords"}, classifier=ClassifierSettings(url=URL))
     assert "classifier" not in {d.name for d in excluded}
+
+
+def test_in_flight_limit_skips_model_instead_of_queueing() -> None:
+    # Зависший сервис занимает не больше max_in_flight потоков общего пула:
+    # лишнее сообщение сразу идёт без модели - без запроса и без ожидания.
+    entered, release = threading.Event(), threading.Event()
+    calls: list[bytes] = []
+
+    def hanging(url: str, body: bytes, timeout: float) -> bytes:
+        calls.append(body)
+        entered.set()
+        release.wait(timeout=10)
+        return json.dumps({"label": "scam", "score": 0.9, "categories": ["SCAM"]}).encode()
+
+    detector = ClassifierDetector(URL, transport=hanging, max_in_flight=1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(detector.assess, content())
+        try:
+            assert entered.wait(timeout=10)
+            assert detector.assess(content()) is None
+            assert len(calls) == 1
+        finally:
+            release.set()
+        assert first.result(timeout=10) is not None
+    assert detector.assess(content()) is not None  # слот освободился
+    assert len(calls) == 2

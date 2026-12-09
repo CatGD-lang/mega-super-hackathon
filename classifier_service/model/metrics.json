@@ -5,6 +5,7 @@
   "corpus_examples": 155,
   "train_examples": 109,
   "test_examples": 46,
+  "near_duplicate_groups": 2,
   "decision_threshold": 0.5,
   "test": {
     "examples": 46,
@@ -18,6 +19,6 @@
     "f1": 0.8163,
     "accuracy": 0.8043
   },
-  "category_accuracy_on_detected": 0.75,
+  "category_accuracy_on_detected": 0.7,
   "category_examples": 20
 }

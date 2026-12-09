@@ -1,16 +1,57 @@
 """Детектор упоминаний (@username) и репостов каналов.
 
-Работает на уже извлечённых ссылках (LinkExtraction) и сущностях сообщения.
-Проверяет username против deny-списков.
+Работает на уже извлечённых ссылках (LinkExtraction), сущностях сообщения
+и самом тексте. Проверяет username против deny-списков.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 
 from app.analysis.base import AnalysisInput, Finding
 from app.analysis.links import LinkKind
 from app.analysis.rules import Rule
+
+# @username в тексте. Telegram размечает упоминание сущностью `mention`, но
+# текст проверяется и без неё (/check, офлайн-прогоны): вердикт не должен
+# зависеть от того, пришли ли сущности. Перед «@» не должно быть символов
+# адреса почты (user@host); имя заканчивается на первом символе вне [A-Za-z0-9_].
+MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_]+)")
+
+
+def _entity_text(text: str, offset: int, length: int) -> str | None:
+    """Фрагмент текста по сущности Telegram.
+
+    `offset` и `length` считаются в UTF-16 code units: эмодзи перед
+    упоминанием занимает две единицы, и срез по индексам `str` съехал бы.
+    """
+    if offset < 0 or length <= 0:
+        return None
+    encoded = text.encode("utf-16-le")
+    end = (offset + length) * 2
+    if end > len(encoded):
+        return None
+    return encoded[offset * 2 : end].decode("utf-16-le", errors="ignore")
+
+
+def _mentioned(content: AnalysisInput) -> list[str]:
+    """Имена из сущностей `mention` и из текста, без повторов (регистр не важен)."""
+    text = content.text or ""
+    names: list[str] = []
+    for entity in content.entities:
+        if entity.get("type") != "mention":
+            continue
+        fragment = _entity_text(text, int(entity.get("offset", 0)), int(entity.get("length", 0)))
+        if fragment:
+            names.append(fragment.lstrip("@"))
+    names.extend(match.group(1) for match in MENTION_RE.finditer(text))
+
+    unique: dict[str, str] = {}
+    for name in names:
+        if name:
+            unique.setdefault(name.lower(), name)
+    return list(unique.values())
 
 
 class MentionsDetector:
@@ -52,24 +93,15 @@ class MentionsDetector:
                         evidence += f"/{link.message_id}"
                     findings.append(rule.to_finding(self.name, evidence))
 
-        # 2. Сущности сообщения (MessageEntity) — @username в тексте
-        if content.entities:
-            for entity in content.entities:
-                if entity.get("type") != "mention":
+        # 2. @username: сущности `mention` (MessageEntity) и сам текст
+        for mentioned in _mentioned(content):
+            for rule in self.rules:
+                if rule.kind != "mention":
                     continue
-                offset = entity.get("offset", 0)
-                length = entity.get("length", 0)
-                if content.text and offset + length <= len(content.text):
-                    mentioned = content.text[offset : offset + length].lstrip("@")
-                    if not mentioned:
-                        continue
-                    for rule in self.rules:
-                        if rule.kind != "mention":
-                            continue
-                        match = rule.match
-                        target_set = {u.lower() for u in match.get("usernames", [])}
-                        if mentioned.lower() in target_set:
-                            findings.append(rule.to_finding(self.name, f"@{mentioned}"))
-                            break
+                target_set = {u.lower() for u in rule.match.get("usernames", [])}
+                if mentioned.lower() in target_set:
+                    findings.append(rule.to_finding(self.name, f"@{mentioned}"))
+                    break
 
-        return tuple(findings)
+        # Одно и то же имя ссылкой t.me/... и через @ даёт одинаковую находку.
+        return tuple(dict.fromkeys(findings))

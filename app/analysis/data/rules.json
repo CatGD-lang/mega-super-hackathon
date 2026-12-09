@@ -71,7 +71,7 @@
       "explain": "Ссылка-приглашение в чат или канал: t.me/+hash, joinchat, tg://join.",
       "match": { "kind": "invite" },
       "examples": {
-        "positive": ["Вступайте t.me/+AbCdEfGhIj", "joinchat/AbCdEf"],
+        "positive": ["Вступайте t.me/+AbCdEfGhIj", "Чат здесь: t.me/joinchat/AbCdEfGhIj"],
         "negative": ["Наш канал t.me/durov"]
       }
     },
@@ -832,9 +832,9 @@
       "title": "Сокращатель ссылок",
       "category": "SPAM",
       "detector": "links",
-      "severity": "LOW",
-      "score": 15,
-      "action_hint": "contribute",
+      "severity": "MEDIUM",
+      "score": 30,
+      "action_hint": "review",
       "mvp": true,
       "enabled": true,
       "explain": "bit.ly, clck.ru, tinyurl и другие сокращатели скрывают адрес назначения.",

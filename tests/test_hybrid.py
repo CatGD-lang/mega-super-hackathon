@@ -96,6 +96,20 @@ def test_force_action_survives_blend() -> None:
     assert aggregate([blended]).action is VerdictAction.BLOCK
 
 
+def test_model_clean_keeps_regex_action() -> None:
+    """«Чисто» от модели не меняет действие: 100 и 70 без force - BLOCK, 40 - REVIEW."""
+    clean = _assessment(0.0, flagged=False)
+    for score, expected in (
+        (100, VerdictAction.BLOCK),
+        (70, VerdictAction.BLOCK),
+        (40, VerdictAction.REVIEW),
+    ):
+        verdict = aggregate(blend_findings([_finding(score)], clean, w_regex=0.6, w_model=0.4))
+        assert verdict.action is expected, score
+        assert verdict.score == score
+        assert not verdict.forced
+
+
 def test_settings_weights_from_env() -> None:
     defaults = ClassifierSettings.from_env({"CLASSIFIER_URL": URL})
     assert (defaults.w_regex, defaults.w_model) == (0.6, 0.4)
@@ -194,6 +208,18 @@ async def test_model_only_message_goes_to_review_not_block() -> None:
     verdict = await manager.analyze(AnalysisContext(text="Привет, как дела?"))
     assert verdict.action is VerdictAction.REVIEW
     assert verdict.score == 69
+
+
+async def test_manager_clean_model_keeps_block_and_review() -> None:
+    # Инвайт (80, без force_action) остаётся BLOCK, призыв в канал (45) - REVIEW.
+    clean = _Transport({"label": "ok", "score": 0.9, "categories": []})
+    block = await _manager(clean).analyze(
+        AnalysisContext(text="Вступайте в наш канал: t.me/+AbCdEfGhIj1234")
+    )
+    review = await _manager(clean).analyze(AnalysisContext(text="Переходи в наш телеграм-канал"))
+    assert clean.calls == 2
+    assert (block.action, block.forced) == (VerdictAction.BLOCK, False)
+    assert review.action is VerdictAction.REVIEW
 
 
 async def test_open_breaker_does_not_break_manager() -> None:
