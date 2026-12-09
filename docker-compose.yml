@@ -1,0 +1,17 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    environment:
+      # Токен бота — передавать через переменную окружения хоста или .env-файл.
+      # Пример: BOT_TOKEN=123456789:AA... docker compose up
+      BOT_TOKEN: "${BOT_TOKEN}"
+      ALLOWED_CHAT_IDS: "${ALLOWED_CHAT_IDS:-}"
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      LOG_FILE: "data/bot.log"
+      DATABASE_PATH: "data/bot.db"
+    volumes:
+      # Постоянные данные: БД и лог
+      - ./data:/app/data
+      # Альтернатива переменным окружения: смонтировать готовый config.py
+      # - ./config.py:/app/config.py:ro

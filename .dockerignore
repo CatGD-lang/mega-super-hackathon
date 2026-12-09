@@ -1,0 +1,29 @@
+# Секреты — никогда не в образе
+config.py
+.env
+
+# Данные (монтируются как volume)
+data/
+
+# Виртуальное окружение
+.venv/
+
+# Инструменты разработки и тесты
+tests/
+requirements-dev.txt
+pyproject.toml
+.vscode/
+.gitignore
+
+# Локальные host-файлы (генерируемые, тяжёлые)
+filters/
+
+# Документация и служебные файлы
+docs/
+*.md
+ROADMAP.txt
+run.cmd
+run.ps1
+
+# Git
+.git/
