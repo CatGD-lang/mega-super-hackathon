@@ -128,25 +128,63 @@
 /diag         — права бота, кол-во правил и доменов
 ```
 
-## Чек-лист демо (из ROADMAP этап 7)
+## Чек-лист демо (из ROADMAP, раздел 7)
 
-- [ ] Бот добавлен в тестовую супергруппу, выданы права админа.
-- [ ] Privacy mode выключен в BotFather.
-- [ ] `/start` и `/help` отвечают, `/stats` показывает цифры.
-- [ ] Опасная ссылка `t.me/+...` удаляется, автор получает варн.
-- [ ] Обфусцированная ссылка (`t . me / +...`) удаляется.
-- [ ] Безобидное сообщение не трогается.
-- [ ] Пограничное сообщение уходит админу с кнопками.
-- [ ] Кнопки «Удалить / Оставить / Бан / Белый список» работают.
-- [ ] 4-е нарушение → бан (или мут по настройке).
-- [ ] `/stats` и журнал событий показывают результаты.
-- [ ] Слайд: архитектура, метрики, ограничения.
-- [ ] Резервный план: offline-демо на корпусе, если сеть/токен подведут.
+Отмечено `[x]` только то, что покрыто офлайн-тестами. Остальное требует живого бота.
+
+- [ ] Бот добавлен в тестовую супергруппу, выданы права админа. (вручную)
+- [ ] Privacy mode выключен в BotFather. (вручную)
+- [x] `/start` и `/help` отвечают, `/stats` показывает цифры.
+- [x] Опасная ссылка `t.me/+...` удаляется, автор получает варн. (цепочка проверена по частям: детектор ссылки блокирует, сервис удаляет и выдаёт варн на близком по весу тексте)
+- [x] Обфусцированная ссылка (`t . me / +...`) распознаётся и блокируется.
+- [x] Безобидное сообщение не трогается.
+- [x] Пограничное сообщение уходит админу с кнопками.
+- [x] Кнопки «Удалить / Оставить / Бан / Белый список» работают.
+- [x] 4-е нарушение → бан (или мут по настройке).
+- [x] `/stats` и журнал событий показывают результаты.
+- [ ] Слайд: архитектура, метрики, ограничения. (вручную: материал в `docs/ARCHITECTURE.md` и `scripts/metrics.py`)
+- [x] Резервный план: offline-демо на корпусе (`scripts/demo_offline.py`, `scripts/metrics.py`).
+
+## Что проверено автоматически / что требует живого бота
+
+### Проверено автоматически (pytest, без Telegram и сети)
+
+| Пункт чек-листа | Тесты |
+|---|---|
+| `/start`, `/help` | `tests/test_handlers.py::test_start_and_help` |
+| `/stats`, `/lastlog` (журнал событий) | `tests/test_admin_commands.py::test_stats_counts_events_and_warnings`, `::test_lastlog_lists_recent_events` |
+| `/mode`, `/check`, `/settings`, `/threshold`, `/wl`, `/diag` | `tests/test_admin_commands.py` |
+| Ссылка `t.me/+...` распознаётся и даёт правило `recr_invite_link` | `tests/test_links_detector.py`, `tests/test_manager.py::test_manager_invite_link_triggers`, `tests/test_links.py` |
+| Обфусцированная ссылка `t . me / +...` | `tests/test_normalize.py`, `tests/test_links_detector.py` (`link_obfuscated`), `tests/test_rules_recall.py::test_spaced_invite_blocks` (вердикт block) |
+| Сокращатели (`bit.ly`) | `tests/test_links.py`, `tests/test_links_detector.py` (`link_shortener`) |
+| Безобидное сообщение не трогается | `tests/test_moderation_service.py::test_clean_message_is_allowed`, `tests/test_corpus.py` (безопасный корпус), `tests/test_rules_recall.py::test_new_rules_keep_safe_text_allowed` |
+| Пограничное сообщение уходит админу с кнопками | `tests/test_moderation_service.py::test_review_mode_queues_message_without_punishment`, `tests/test_review_buttons.py::test_review_notification_has_buttons`, `tests/test_dispatch.py::test_dispatcher_sends_review_to_admins` |
+| Кнопки «Удалить / Оставить / Предупредить / Бан / Белый список» | `tests/test_review_buttons.py` (`test_delete_decision_removes_message`, `test_keep_closes_review_without_actions`, `test_ban_decision_uses_chat_duration`, `test_whitelist_decision_trusts_author`) |
+| Защита от повторного клика, переживание перезапуска, только админ | `tests/test_review_buttons.py::test_repeated_click_is_ignored`, `::test_resolution_survives_restart`, `::test_callback_requires_chat_admin` |
+| Удаление и варн за block в режиме auto | `tests/test_moderation_service.py::test_forced_block_bans_even_in_review_mode`, `::test_auto_mode_deletes_review_without_strike`, `::test_block_escalates_through_strikes` |
+| Эскалация: варн, варн, мут, бан | `tests/test_moderation_service.py::test_block_escalates_through_strikes`, `tests/test_strikes.py::test_block_escalates_warn_mute_ban` |
+| Права бота и Privacy Mode: логика проверки | `tests/test_rights.py`, `tests/test_rights_check.py` (`test_privacy_mode_warning`) |
+| Конвертация Telegram-сообщения в запрос, пропуск ботов и чужих чатов | `tests/test_moderation_handler.py` |
+| Метрики для слайда | `tests/test_metrics.py`, `tests/test_corpus.py`, запуск `scripts/metrics.py` |
+| Гибрид regex + модель, отказ сервиса не ломает бота | `tests/test_hybrid.py`, `tests/test_classifier_service.py`, `tests/test_classifier.py` |
+
+Тесты сервиса-классификатора и тренажёра пропускаются, если не установлены
+`fastapi`/`httpx`/`scikit-learn` (`importorskip`).
+
+### Требует живого бота (вручную)
+
+- Добавление бота в супергруппу и выдача прав администратора (тесты проверяют только логику разбора прав на фейках).
+- Выключение Privacy Mode в BotFather (`docs/BOTFATHER.md`).
+- Реальное удаление сообщения и реальные мут/бан через Telegram API: исполнитель проверен на моках (`tests/test_telegram_executor.py`), но не на живом API.
+- Реальные задержки сети, rate limits Telegram, поведение при перезапуске polling.
+- Нажатие inline-кнопок в клиенте Telegram, внешний вид уведомлений.
+- Тексты демо-сообщений 3-5 из этого файла не вынесены в отдельные тесты: проверить `/check <текст>` перед показом.
+- Репетиция, роли на защите, тег `v1.0-demo`.
 
 ## Метрики
 
-Офлайн-прогон размеченного корпуса `tests/corpus/corpus.jsonl` (84 сообщения,
-43 безопасных), без бота и сети:
+Офлайн-прогон размеченного корпуса `tests/corpus/corpus.jsonl` (155 сообщений,
+73 безопасных), без бота и сети:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\metrics.py
@@ -157,16 +195,17 @@
 
 | Метрика | Значение |
 |---|---|
-| Precision / Recall / F1 | 100% / 65.9% / 79.4% |
-| Ложные срабатывания на безопасных | 0% |
-| Block precision / recall | 100% / 80% |
-| Latency средняя / p95 | ~1.3 мс / ~2.5 мс |
-| Топ категорий | RECRUITMENT, SUSPICIOUS, SPAM |
-| Топ детекторов | links, keywords, mentions |
+| Precision / Recall / F1 | 97.3% / 89.0% / 93.0% |
+| Ложные срабатывания на безопасных | 2.7% |
+| Block precision / recall | 97.7% / 97.7% |
+| Latency средняя / p95 | ~1.2 мс / ~1.2 мс |
+| Топ категорий | RECRUITMENT, SUSPICIOUS, VIOLENCE |
+| Топ детекторов | keywords, links, mentions |
 
 Расчёт вынесен в чистую функцию `compute_metrics`, проверяется в `tests/test_metrics.py`.
-Latency зависит от машины. Низкий recall означает, что часть пограничных
-сообщений пропускается, это осознанный приоритет в пользу минимума ложных срабатываний.
+Latency зависит от машины. Recall 89% означает, что часть пограничных
+сообщений пропускается, а 2 ложных срабатывания на 73 безопасных сообщениях
+(2.7%) остаются известным ограничением.
 
 ## Резервный план (offline)
 

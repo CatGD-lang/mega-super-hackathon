@@ -120,21 +120,36 @@ ALLOWED_CHAT_IDS=-1001234567890,-1009876543210
 
 ## Архитектура
 
+Подробно: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ```text
 main.py                    точка входа: --check / polling
 config.py                  токен и настройки (не коммитится)
-migrations/001_init.sql    схема SQLite
+migrations/                схема SQLite (001_init.sql, 002 - отложенные удаления)
 app/
   bot.py                   сборка Bot, Dispatcher, подключение БД и сервиса
   handlers/                команды, модерация, кнопки проверки, membership
   middlewares/             логирование, антифлуд команд, контекст (БД/сервис)
   filters/                 фильтр включённых чатов и проверка ролей
   services/                решения, наказания, действия, Telegram-исполнитель
-  analysis/                ядро анализа: правила JSON, ссылки, нормализация
+  analysis/                ядро анализа без aiogram: правила JSON, ссылки, нормализация
   db/                      подключение, миграции, репозитории
   texts/ru.py              все тексты интерфейса
-tests/                     офлайн-тесты (без Telegram)
+classifier_service/        отдельный FastAPI-сервис: TF-IDF + LogisticRegression
+trainer/                   веб-тренажёр: генератор упражнений (184), FastAPI, static HTML/JS
+scripts/                   metrics.py (метрики корпуса), demo_offline.py
+tests/                     офлайн-тесты (без Telegram), tests/corpus - размеченный корпус
+docs/                      ARCHITECTURE, DEMO, CLASSIFIER, RULES, BOTFATHER, REFERENCE_CHATKEEPER
 ```
+
+## Подпроекты
+
+| Подпроект | Назначение | Зависимости | Запуск |
+|---|---|---|---|
+| `classifier_service/` | Модель для гибридного скора, `POST /classify` ([docs/CLASSIFIER.md](docs/CLASSIFIER.md)) | `classifier_service/requirements.txt` | `.\.venv\Scripts\python.exe -m uvicorn classifier_service.service:app --port 8080`, в конфиге бота `CLASSIFIER_URL=http://127.0.0.1:8080/classify` |
+| `trainer/` | Упражнения «факт или фейк» на корпусе и правилах ядра | `trainer/requirements.txt` | `.\.venv\Scripts\python.exe -m uvicorn trainer.app:app` |
+
+Бот работает и без них: без `CLASSIFIER_URL` модель выключена, тренажёр не нужен.
 
 **Поток обработки сообщения:**
 middleware (лог, антифлуд, контекст) → фильтры (чат включён, автор не бот/не в WL)
@@ -148,8 +163,12 @@ mentions) → агрегация score → вердикт (allow/review/block) �
 ## Тесты и качество кода
 
 ```powershell
-# Запустить тесты
+# Все тесты репозитория: бот, ядро, classifier_service, trainer
 .\.venv\Scripts\python.exe -m pytest
+
+# Отдельные подпроекты
+.\.venv\Scripts\python.exe -m pytest tests/test_classifier_service.py tests/test_classifier_train.py tests/test_hybrid.py
+.\.venv\Scripts\python.exe -m pytest tests/test_trainer_api.py tests/test_trainer_generate.py tests/test_trainer_leaks.py
 
 # Линт
 .\.venv\Scripts\python.exe -m ruff check .
@@ -161,8 +180,18 @@ mentions) → агрегация score → вердикт (allow/review/block) �
 .\.venv\Scripts\python.exe -m compileall app main.py
 ```
 
+`pytest` в корне покрывает всё. Тесты API классификатора и тренажёра
+пропускаются (`importorskip`), если не установлены `fastapi`, `httpx` или
+`scikit-learn` (см. `requirements.txt` подпроектов).
+
 Бот в тестах не запускается. Покрыты: нормализатор, детекторы, менеджер,
 репозитории, страйки, сервис модерации, команды и кнопки на фейковых объектах.
+Что проверено автоматически и что требует живого бота: [docs/DEMO.md](docs/DEMO.md).
+
+## Бэкап
+
+Архив закоммиченного состояния (без секретов и `data/`): `git archive --format=zip -o backups/bot-v1.0-demo.zip HEAD`.
+Папка `backups/` в `.gitignore`.
 
 ## Что работает
 

@@ -72,6 +72,7 @@ coverage.xml
 *.log
 /logs/
 /data/
+/backups/
 sessions/
 
 # Исходные данные анализа — это код, а не runtime
