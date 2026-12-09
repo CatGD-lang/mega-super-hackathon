@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING
 
+from app.analysis.detectors.classifier import ClassifierDetector, ClassifierSettings
 from app.analysis.detectors.forwarded import ForwardedDetector
 from app.analysis.detectors.keywords import KeywordsDetector
 from app.analysis.detectors.links_detector import LinksDetector
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 class RegistryError(ValueError):
     """Правило ссылается на детектор, которого нет в сборке."""
 
+
+CLASSIFIER_NAME = ClassifierDetector.name
 
 BUILDERS = {
     "forwarded": ForwardedDetector,
@@ -44,14 +47,19 @@ def build_detectors(
     only: Collection[str] | None = None,
     mvp_only: bool = True,
     enabled_only: bool = True,
+    classifier: ClassifierSettings | None = None,
 ) -> tuple[Detector, ...]:
     """Собрать детекторы для выбранных правил.
 
     `only` ограничивает сборку (удобно на этапе, пока не все детекторы
     готовы). Без `only` требуются реализации всех включённых правил.
+
+    Классификатор (тема №2) не привязан к правилам: он добавляется, только
+    если задан URL (`classifier` или переменная `CLASSIFIER_URL`) и он не
+    исключён через `only`.
     """
     if only is not None:
-        unknown = set(only) - set(BUILDERS)
+        unknown = set(only) - set(BUILDERS) - {CLASSIFIER_NAME}
         if unknown:
             raise RegistryError(f"неизвестные детекторы: {sorted(unknown)}")
 
@@ -64,4 +72,9 @@ def build_detectors(
     if missing:
         raise RegistryError(f"нет реализации детекторов: {sorted(missing)}")
 
-    return tuple(BUILDERS[name](rules) for name, rules in grouped.items())
+    detectors: list[Detector] = [BUILDERS[name](rules) for name, rules in grouped.items()]
+
+    settings = classifier if classifier is not None else ClassifierSettings.from_env()
+    if settings.enabled and (only is None or CLASSIFIER_NAME in only):
+        detectors.append(ClassifierDetector(settings.url, timeout=settings.timeout))
+    return tuple(detectors)

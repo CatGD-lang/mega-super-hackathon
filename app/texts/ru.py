@@ -59,6 +59,23 @@ chat_id: <code>{chat_id}</code>
 администратора. Проверить связь: /ping, /id, /health.
 Режим модерации: /mode review (по умолчанию) или /mode auto."""
 
+# --- Проверка прав при старте (логи) -----------------------------------
+
+RIGHT_DELETE = "delete_messages"
+RIGHT_RESTRICT = "restrict_members"
+RIGHT_MANAGE = "can_manage_chat"
+
+RIGHTS_CHAT_OK = "права бота в чате %s в порядке"
+RIGHTS_CHAT_MISSING = "в чате %s боту не хватает прав: %s (статус %s)"
+RIGHTS_CHAT_UNREACHABLE = "не удалось проверить права бота в чате %s: %s"
+RIGHTS_NO_CHATS = "ALLOWED_CHAT_IDS пуст: права при старте не проверяются"
+RIGHTS_PRIVACY_ON = (
+    "privacy mode включён: бот не видит обычные сообщения группы. "
+    "Отключите его в BotFather (/setprivacy -> Disable) и передобавьте бота в чат заново, "
+    "либо выдайте боту права администратора"
+)
+RIGHTS_PRIVACY_FAIL = "не удалось получить get_me для проверки privacy mode: %s"
+
 # --- Модерация ---------------------------------------------------------
 # Плейсхолдеры в стиле %name% подставляет services.strikes.render_template.
 
