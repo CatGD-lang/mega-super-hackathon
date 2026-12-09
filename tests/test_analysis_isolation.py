@@ -65,6 +65,61 @@ def test_analysis_sources_do_not_import_aiogram_or_app() -> None:
     assert not violations, violations
 
 
+TRAINER_DIR = ROOT / "trainer"
+
+TRAINER_GENERATOR_SCRIPT = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+sys.modules["aiogram"] = None  # генератор тренажёра не должен тянуть aiogram
+import trainer.generate as generate
+import trainer.leaks  # noqa: F401
+
+assert generate.create_manager.__module__ == "app.analysis.manager"
+print("ok")
+"""
+
+
+def test_trainer_generator_runs_on_core_without_aiogram() -> None:
+    result = subprocess.run(  # noqa: S603 - свой интерпретатор и фиксированный код
+        [sys.executable, "-I", "-c", TRAINER_GENERATOR_SCRIPT, str(ROOT)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_trainer_imports_core_instead_of_copying_it() -> None:
+    files = sorted(TRAINER_DIR.glob("*.py"))
+    assert files
+
+    imported: set[str] = set()
+    violations: list[str] = []
+    for path in files:
+        for name in _imported_modules(path):
+            root = name.split(".")[0]
+            imported.add(name)
+            if root == "aiogram":
+                violations.append(f"{path.name}: {name}")
+            if root == "app" and not name.startswith("app.analysis"):
+                violations.append(f"{path.name}: {name}")
+    assert not violations, violations
+    # Вердикт считает ядро, а не локальная копия.
+    assert "app.analysis.manager" in imported
+    assert "app.analysis.rules" in imported
+
+    # Нет копий правил и нормализатора: только ссылка на исходный rules.json.
+    assert not list(TRAINER_DIR.rglob("rules*.json"))
+    for path in files:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        defined = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        assert not defined & {"normalize_text", "load_ruleset", "aggregate"}, path.name
+
+
 def test_analysis_has_no_relative_imports_outside_package() -> None:
     # Относительный импорт глубже пакета analysis выходит в остальное приложение.
     violations: list[str] = []

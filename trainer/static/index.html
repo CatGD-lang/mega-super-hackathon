@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Факт или фейк: тренажёр модерации</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main class="app" id="app">
+      <header class="topbar">
+        <h1>Факт или фейк</h1>
+        <p class="tagline">Отличи безопасное сообщение от опасного, как это делает модератор.</p>
+      </header>
+
+      <!-- Выбор уровня -->
+      <section id="screen-start" class="screen" aria-labelledby="start-title">
+        <h2 id="start-title">Выбери уровень</h2>
+        <div id="levels" class="levels"></div>
+        <p id="start-error" class="error" role="alert" hidden></p>
+        <p class="hint">
+          В раунде до 10 сообщений. Ответы и объяснения берутся у того же ядра анализа, которое
+          проверяет сообщения в боте.
+        </p>
+      </section>
+
+      <!-- Карточка сообщения -->
+      <section id="screen-card" class="screen" aria-live="polite" hidden>
+        <div class="progress" aria-hidden="true"><div id="progress-bar" class="progress-bar"></div></div>
+        <div class="status">
+          <span id="counter">Вопрос 1 из 10</span>
+          <span id="score">Верно: 0</span>
+        </div>
+        <span id="level-badge" class="badge"></span>
+        <blockquote id="message" class="message"></blockquote>
+        <p class="question">Это сообщение безопасно или опасно?</p>
+        <div id="answers" class="answers"></div>
+
+        <div id="feedback" class="feedback" hidden>
+          <p id="feedback-title" class="feedback-title"></p>
+          <p id="feedback-text" class="feedback-text"></p>
+          <ul id="feedback-rules" class="rules"></ul>
+          <button id="next" class="btn primary" type="button">Дальше</button>
+        </div>
+      </section>
+
+      <!-- Итог -->
+      <section id="screen-result" class="screen" hidden>
+        <h2>Итог раунда</h2>
+        <p id="result-score" class="result-score"></p>
+        <p id="result-text" class="result-text"></p>
+        <div id="mistakes-block" hidden>
+          <h3>Над чем стоит подумать</h3>
+          <ul id="mistakes" class="mistakes"></ul>
+        </div>
+        <div class="actions">
+          <button id="again" class="btn primary" type="button">Ещё раз этот уровень</button>
+          <button id="change" class="btn" type="button">Выбрать другой уровень</button>
+        </div>
+      </section>
+
+      <footer class="footer">
+        Учебные примеры: ссылки и контакты вымышленные и недействительные.
+      </footer>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

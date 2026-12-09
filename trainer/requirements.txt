@@ -1,0 +1,5 @@
+# Зависимости веб-тренажёра (Python 3.10+). Ядро анализа (app.analysis) берётся из репозитория.
+fastapi==0.166.0
+uvicorn==0.56.0
+# Нужен для fastapi.testclient.TestClient (только тесты)
+httpx==0.29.0
