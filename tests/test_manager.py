@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
-from app.analysis.base import VerdictAction
+from app.analysis.base import AnalysisInput, Finding, VerdictAction
 from app.analysis.links import Link, LinkExtraction, LinkKind
 from app.analysis.manager import AnalysisContext, AnalysisManager, create_manager
 from app.analysis.rules import load_ruleset
@@ -85,16 +87,27 @@ async def test_manager_uses_precomputed_normalization(manager: AnalysisManager) 
 
 @pytest.mark.asyncio
 async def test_manager_total_timeout_returns_allow() -> None:
-    # Создаём менеджера с нулевым таймаутом
+    # Реальные детекторы работают быстро, поэтому подменяем их медленным:
+    # общий таймаут должен сработать раньше таймаута детектора.
+    class SlowDetector:
+        name = "slow"
+
+        def detect(self, content: AnalysisInput) -> list[Finding]:
+            time.sleep(0.3)
+            return []
+
     slow_manager = create_manager(
         RULESET,
-        total_timeout=0.001,
-        only_detectors=["keywords", "links"],
+        detector_timeout=2.0,
+        total_timeout=0.05,
+        only_detectors=["keywords"],
     )
+    slow_manager.detectors = [SlowDetector()]  # type: ignore[list-item]
     context = AnalysisContext(text="Переходи в наш телеграм-канал")
     verdict = await slow_manager.analyze(context)
-    # При таймауте возвращается ALLOW
+    # При общем таймауте возвращается ALLOW
     assert verdict.action == VerdictAction.ALLOW
+    assert not verdict.findings
 
 
 @pytest.mark.asyncio

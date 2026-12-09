@@ -86,7 +86,7 @@ async def test_creator_has_all_rights() -> None:
 
 
 async def test_api_error_returns_none() -> None:
-    bot = FakeBot(TelegramAPIError("bot was kicked"))
+    bot = FakeBot(TelegramAPIError(method=SimpleNamespace(), message="bot was kicked"))
 
     assert await check_chat_rights(bot, CHAT_ID) is None  # type: ignore[arg-type]
 
@@ -105,7 +105,7 @@ async def test_startup_reports_only_problem_chats() -> None:
 
 
 async def test_startup_marks_unreachable_chat() -> None:
-    bot = FakeBot(TelegramAPIError("forbidden"))
+    bot = FakeBot(TelegramAPIError(method=SimpleNamespace(), message="forbidden"))
     repos = FakeRepos([-1001])
 
     problems = await check_startup_rights(bot, repos)  # type: ignore[arg-type]
