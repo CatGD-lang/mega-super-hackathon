@@ -12,7 +12,7 @@ from aiogram.enums import ParseMode
 from app.analysis.manager import create_manager
 from app.analysis.rules import load_ruleset
 from app.db.database import connect, init_db
-from app.db.repositories import Repositories
+from app.db.repositories import PendingDeleteRepository, Repositories
 from app.handlers import admin, commands, membership, moderation
 from app.handlers.errors import on_error
 from app.middlewares.context import ContextMiddleware
@@ -93,7 +93,11 @@ async def build_app(settings: Settings) -> App:
     except Exception:
         await conn.close()
         raise
-    executor = TelegramActionExecutor(bot, notice_ttl=settings.notice_ttl)
+    executor = TelegramActionExecutor(
+        bot, notice_ttl=settings.notice_ttl, store=PendingDeleteRepository(conn)
+    )
+    # Добираем удаления, оставшиеся с прошлого запуска.
+    await executor.start()
     return App(
         settings=settings,
         conn=conn,

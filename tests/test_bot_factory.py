@@ -41,7 +41,7 @@ async def test_build_app_runs_migrations(tmp_path) -> None:
     try:
         async with app.conn.execute("SELECT COUNT(*) FROM schema_migrations") as cur:
             row = await cur.fetchone()
-        assert row[0] == 1
+        assert row[0] == 2
         assert len(app.dispatcher.sub_routers) == 4
     finally:
         await app.close()

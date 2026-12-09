@@ -20,13 +20,21 @@ async def test_migrations_are_idempotent(db: aiosqlite.Connection) -> None:
     assert await init_db(db) == []
     async with db.execute("SELECT COUNT(*) FROM schema_migrations") as cur:
         row = await cur.fetchone()
-    assert row[0] == 1
+    assert row[0] == 2
 
 
 async def test_all_tables_exist(db: aiosqlite.Connection) -> None:
     async with db.execute("SELECT name FROM sqlite_master WHERE type = 'table'") as cur:
         tables = {row["name"] for row in await cur.fetchall()}
-    expected = {"chats", "chat_filters", "whitelist", "warnings", "events", "settings"}
+    expected = {
+        "chats",
+        "chat_filters",
+        "whitelist",
+        "warnings",
+        "events",
+        "settings",
+        "pending_deletes",
+    }
     assert expected <= tables
 
 

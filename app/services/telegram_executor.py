@@ -19,6 +19,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
 
+from app.db.repositories import PendingDeleteRepository
 from app.services.actions import ActionKind, KeyboardRows, ModerationAction
 from app.utils.settings import DEFAULT_NOTICE_TTL
 
@@ -61,8 +62,10 @@ class TelegramActionExecutor:
         notice_ttl: int = DEFAULT_NOTICE_TTL,
         clock: Callable[[], float] = time.time,
         sleep: Sleep = asyncio.sleep,
+        store: PendingDeleteRepository | None = None,
     ) -> None:
         self.bot = bot
+        self.store = store
         self.notice_ttl = notice_ttl
         self.clock = clock
         self.sleep = sleep
@@ -160,7 +163,7 @@ class TelegramActionExecutor:
         sent = await self.bot.send_message(target, action.text, **kwargs)
         # В чате уведомление временное; в лог-канале — постоянное.
         if self.notice_ttl > 0 and target == action.chat_id:
-            self._schedule_delete(target, getattr(sent, "message_id", None))
+            await self._schedule_delete(target, getattr(sent, "message_id", None))
 
     async def _send_help(self, action: ModerationAction) -> None:
         if not action.text:
@@ -171,7 +174,7 @@ class TelegramActionExecutor:
             kwargs["allow_sending_without_reply"] = True
         sent = await self.bot.send_message(action.chat_id, action.text, **kwargs)
         if self.notice_ttl > 0:
-            self._schedule_delete(action.chat_id, getattr(sent, "message_id", None))
+            await self._schedule_delete(action.chat_id, getattr(sent, "message_id", None))
 
     def _until(self, duration: int) -> int | None:
         """Срок ограничения: ``None`` — навсегда, иначе unix-время."""
@@ -179,18 +182,50 @@ class TelegramActionExecutor:
             return None
         return int(self.clock()) + duration
 
-    def _schedule_delete(self, chat_id: int, message_id: int | None) -> None:
+    async def start(self) -> None:
+        """Добрать удаления, пережившие перезапуск.
+
+        Просроченные удаляются сразу, будущие планируются заново на
+        оставшееся время. Без хранилища ничего не делает.
+        """
+        if self.store is None or self._closed:
+            return
+        try:
+            pending = await self.store.list_all()
+        except Exception:
+            logger.exception("не удалось прочитать отложенные удаления")
+            return
+        now = self.clock()
+        for item in pending:
+            self._spawn(item.chat_id, item.message_id, max(0.0, item.delete_at - now))
+        if pending:
+            logger.info("восстановлено отложенных удалений: %d", len(pending))
+
+    async def _schedule_delete(self, chat_id: int, message_id: int | None) -> None:
         if message_id is None or self._closed:
             return
-        task = asyncio.create_task(self._delete_later(chat_id, message_id))
+        if self.store is not None:
+            try:
+                await self.store.add(
+                    chat_id, message_id, int(self.clock()) + self.notice_ttl, now=int(self.clock())
+                )
+            except Exception:
+                # Потеря устойчивости не должна ломать само уведомление.
+                logger.exception("не удалось сохранить отложенное удаление %s", message_id)
+        self._spawn(chat_id, message_id, self.notice_ttl)
+
+    def _spawn(self, chat_id: int, message_id: int, delay: float) -> None:
+        task = asyncio.create_task(self._delete_later(chat_id, message_id, delay))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _delete_later(self, chat_id: int, message_id: int) -> None:
+    async def _delete_later(self, chat_id: int, message_id: int, delay: float) -> None:
         try:
-            await self.sleep(self.notice_ttl)
+            if delay > 0:
+                await self.sleep(delay)
             await self.bot.delete_message(chat_id, message_id)
         except asyncio.CancelledError:
+            # Запись остаётся в хранилище: удаление доберётся после рестарта.
             raise
         except TelegramAPIError:
             # Сообщение могло быть удалено вручную — это нормально.
@@ -198,3 +233,12 @@ class TelegramActionExecutor:
         except Exception:
             # Задача фоновая: без этого ошибка осталась бы непрочитанной.
             logger.exception("сбой отложенного удаления %s в чате %s", message_id, chat_id)
+        await self._forget(chat_id, message_id)
+
+    async def _forget(self, chat_id: int, message_id: int) -> None:
+        if self.store is None:
+            return
+        try:
+            await self.store.remove(chat_id, message_id)
+        except Exception:
+            logger.exception("не удалось очистить отложенное удаление %s", message_id)

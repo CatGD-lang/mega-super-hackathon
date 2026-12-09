@@ -485,6 +485,76 @@ class SettingsRepository:
         return {row["key"]: row["value"] for row in rows}
 
 
+@dataclass(frozen=True, slots=True)
+class PendingDelete:
+    chat_id: int
+    message_id: int
+    delete_at: int
+
+    @classmethod
+    def from_row(cls, row: aiosqlite.Row) -> PendingDelete:
+        return cls(
+            chat_id=row["chat_id"],
+            message_id=row["message_id"],
+            delete_at=row["delete_at"],
+        )
+
+
+class PendingDeleteRepository:
+    """Очередь отложенных удалений сообщений бота (переживает перезапуск)."""
+
+    def __init__(self, conn: aiosqlite.Connection) -> None:
+        self.conn = conn
+
+    async def add(
+        self,
+        chat_id: int,
+        message_id: int,
+        delete_at: int,
+        *,
+        now: int | None = None,
+    ) -> None:
+        """Запланировать удаление; повторная запись обновляет срок."""
+        await self.conn.execute(
+            """
+            INSERT INTO pending_deletes(chat_id, message_id, delete_at, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(chat_id, message_id) DO UPDATE SET delete_at = excluded.delete_at
+            """,
+            (chat_id, message_id, int(delete_at), _now(now)),
+        )
+        await self.conn.commit()
+
+    async def remove(self, chat_id: int, message_id: int) -> bool:
+        async with self.conn.execute(
+            "DELETE FROM pending_deletes WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        ) as cur:
+            changed = cur.rowcount
+        await self.conn.commit()
+        return bool(changed)
+
+    async def list_all(self) -> list[PendingDelete]:
+        """Все записи, сначала самые ранние."""
+        async with self.conn.execute(
+            "SELECT chat_id, message_id, delete_at FROM pending_deletes ORDER BY delete_at, id"
+        ) as cur:
+            rows = await cur.fetchall()
+        return [PendingDelete.from_row(row) for row in rows]
+
+    async def list_due(self, *, now: int | None = None) -> list[PendingDelete]:
+        """Записи, срок которых уже наступил."""
+        async with self.conn.execute(
+            """
+            SELECT chat_id, message_id, delete_at FROM pending_deletes
+            WHERE delete_at <= ? ORDER BY delete_at, id
+            """,
+            (_now(now),),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [PendingDelete.from_row(row) for row in rows]
+
+
 def _limit(value: int) -> int:
     return max(1, min(int(value), 500))
 
@@ -499,6 +569,7 @@ class Repositories:
     warnings: WarningRepository
     events: EventRepository
     settings: SettingsRepository
+    pending_deletes: PendingDeleteRepository
 
     @classmethod
     def from_connection(cls, conn: aiosqlite.Connection) -> Repositories:
@@ -509,4 +580,5 @@ class Repositories:
             warnings=WarningRepository(conn),
             events=EventRepository(conn),
             settings=SettingsRepository(conn),
+            pending_deletes=PendingDeleteRepository(conn),
         )
