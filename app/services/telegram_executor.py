@@ -13,19 +13,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.services.actions import ActionKind, KeyboardRows, ModerationAction
+from app.utils.settings import DEFAULT_NOTICE_TTL
+
+Sleep = Callable[[float], Awaitable[object]]
 
 logger = logging.getLogger(__name__)
-
-# Уведомления в обычном чате удаляются через 5 минут, чтобы не засорять
-# историю. В лог-канал уведомления остаются навсегда.
-DEFAULT_NOTICE_TTL = 300
 
 # Мут закрывает все способы отправки, а не только текст.
 MUTE_PERMISSIONS = ChatPermissions(
@@ -61,11 +60,14 @@ class TelegramActionExecutor:
         *,
         notice_ttl: int = DEFAULT_NOTICE_TTL,
         clock: Callable[[], float] = time.time,
+        sleep: Sleep = asyncio.sleep,
     ) -> None:
         self.bot = bot
         self.notice_ttl = notice_ttl
         self.clock = clock
+        self.sleep = sleep
         self._tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
 
     async def execute(self, action: ModerationAction) -> None:
         """Выполнить действие, не пробрасывая ошибки Telegram наверх."""
@@ -89,6 +91,7 @@ class TelegramActionExecutor:
 
     async def close(self) -> None:
         """Отменить отложенные удаления при остановке приложения."""
+        self._closed = True
         tasks = tuple(self._tasks)
         for task in tasks:
             task.cancel()
@@ -166,7 +169,9 @@ class TelegramActionExecutor:
         if action.message_id is not None:
             kwargs["reply_to_message_id"] = action.message_id
             kwargs["allow_sending_without_reply"] = True
-        await self.bot.send_message(action.chat_id, action.text, **kwargs)
+        sent = await self.bot.send_message(action.chat_id, action.text, **kwargs)
+        if self.notice_ttl > 0:
+            self._schedule_delete(action.chat_id, getattr(sent, "message_id", None))
 
     def _until(self, duration: int) -> int | None:
         """Срок ограничения: ``None`` — навсегда, иначе unix-время."""
@@ -175,7 +180,7 @@ class TelegramActionExecutor:
         return int(self.clock()) + duration
 
     def _schedule_delete(self, chat_id: int, message_id: int | None) -> None:
-        if message_id is None:
+        if message_id is None or self._closed:
             return
         task = asyncio.create_task(self._delete_later(chat_id, message_id))
         self._tasks.add(task)
@@ -183,10 +188,13 @@ class TelegramActionExecutor:
 
     async def _delete_later(self, chat_id: int, message_id: int) -> None:
         try:
-            await asyncio.sleep(self.notice_ttl)
+            await self.sleep(self.notice_ttl)
             await self.bot.delete_message(chat_id, message_id)
         except asyncio.CancelledError:
             raise
         except TelegramAPIError:
             # Сообщение могло быть удалено вручную — это нормально.
             logger.debug("не удалось удалить уведомление %s в чате %s", message_id, chat_id)
+        except Exception:
+            # Задача фоновая: без этого ошибка осталась бы непрочитанной.
+            logger.exception("сбой отложенного удаления %s в чате %s", message_id, chat_id)

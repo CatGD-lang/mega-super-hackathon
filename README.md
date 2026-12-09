@@ -42,6 +42,8 @@ copy config.example.py config.py
 | `ALLOWED_CHAT_IDS`| нет         | `[-1001234567890]`              | ID чатов, где бот работает. Пустой список = нигде.  |
 | `LOG_LEVEL`       | нет         | `INFO`                          | `DEBUG` / `INFO` / `WARNING` / `ERROR`              |
 | `LOG_FILE`        | нет         | `data/bot.log`                  | Путь к файлу лога (папка создаётся автоматически)   |
+| `NOTICE_TTL`      | нет         | `60`                            | Через сколько секунд удалять служебные сообщения бота (0 — не удалять) |
+| `CLASSIFIER_URL`  | нет         | пусто (выключено)               | URL внешней модели (POST /classify); также `CLASSIFIER_TIMEOUT`, `CLASSIFIER_W_REGEX`, `CLASSIFIER_W_MODEL`, `CLASSIFIER_FAILURES`, `CLASSIFIER_COOLDOWN` |
 | `DATABASE_PATH`   | нет         | `data/bot.db`                   | Путь к SQLite (папка создаётся автоматически)       |
 
 Через переменные окружения: `ALLOWED_CHAT_IDS` передаётся через запятую:

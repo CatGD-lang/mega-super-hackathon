@@ -93,7 +93,7 @@ async def build_app(settings: Settings) -> App:
     except Exception:
         await conn.close()
         raise
-    executor = TelegramActionExecutor(bot)
+    executor = TelegramActionExecutor(bot, notice_ttl=settings.notice_ttl)
     return App(
         settings=settings,
         conn=conn,

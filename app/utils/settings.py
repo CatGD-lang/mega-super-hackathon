@@ -16,6 +16,8 @@ from types import ModuleType
 LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 DEFAULT_LOG_FILE = Path("data/bot.log")
 DEFAULT_DB_PATH = Path("data/bot.db")
+# Через сколько секунд бот удаляет свои служебные сообщения в чате; 0 — не удалять.
+DEFAULT_NOTICE_TTL = 60
 
 
 class ConfigError(ValueError):
@@ -29,6 +31,7 @@ class Settings:
     log_level: str = "INFO"
     log_file: Path = DEFAULT_LOG_FILE
     database_path: Path = DEFAULT_DB_PATH
+    notice_ttl: int = DEFAULT_NOTICE_TTL
 
 
 def _load_config_module() -> ModuleType:
@@ -114,6 +117,23 @@ def _read_database_path(module: ModuleType, env: Mapping[str, str]) -> Path:
     return Path(raw)
 
 
+def _read_notice_ttl(module: ModuleType, env: Mapping[str, str]) -> int:
+    raw = getattr(module, "NOTICE_TTL", None)
+    if raw is None or raw == "":
+        raw = env.get("NOTICE_TTL", "").strip()
+    if raw == "":
+        return DEFAULT_NOTICE_TTL
+    if isinstance(raw, bool):
+        raise ConfigError(f"NOTICE_TTL должен быть целым числом, получено: {raw!r}")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"NOTICE_TTL должен быть целым числом, получено: {raw!r}") from exc
+    if value < 0:
+        raise ConfigError("NOTICE_TTL не может быть отрицательным (0 — выключить)")
+    return value
+
+
 def load_settings(
     config_module: ModuleType | None = None,
     env: Mapping[str, str] | None = None,
@@ -127,4 +147,5 @@ def load_settings(
         log_level=_read_log_level(module, values),
         log_file=_read_log_file(module, values),
         database_path=_read_database_path(module, values),
+        notice_ttl=_read_notice_ttl(module, values),
     )
