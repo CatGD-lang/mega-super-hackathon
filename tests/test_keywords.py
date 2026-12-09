@@ -76,8 +76,8 @@ def test_registry_builds_all_mvp_detectors() -> None:
     assert "links" in names
 
 
-def test_registry_requires_implementation_for_enabled_rules() -> None:
-    # profile-правила выключены в rules.json; при принудительном включении
-    # реестр обязан упасть, а не молча пропустить правило.
-    with pytest.raises(RegistryError, match="нет реализации"):
-        build_detectors(RULESET, mvp_only=False, enabled_only=False)
+def test_registry_builds_every_known_detector_when_forced() -> None:
+    # profile-правила выключены в rules.json, но реализация есть: при
+    # принудительном включении реестр собирает все детекторы без ошибок.
+    detectors = build_detectors(RULESET, mvp_only=False, enabled_only=False)
+    assert "profile" in {detector.name for detector in detectors}

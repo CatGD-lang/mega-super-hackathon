@@ -91,6 +91,7 @@ class AnalysisInput:
     entities: tuple[dict, ...] = ()
     forward_from: str | None = None
     author_name: str | None = None
+    author_username: str | None = None
 
     @property
     def effective_text(self) -> str:

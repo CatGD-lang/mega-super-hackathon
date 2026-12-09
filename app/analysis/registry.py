@@ -14,6 +14,7 @@ from app.analysis.detectors.forwarded import ForwardedDetector
 from app.analysis.detectors.keywords import KeywordsDetector
 from app.analysis.detectors.links_detector import LinksDetector
 from app.analysis.detectors.mentions import MentionsDetector
+from app.analysis.detectors.profile import ProfileDetector
 from app.analysis.rules import Rule, Ruleset
 
 if TYPE_CHECKING:
@@ -31,6 +32,8 @@ BUILDERS = {
     "keywords": KeywordsDetector,
     "links": LinksDetector,
     "mentions": MentionsDetector,
+    # Опциональный: profile-правила в rules.json выключены (enabled/mvp=false).
+    "profile": ProfileDetector,
 }
 
 
