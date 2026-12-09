@@ -5,6 +5,11 @@
 ответы бота на команды, чтобы один пользователь не завалил чат ответами
 и не упёрся в лимиты Telegram.
 
+Поэтому окно проверяет шлюз команд (``app.middlewares.command_gate``)
+через ``allow()`` и только для уже распознанной команды. Внешним
+middleware роутера троттлинг ставить нельзя: он видит все сообщения, и
+его ``None`` останавливает распространение апдейта до модерации.
+
 Ключ — пара ``(chat_id, user_id)``, время — монотонные часы. Модуль
 работает с любым событием, у которого есть чат и автор (Message,
 CallbackQuery), поэтому его легко тестировать без Telegram.
@@ -51,19 +56,25 @@ class ThrottleMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: dict[str, Any],
     ) -> Any:
+        if not self.allow(event):
+            return None
+        return await handler(event, data)
+
+    def allow(self, event: TelegramObject) -> bool:
+        """Отметить событие; False, если окно для этой пары ещё не прошло."""
         key = event_key(event)
         if key is None or self.interval == 0:
-            return await handler(event, data)
+            return True
 
         now = self.clock()
         last = self._last.get(key)
         if last is not None and now - last < self.interval:
             logger.debug("троттлинг %s: прошло %.2f с", key, now - last)
-            return None
+            return False
 
         self._last[key] = now
         self._prune(now)
-        return await handler(event, data)
+        return True
 
     def _prune(self, now: float) -> None:
         """Не дать словарю расти бесконечно на больших чатах."""

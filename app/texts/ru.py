@@ -9,22 +9,18 @@ START = """<b>Бот модерации</b>
 
 Список команд: /help"""
 
-HELP = """<b>Команды</b>
-/start — приветствие
-/help — эта справка
-/ping — проверка связи
-/id — ID чата и пользователя
-/health — состояние БД
-/mode — режим модерации чата
-/check &lt;текст&gt; — проверить текст без отправки
-/stats — статистика чата
-/wl — белый список пользователей
-/settings — все настройки чата
-/threshold — пороги review/block
-/lastlog — последние события
-/diag — диагностика и права бота
+# Справку собирает app.commands.render_help из реестра команд.
+HELP_TITLE = "<b>Команды</b>"
+HELP_STAFF = "<b>Сотрудникам</b>"
+HELP_ADMIN = "<b>Администраторам</b>"
+HELP_LINE = "{command} — {summary}"
+HELP_SYNONYMS = " ({words})"
+HELP_PREFIXES = (
+    "Префиксы <code>/</code> <code>!</code> <code>.</code>, регистр не важен: "
+    "<code>!пинг</code> = <code>/ping</code>."
+)
 
-<b>Режимы</b>
+HELP_ADMIN_TAIL = """<b>Режимы</b>
 <code>off</code> — бот ничего не делает
 <code>review</code> — спорное уходит админам, без наказаний
 <code>auto</code> — удаляет и наказывает по матрице
@@ -108,6 +104,12 @@ BAN_TEXT = "Бан %username% (%duration%): %reason%"
 ADMIN_ONLY = "Команда доступна только администраторам чата."
 
 GROUP_ONLY = "Команда работает только в группе."
+
+PRIVATE_ONLY = "Команда работает только в личке с ботом."
+
+MODE_ON = "Модерация включена: режим <code>review</code>."
+MODE_OFF = "Модерация выключена: режим <code>off</code>."
+MODE_SAME = "Режим уже <code>{mode}</code>."
 
 MODE_USAGE = """<b>Режим чата</b>
 Как переключить: <code>/mode off|review|auto</code>"""

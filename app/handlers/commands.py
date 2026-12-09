@@ -1,4 +1,4 @@
-"""Базовые команды: /start, /help, /ping, /id, /health, /mode, /check, /stats, /wl."""
+"""Команды бота: хендлеры реестра ``app.commands`` (/start, /help, /mode, /check и др.)."""
 
 from __future__ import annotations
 
@@ -7,15 +7,16 @@ import time
 import aiosqlite
 from aiogram import Bot, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import CommandObject
 from aiogram.types import Message
 
 from app import __version__
 from app.analysis.lists import load_link_lists
 from app.analysis.rules import load_ruleset
+from app.commands import Access, bind_commands, get_spec, handler, render_help
 from app.db.repositories import Repositories
-from app.filters.roles import is_chat_admin
-from app.middlewares.throttle import ThrottleMiddleware
+from app.filters.roles import ensure_allowed
+from app.middlewares.command_gate import CommandGate
 from app.services.moderation import ModerationService
 from app.services.strikes import format_duration
 from app.texts import ru
@@ -26,50 +27,40 @@ LASTLOG_MAX = 20
 
 
 def build_router() -> Router:
-    """Новый роутер на каждую сборку приложения (удобно для тестов)."""
+    """Новый роутер на каждую сборку приложения (удобно для тестов).
+
+    Хендлеры вешаются только из реестра (``bind_commands``). Шлюз команд —
+    inner-middleware: он видит лишь распознанные команды, поэтому обычный
+    текст и неизвестные команды без задержек и ответов уходят в модерацию.
+    """
     router = Router(name="commands")
-    # Антифлуд только для команд: модерация сообщений не должна
-    # пропускать обновления, иначе флуд обойдёт фильтр.
-    router.message.outer_middleware(ThrottleMiddleware())
-    router.message.register(cmd_start, CommandStart())
-    router.message.register(cmd_help, Command("help"))
-    router.message.register(cmd_ping, Command("ping"))
-    router.message.register(cmd_id, Command("id"))
-    router.message.register(cmd_health, Command("health"))
-    router.message.register(cmd_mode, Command("mode"))
-    router.message.register(cmd_check, Command("check"))
-    router.message.register(cmd_stats, Command("stats"))
-    router.message.register(cmd_wl, Command("wl"))
-    router.message.register(cmd_settings, Command("settings"))
-    router.message.register(cmd_threshold, Command("threshold"))
-    router.message.register(cmd_lastlog, Command("lastlog"))
-    router.message.register(cmd_diag, Command("diag"))
+    router.message.middleware(CommandGate())
+    bind_commands(router)
     return router
 
 
-async def _require_admin(message: Message, bot: Bot) -> bool:
-    """Проверить права; в личке команда доступна самому пользователю."""
-    if message.chat.type == "private":
-        return True
-    user = message.from_user
-    if user is not None and await is_chat_admin(bot, message.chat.id, user.id):
-        return True
-    await message.answer(ru.ADMIN_ONLY)
-    return False
+async def _allowed(message: Message, bot: Bot, name: str, access: Access | None) -> bool:
+    """Права на команду ``name``: через диспетчер ``access`` даёт шлюз, в тестах считаем сами."""
+    return await ensure_allowed(message, bot, get_spec(name), access)
 
 
+@handler("start")
 async def cmd_start(message: Message) -> None:
     await message.answer(ru.START.format(version=__version__))
 
 
-async def cmd_help(message: Message) -> None:
-    await message.answer(ru.HELP)
+@handler("help")
+async def cmd_help(message: Message, access: Access = Access.ALL) -> None:
+    """Справка по уровню автора: участник, сотрудник или админ."""
+    await message.answer(render_help(access, chat_type=message.chat.type))
 
 
+@handler("ping")
 async def cmd_ping(message: Message) -> None:
     await message.answer(ru.PONG)
 
 
+@handler("id")
 async def cmd_id(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else "—"
     await message.answer(
@@ -81,6 +72,7 @@ async def cmd_id(message: Message) -> None:
     )
 
 
+@handler("health")
 async def cmd_health(
     message: Message,
     db: aiosqlite.Connection,
@@ -103,17 +95,16 @@ async def cmd_health(
     )
 
 
+@handler("mode")
 async def cmd_mode(
     message: Message,
     command: CommandObject,
     bot: Bot,
     repos: Repositories,
+    access: Access | None = None,
 ) -> None:
     """Показать или переключить режим модерации текущего чата."""
-    if not await _require_admin(message, bot):
-        return
-    if message.chat.type == "private":
-        await message.answer(ru.GROUP_ONLY)
+    if not await _allowed(message, bot, "mode", access):
         return
 
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
@@ -136,15 +127,60 @@ async def cmd_mode(
     await message.answer(ru.MODE_SET.format(old=chat.mode, new=requested))
 
 
+async def _switch_mode(
+    message: Message,
+    bot: Bot,
+    repos: Repositories,
+    access: Access | None,
+    *,
+    name: str,
+    target: str,
+    done: str,
+) -> None:
+    """Общая часть /on и /off: синонимы /mode review и /mode off."""
+    if not await _allowed(message, bot, name, access):
+        return
+    chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
+    if chat.mode == target:
+        await message.answer(ru.MODE_SAME.format(mode=target))
+        return
+    await repos.chats.update(chat.chat_id, mode=target)
+    await message.answer(done)
+
+
+@handler("on")
+async def cmd_on(
+    message: Message,
+    bot: Bot,
+    repos: Repositories,
+    access: Access | None = None,
+) -> None:
+    """Включить модерацию: то же, что ``/mode review``."""
+    await _switch_mode(message, bot, repos, access, name="on", target="review", done=ru.MODE_ON)
+
+
+@handler("off")
+async def cmd_off(
+    message: Message,
+    bot: Bot,
+    repos: Repositories,
+    access: Access | None = None,
+) -> None:
+    """Выключить модерацию: то же, что ``/mode off``."""
+    await _switch_mode(message, bot, repos, access, name="off", target="off", done=ru.MODE_OFF)
+
+
+@handler("check")
 async def cmd_check(
     message: Message,
     command: CommandObject,
     bot: Bot,
     repos: Repositories,
     moderation: ModerationService,
+    access: Access | None = None,
 ) -> None:
     """Показать вердикт по тексту, не удаляя и не наказывая."""
-    if not await _require_admin(message, bot):
+    if not await _allowed(message, bot, "check", access):
         return
 
     text = (command.args or "").strip()
@@ -169,14 +205,16 @@ async def cmd_check(
     )
 
 
+@handler("stats")
 async def cmd_stats(
     message: Message,
     bot: Bot,
     db: aiosqlite.Connection,
     repos: Repositories,
+    access: Access | None = None,
 ) -> None:
     """Короткая статистика по событиям и варнам текущего чата."""
-    if not await _require_admin(message, bot):
+    if not await _allowed(message, bot, "stats", access):
         return
 
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
@@ -238,21 +276,20 @@ def _whitelist_target(message: Message, args: str) -> int | None:
     return None
 
 
+@handler("wl")
 async def cmd_wl(
     message: Message,
     command: CommandObject,
     bot: Bot,
     repos: Repositories,
+    access: Access | None = None,
 ) -> None:
     """Белый список пользователей чата: показать, добавить, убрать.
 
     Пользователи из белого списка пропускаются сервисом модерации
     целиком: ни находок, ни наказаний, ни событий.
     """
-    if not await _require_admin(message, bot):
-        return
-    if message.chat.type == "private":
-        await message.answer(ru.GROUP_ONLY)
+    if not await _allowed(message, bot, "wl", access):
         return
 
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
@@ -294,16 +331,15 @@ async def cmd_wl(
     await message.answer(template.format(user_id=target))
 
 
+@handler("settings")
 async def cmd_settings(
     message: Message,
     bot: Bot,
     repos: Repositories,
+    access: Access | None = None,
 ) -> None:
     """Показать все настройки текущего чата одним сообщением."""
-    if not await _require_admin(message, bot):
-        return
-    if message.chat.type == "private":
-        await message.answer(ru.GROUP_ONLY)
+    if not await _allowed(message, bot, "settings", access):
         return
 
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
@@ -324,17 +360,16 @@ async def cmd_settings(
     )
 
 
+@handler("threshold")
 async def cmd_threshold(
     message: Message,
     command: CommandObject,
     bot: Bot,
     repos: Repositories,
+    access: Access | None = None,
 ) -> None:
     """Показать или изменить пороги review/block текущего чата."""
-    if not await _require_admin(message, bot):
-        return
-    if message.chat.type == "private":
-        await message.answer(ru.GROUP_ONLY)
+    if not await _allowed(message, bot, "threshold", access):
         return
 
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
@@ -368,14 +403,16 @@ async def cmd_threshold(
     await message.answer(ru.THRESHOLD_SET.format(review=review, block=block))
 
 
+@handler("lastlog")
 async def cmd_lastlog(
     message: Message,
     command: CommandObject,
     bot: Bot,
     repos: Repositories,
+    access: Access | None = None,
 ) -> None:
     """Последние события модерации текущего чата."""
-    if not await _require_admin(message, bot):
+    if not await _allowed(message, bot, "lastlog", access):
         return
 
     raw = (command.args or "").strip()
@@ -404,14 +441,16 @@ async def cmd_lastlog(
     await message.answer(ru.LASTLOG.format(events=lines))
 
 
+@handler("diag")
 async def cmd_diag(
     message: Message,
     bot: Bot,
     db: aiosqlite.Connection,
     repos: Repositories,
+    access: Access | None = None,
 ) -> None:
     """Диагностика: БД, правила, списки и права бота в чате."""
-    if not await _require_admin(message, bot):
+    if not await _allowed(message, bot, "diag", access):
         return
 
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)

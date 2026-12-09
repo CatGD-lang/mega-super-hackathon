@@ -15,6 +15,7 @@ from collections.abc import Sequence
 
 from app import __version__
 from app.bot import App, build_app
+from app.commands import publish_bot_commands
 from app.db.repositories import Repositories
 from app.utils.logging import setup_logging
 from app.utils.rights import check_startup_rights, run_startup_rights_check
@@ -67,6 +68,11 @@ async def run(check: bool) -> int:
             logger.exception("проверка прав бота не удалась, продолжаю запуск")
         # Сеть используется только здесь, после ветки --check; ошибки не выходят наружу.
         await run_startup_rights_check(app.bot, settings.allowed_chat_ids)
+        try:
+            await publish_bot_commands(app.bot)
+        except Exception:
+            # Меню команд — удобство: без него бот модерирует как обычно.
+            logger.exception("не удалось обновить меню команд, продолжаю запуск")
         logger.info("polling запущен, updates: %s", ", ".join(allowed_updates))
         await app.dispatcher.start_polling(app.bot, allowed_updates=allowed_updates)
         return 0
