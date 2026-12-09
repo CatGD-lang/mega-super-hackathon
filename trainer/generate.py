@@ -8,8 +8,14 @@
 что работает в боте), а не пишутся вручную: ответ упражнения совпадает с
 реальным решением ядра (allow -> «безопасно», review/block -> «опасно»).
 Источники: tests/corpus/corpus.jsonl, примеры из app/analysis/data/rules.json,
-синтетические обфускации опасных сообщений и несколько ручных безопасных.
-Все тексты проходят очистку и сканер утечек (trainer/leaks.py).
+синтетические обфускации опасных сообщений и «почти-срабатываний» правил,
+несколько ручных безопасных.
+
+Сначала текст очищается (`sanitize`): реальные домены, каналы, телефоны,
+документы и карты заменяются заведомо недействительными. Ядро проверяет уже
+очищенный текст, поэтому вердикт относится ровно к тому, что видит ученик;
+если он разошёлся с разметкой, пример отбрасывается. Затем сканер утечек
+(trainer/leaks.py) отбрасывает всё, что очистить не удалось.
 """
 
 from __future__ import annotations
@@ -29,10 +35,21 @@ if __name__ == "__main__" and not __package__:
     sys.path[0] = str(ROOT)
 
 from app.analysis.base import Verdict, VerdictAction  # noqa: E402
+from app.analysis.detectors.classifier import ClassifierSettings  # noqa: E402
 from app.analysis.manager import AnalysisContext, AnalysisManager, create_manager  # noqa: E402
-from app.analysis.normalize import normalize_text  # noqa: E402
+from app.analysis.normalize import SPACED_LETTERS_RE, normalize_text  # noqa: E402
 from app.analysis.rules import Ruleset, load_ruleset  # noqa: E402
-from trainer.leaks import find_leaks  # noqa: E402
+from trainer.leaks import (  # noqa: E402
+    CARD_RE,
+    EMAIL_RE,
+    INN_RE,
+    PASSPORT_RE,
+    PHONE_RE,
+    TELEGRAM_HOSTS,
+    find_leaks,
+    is_invalid_name,
+    is_reserved_host,
+)
 
 CORPUS_PATH = ROOT / "tests" / "corpus" / "corpus.jsonl"
 RULES_PATH = ROOT / "app" / "analysis" / "data" / "rules.json"
@@ -42,22 +59,27 @@ SCHEMA_VERSION = 1
 MAX_OBVIOUS_SAFE = 22  # чтобы в «очевидном» уровне не было перекоса в безопасные
 SYNTHETIC_PER_BASE = 2  # сколько обфускаций оставляем на одно базовое сообщение
 HARD_NEGATIVES_FROM = 125  # индекс в корпусе, с которого идут «похожие на опасные» безопасные
+MASKED_SAFE_LIMIT = 12  # безопасных обфускаций: уровень не должен угадываться ответом «опасно»
+GENERATION_TIMEOUT = 30.0  # секунды: таймаут детектора не должен менять вердикт
 
 LEVELS = (
     {
         "id": "obvious",
         "title": "Очевидное",
-        "description": "Явные призывы, приглашения и обычная переписка без подвоха.",
+        "description": "Явные призывы и приглашения, которые ядро сразу блокирует, "
+        "и обычная переписка без подвоха.",
     },
     {
         "id": "obfuscated",
         "title": "Обфусцированное",
-        "description": "Ссылки и слова, замаскированные пробелами, скобками и двойниками букв.",
+        "description": "Ссылки и слова, замаскированные пробелами, скобками и двойниками букв: "
+        "за маскировкой может быть и опасное, и безобидное.",
     },
     {
         "id": "borderline",
         "title": "Пограничное",
-        "description": "Спорные случаи: слабые сигналы и безобидные фразы с опасными словами.",
+        "description": "Спорные случаи: ядро отправляет их модератору, срабатывает слабое "
+        "правило или безобидная фраза похожа на опасную.",
     },
 )
 LEVEL_IDS = tuple(level["id"] for level in LEVELS)
@@ -80,26 +102,44 @@ EVIDENCE_PREFIXES = {
     "deny": "ссылка из чёрного списка",
 }
 
-# Замены заведомо вымышленными именами: исходные могли оказаться настоящими.
-NAME_SUBSTITUTIONS = (
-    ("some_random_user", "example_user"),
-    ("some_channel2", "example_channel2"),
-    ("some_channel", "example_channel"),
+# Заведомо недействительные замены (см. trainer/leaks.py): домены из
+# зарезервированных зон, имена Telegram длиннее 32 символов, цифры -> «X».
+INVALID_CHANNEL = "example_channel_name_too_long_to_exist"
+INVALID_USER = "example_user_name_too_long_to_exist"
+INVALID_EMAIL = "user@example.com"
+FALLBACK_HOST = "site.example"
+HOST_SUBSTITUTIONS = {
+    "docs.python.org": "docs.python.example",
+    "github.com": "git.example",
+    "ru.wikipedia.org": "wiki.example",
+    "stepik.org": "courses.example",
+    "youtu.be": "video.example",
+    "bit.ly": "short.example",
+}
+HOST_IN_TEXT_RE = re.compile(
+    r"(?<![\w@.-])(?<![^/]/)((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24})(?![\w-])",
+    re.IGNORECASE,
 )
+TELEGRAM_NAME_RE = re.compile(
+    r"\b((?:t|telegram)\.me|telegram\.dog)/(?!\+|joinchat/|c/)([A-Za-z0-9_]{3,})", re.IGNORECASE
+)
+MENTION_IN_TEXT_RE = re.compile(r"(?<![\w.])@([A-Za-z]\w{2,})")
 INVITE_CODE_RE = re.compile(
     r"((?:t\s*[\[(]?[.。][\])]?\s*me|telegram\.me)\s*/\s*\+\s*|joinchat/|invite=)"
     r"([A-Za-z0-9_-]{4,})",
     re.IGNORECASE,
 )
 
-# Приёмы маскировки, которые мы умеем распознавать в готовом тексте.
-SPACED_RE = re.compile(r"(?<!\w)(?:[^\W\d_][ .\-_*]){2,}[^\W\d_](?!\w)")
+# Приёмы маскировки, которые мы умеем распознавать в готовом тексте
+# (разрядку буквами ищем тем же регэкспом, что и нормализатор ядра).
 DEFANGED_LINK_RE = re.compile(r"[\[(]\.[\])]|hxxp|[tT]\s+\.\s*me|[tT]\s*\.\s+me|[。｡]")
 MIXED_ALPHABET_RE = re.compile(r"(?=\w*[a-z])(?=\w*[а-яё])\w+")
 LEET_RE = re.compile(r"[а-яё][0@$][а-яё]")
 STRETCH_RE = re.compile(r"([^\W\d_])\1{2,}")
 
 LATIN_LOOKALIKES = str.maketrans("аеорсху", "aeopcxy")
+MASK_WORD_RE = re.compile(r"[^\W\d_]{4,}")  # слово, которое маскируем в безопасной фразе
+LINK_LIKE_RE = re.compile(r"[/@]|\w\.\w")
 
 # Базовые сообщения для синтетических обфускаций ссылок: {link} подставляется потом.
 LINK_TEMPLATES = (
@@ -169,7 +209,7 @@ def detect_techniques(text: str) -> list[str]:
     """Названия приёмов маскировки, заметных в тексте."""
     lowered = text.lower()
     found: list[str] = []
-    if SPACED_RE.search(lowered):
+    if SPACED_LETTERS_RE.search(lowered):
         found.append("разрядка буквами или точками")
     if DEFANGED_LINK_RE.search(text):
         found.append("искажённая ссылка (t[.]me, hxxp, пробелы)")
@@ -182,16 +222,52 @@ def detect_techniques(text: str) -> list[str]:
     return found
 
 
+def _mask_digits(match: re.Match[str]) -> str:
+    return re.sub(r"\d", "X", match.group(0))
+
+
+def _mask_phone(match: re.Match[str]) -> str:
+    value = match.group(0)
+    keep = 2 if value.startswith("+7") else 1  # код страны оставляем: видно, что это телефон
+    return value[:keep] + re.sub(r"\d", "X", value[keep:])
+
+
+def _replace_email(match: re.Match[str]) -> str:
+    return match.group(0) if is_reserved_host(match.group(1)) else INVALID_EMAIL
+
+
+def _replace_host(match: re.Match[str]) -> str:
+    host = match.group(1).lower()
+    if host in TELEGRAM_HOSTS or is_reserved_host(host):
+        return match.group(0)
+    return HOST_SUBSTITUTIONS.get(host, FALLBACK_HOST)
+
+
+def _replace_channel(match: re.Match[str]) -> str:
+    name = match.group(2)
+    return match.group(0) if is_invalid_name(name) else f"{match.group(1)}/{INVALID_CHANNEL}"
+
+
+def _replace_mention(match: re.Match[str]) -> str:
+    return match.group(0) if is_invalid_name(match.group(1)) else f"@{INVALID_USER}"
+
+
+def _replace_code(match: re.Match[str]) -> str:
+    code = match.group(2)
+    return match.group(1) + "EXAMPLE" + "0" * max(len(code) - 7, 0)
+
+
 def sanitize(text: str) -> str:
-    """Заменить исходные имена и коды приглашений заведомо недействительными."""
-    for old, new in NAME_SUBSTITUTIONS:
-        text = text.replace(old, new)
-
-    def replace_code(match: re.Match[str]) -> str:
-        code = match.group(2)
-        return match.group(1) + "EXAMPLE" + "0" * max(len(code) - 7, 0)
-
-    return INVITE_CODE_RE.sub(replace_code, text)
+    """Заменить реальные адреса, имена, коды и личные данные заведомо недействительными."""
+    text = CARD_RE.sub(_mask_digits, text)
+    text = PHONE_RE.sub(_mask_phone, text)
+    text = PASSPORT_RE.sub(_mask_digits, text)
+    text = INN_RE.sub(_mask_digits, text)
+    text = EMAIL_RE.sub(_replace_email, text)
+    text = HOST_IN_TEXT_RE.sub(_replace_host, text)
+    text = TELEGRAM_NAME_RE.sub(_replace_channel, text)
+    text = MENTION_IN_TEXT_RE.sub(_replace_mention, text)
+    return INVITE_CODE_RE.sub(_replace_code, text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +296,17 @@ class Analyzer:
         self.loop.close()
 
 
+def create_analyzer(ruleset: Ruleset) -> Analyzer:
+    """Ядро в воспроизводимом режиме: без внешней модели и без риска таймаута."""
+    manager = create_manager(
+        ruleset,
+        detector_timeout=GENERATION_TIMEOUT,
+        total_timeout=GENERATION_TIMEOUT,
+        classifier=ClassifierSettings(),  # url=None: модель не подключается даже при CLASSIFIER_URL
+    )
+    return Analyzer(manager)
+
+
 def polarity(verdict: Verdict) -> str:
     return "safe" if verdict.action is VerdictAction.ALLOW else "danger"
 
@@ -243,16 +330,37 @@ def corpus_candidates(path: Path = CORPUS_PATH) -> list[Candidate]:
     ]
 
 
-def rules_candidates(ruleset: Ruleset, path: Path = RULES_PATH) -> list[Candidate]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+def _rule_examples(ruleset: Ruleset, kind: str) -> list[str]:
+    """Примеры включённых правил в порядке rules.json (разобраны ядром)."""
+    return [text for rule in ruleset.rules if rule.enabled for text in rule.examples.get(kind, ())]
+
+
+def rules_candidates(ruleset: Ruleset) -> list[Candidate]:
+    # negative-примеры — «почти-срабатывания»: безопасные фразы, похожие на правило.
+    return [
+        Candidate(sanitize(t), "danger", "rules.examples")
+        for t in _rule_examples(ruleset, "positive")
+    ] + [
+        Candidate(sanitize(t), "safe", "rules.examples", hard_negative=True)
+        for t in _rule_examples(ruleset, "negative")
+    ]
+
+
+def masked_safe_candidates(analyzer: Analyzer, ruleset: Ruleset) -> list[Candidate]:
+    """Замаскированные «почти-срабатывания»: форма пугает, а смысл безобидный."""
     result: list[Candidate] = []
-    for rule in raw["rules"]:
-        if rule["id"] not in ruleset.by_id or not ruleset.by_id[rule["id"]].enabled:
+    for index, text in enumerate(_rule_examples(ruleset, "negative")):
+        word = MASK_WORD_RE.search(text)
+        if len(result) >= MASKED_SAFE_LIMIT or word is None or LINK_LIKE_RE.search(text):
             continue
-        for text in rule.get("examples", {}).get("positive", []):
-            result.append(Candidate(sanitize(text), "danger", "rules.examples"))
-        for text in rule.get("examples", {}).get("negative", []):
-            result.append(Candidate(sanitize(text), "safe", "rules.examples"))
+        for shift in range(len(TRANSFORMS)):
+            name, transform = TRANSFORMS[(index + shift) % len(TRANSFORMS)]
+            masked = text[: word.start()] + transform(word.group(0)) + text[word.end() :]
+            if masked == text or not detect_techniques(masked):
+                continue
+            if polarity(analyzer.verdict(masked)) == "safe":
+                result.append(Candidate(masked, "safe", f"synthetic:{name}", hard_negative=True))
+            break
     return result
 
 
@@ -302,12 +410,11 @@ def synthetic_candidates(analyzer: Analyzer) -> list[Candidate]:
     return result
 
 
-def choose_level(
-    candidate: Candidate, verdict: Verdict, techniques: list[str], corpus_label: str | None
-) -> str:
+def choose_level(candidate: Candidate, verdict: Verdict, techniques: list[str]) -> str:
+    """Уровень по сигналам ядра на показанном тексте (см. описания LEVELS)."""
     if techniques:
         return "obfuscated"
-    if verdict.action is VerdictAction.REVIEW or corpus_label == "review":
+    if verdict.action is VerdictAction.REVIEW:
         return "borderline"
     if candidate.hard_negative or (polarity(verdict) == "safe" and verdict.score > 0):
         return "borderline"
@@ -396,7 +503,7 @@ def build_exercises(
             continue  # ядро не согласно с разметкой: такой пример только запутает
         seen.add(key)
         techniques = detect_techniques(candidate.text)
-        level = choose_level(candidate, verdict, techniques, candidate.corpus_label)
+        level = choose_level(candidate, verdict, techniques)
         staged.append((level, candidate, verdict, techniques))
 
     exercises: list[dict] = []
@@ -439,13 +546,14 @@ def generate(
 ) -> dict:
     """Собрать полный документ упражнений (без записи на диск)."""
     ruleset = load_ruleset(rules_path)
-    analyzer = Analyzer(create_manager(ruleset))
+    analyzer = create_analyzer(ruleset)
     try:
         candidates = (
             corpus_candidates(corpus_path)
             + synthetic_candidates(analyzer)
+            + masked_safe_candidates(analyzer, ruleset)
             + hand_candidates()
-            + rules_candidates(ruleset, rules_path)
+            + rules_candidates(ruleset)
         )
         exercises = build_exercises(analyzer, ruleset, candidates)
     finally:

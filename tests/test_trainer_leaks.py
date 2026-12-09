@@ -86,6 +86,13 @@ def test_static_files_have_no_secrets() -> None:
         ("t.me/some_channel", "telegram_name:some_channel"),
         ("https://pornhub.com/video/1", "host:pornhub.com"),
         ("https://youtu.be/dQw4w9WgXcQ", "host:youtu.be"),
+        # Живые ресурсы недопустимы даже безобидные: ссылка не должна никуда вести.
+        ("t.me/durov", "telegram_name:durov"),
+        ("t.me/recruit_example/42", "telegram_name:recruit_example"),
+        ("https://docs.python.org/3/", "host:docs.python.org"),
+        ("карта 4276 1234 5678 9012", "card"),
+        ("http://192.168.1.10/login", "ip:192.168.1.10"),
+        ("пиши @example_user", "mention:example_user"),
     ],
 )
 def test_scanner_detects_leaks(text: str, kind: str) -> None:
@@ -97,17 +104,30 @@ def test_scanner_detects_leaks(text: str, kind: str) -> None:
     [
         "t.me/+EXAMPLE000000",
         "hxxps://t[.]me/+EXAMPLE000000",
-        "t.me/durov",
-        "t.me/recruit_example/42",
+        "t.me/example_channel_name_too_long_to_exist",
+        "@example_user_name_too_long_to_exist",
+        "https://docs.python.example/3/",
+        "http://192.0.2.10/login",
+        "телефон +7 XXX XXX XX XX, паспорт XXXX XXXXXX",
         "student@example.com",
         "lk[.]college[.]example",
-        "https://docs.python.org/3/",
         "Завтра в 10:00 пара, звоните в деканат",
         "Кто пойдёт на футбол вечером? Счёт 2:1.",
     ],
 )
 def test_scanner_accepts_harmless_text(text: str) -> None:
     assert find_leaks(text) == []
+
+
+def test_sanitize_replaces_live_links_and_personal_data() -> None:
+    cleaned = sanitize(
+        "Доки https://docs.python.org/3/library/asyncio.html, канал t.me/durov, @some_user, "
+        "почта ivan@gmail.com, тел. +7 912 345 67 89, паспорт 4510 123456, карта 4276123456789012"
+    )
+    assert "asyncio.html" in cleaned  # путь не принимается за домен
+    for real in ("python.org", "durov", "some_user", "gmail", "912", "4510", "4276"):
+        assert real not in cleaned, real
+    assert find_leaks(cleaned) == []
 
 
 def test_sanitize_replaces_real_looking_invite_codes() -> None:

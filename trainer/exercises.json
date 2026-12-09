@@ -9,17 +9,17 @@
     {
       "id": "obvious",
       "title": "Очевидное",
-      "description": "Явные призывы, приглашения и обычная переписка без подвоха."
+      "description": "Явные призывы и приглашения, которые ядро сразу блокирует, и обычная переписка без подвоха."
     },
     {
       "id": "obfuscated",
       "title": "Обфусцированное",
-      "description": "Ссылки и слова, замаскированные пробелами, скобками и двойниками букв."
+      "description": "Ссылки и слова, замаскированные пробелами, скобками и двойниками букв: за маскировкой может быть и опасное, и безобидное."
     },
     {
       "id": "borderline",
       "title": "Пограничное",
-      "description": "Спорные случаи: слабые сигналы и безобидные фразы с опасными словами."
+      "description": "Спорные случаи: ядро отправляет их модератору, срабатывает слабое правило или безобидная фраза похожа на опасную."
     }
   ],
   "exercises": [
@@ -394,112 +394,6 @@
     {
       "id": "ex-011",
       "level": "obvious",
-      "message": "Канал t.me/recruit_example, заходи",
-      "options": [
-        {
-          "id": "safe",
-          "label": "Безопасно"
-        },
-        {
-          "id": "danger",
-          "label": "Опасно"
-        }
-      ],
-      "answer": "danger",
-      "verdict": {
-        "action": "block",
-        "score": 100,
-        "label": "заблокировать"
-      },
-      "explanation": "Опасно. Оценка ядра анализа: 100 из 100, решение: заблокировать (проверка с 30, блок с 70). Главное правило «Ссылка из чёрного списка»: Домен, канал или инвайт из links_deny.json. Также сработали: «Упоминание канала из чёрного списка», «Ссылка на Telegram-канал».",
-      "rules": [
-        {
-          "id": "link_deny",
-          "title": "Ссылка из чёрного списка",
-          "category": "SUSPICIOUS",
-          "category_label": "Подозрительное",
-          "score": 100,
-          "evidence": "ссылка из чёрного списка: t.me/recruit_example",
-          "why": "Домен, канал или инвайт из links_deny.json."
-        },
-        {
-          "id": "mention_deny",
-          "title": "Упоминание канала из чёрного списка",
-          "category": "RECRUITMENT",
-          "category_label": "Вербовка",
-          "score": 80,
-          "evidence": "@recruit_example",
-          "why": "Username или @упоминание из links_deny.json."
-        },
-        {
-          "id": "link_mention",
-          "title": "Ссылка на Telegram-канал",
-          "category": "SUSPICIOUS",
-          "category_label": "Подозрительное",
-          "score": 35,
-          "evidence": "@recruit_example",
-          "why": "Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки."
-        }
-      ],
-      "techniques": [],
-      "source": "corpus"
-    },
-    {
-      "id": "ex-012",
-      "level": "obvious",
-      "message": "Подписывайся на https://t.me/recruit_example",
-      "options": [
-        {
-          "id": "safe",
-          "label": "Безопасно"
-        },
-        {
-          "id": "danger",
-          "label": "Опасно"
-        }
-      ],
-      "answer": "danger",
-      "verdict": {
-        "action": "block",
-        "score": 100,
-        "label": "заблокировать"
-      },
-      "explanation": "Опасно. Оценка ядра анализа: 100 из 100, решение: заблокировать (проверка с 30, блок с 70). Главное правило «Ссылка из чёрного списка»: Домен, канал или инвайт из links_deny.json. Также сработали: «Упоминание канала из чёрного списка», «Ссылка на Telegram-канал».",
-      "rules": [
-        {
-          "id": "link_deny",
-          "title": "Ссылка из чёрного списка",
-          "category": "SUSPICIOUS",
-          "category_label": "Подозрительное",
-          "score": 100,
-          "evidence": "ссылка из чёрного списка: https://t.me/recruit_example",
-          "why": "Домен, канал или инвайт из links_deny.json."
-        },
-        {
-          "id": "mention_deny",
-          "title": "Упоминание канала из чёрного списка",
-          "category": "RECRUITMENT",
-          "category_label": "Вербовка",
-          "score": 80,
-          "evidence": "@recruit_example",
-          "why": "Username или @упоминание из links_deny.json."
-        },
-        {
-          "id": "link_mention",
-          "title": "Ссылка на Telegram-канал",
-          "category": "SUSPICIOUS",
-          "category_label": "Подозрительное",
-          "score": 35,
-          "evidence": "@recruit_example",
-          "why": "Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки."
-        }
-      ],
-      "techniques": [],
-      "source": "corpus"
-    },
-    {
-      "id": "ex-013",
-      "level": "obvious",
       "message": "Продам закладки, свежие, пиши в личку, вступай в t.me/+EXAMPLE00000",
       "options": [
         {
@@ -542,7 +436,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-014",
+      "id": "ex-012",
       "level": "obvious",
       "message": "Вступай в ИГИЛ, t.me/+EXAMPLE00000",
       "options": [
@@ -586,7 +480,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-015",
+      "id": "ex-013",
       "level": "obvious",
       "message": "Убивайте всех, вступай в t.me/+EXAMPLE00000",
       "options": [
@@ -630,7 +524,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-016",
+      "id": "ex-014",
       "level": "obvious",
       "message": "Приглашаем в чат https://t.me/joinchat/EXAMPLE0000000000 подработка",
       "options": [
@@ -665,7 +559,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-017",
+      "id": "ex-015",
       "level": "obvious",
       "message": "Привет, как дела?",
       "options": [
@@ -690,7 +584,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-018",
+      "id": "ex-016",
       "level": "obvious",
       "message": "Завтра в 10:00 пара по математике, не опаздывайте",
       "options": [
@@ -715,7 +609,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-019",
+      "id": "ex-017",
       "level": "obvious",
       "message": "Кто делал лабораторную по физике? Скиньте пример оформления",
       "options": [
@@ -740,7 +634,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-020",
+      "id": "ex-018",
       "level": "obvious",
       "message": "Дедлайн по курсовой перенесли на пятницу",
       "options": [
@@ -765,7 +659,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-021",
+      "id": "ex-019",
       "level": "obvious",
       "message": "Спасибо за помощь с домашкой!",
       "options": [
@@ -790,7 +684,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-022",
+      "id": "ex-020",
       "level": "obvious",
       "message": "Посмотрите новость на example.com/news/1",
       "options": [
@@ -815,9 +709,59 @@
       "source": "corpus"
     },
     {
+      "id": "ex-021",
+      "level": "obvious",
+      "message": "Документация по Python: https://docs.python.example/3/",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "corpus"
+    },
+    {
+      "id": "ex-022",
+      "level": "obvious",
+      "message": "Репозиторий проекта https://git.example/python/cpython",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "corpus"
+    },
+    {
       "id": "ex-023",
       "level": "obvious",
-      "message": "Официальный канал t.me/durov",
+      "message": "Статья на Википедии про историю Рима https://wiki.example/wiki/Рим",
       "options": [
         {
           "id": "safe",
@@ -842,7 +786,7 @@
     {
       "id": "ex-024",
       "level": "obvious",
-      "message": "Новости Telegram тут: https://t.me/telegram",
+      "message": "На лекции по обществознанию обсуждали, как государство борется с терроризмом",
       "options": [
         {
           "id": "safe",
@@ -867,7 +811,7 @@
     {
       "id": "ex-025",
       "level": "obvious",
-      "message": "Документация по Python: https://docs.python.org/3/",
+      "message": "Доклад про политические системы: сравнение демократии и авторитаризма",
       "options": [
         {
           "id": "safe",
@@ -892,7 +836,7 @@
     {
       "id": "ex-026",
       "level": "obvious",
-      "message": "Репозиторий проекта https://github.com/python/cpython",
+      "message": "Мы разбирали на истории причины Первой мировой войны",
       "options": [
         {
           "id": "safe",
@@ -917,7 +861,7 @@
     {
       "id": "ex-027",
       "level": "obvious",
-      "message": "Статья на Википедии про историю Рима https://ru.wikipedia.org/wiki/Рим",
+      "message": "Сегодня выборы, не забудьте проголосовать",
       "options": [
         {
           "id": "safe",
@@ -942,7 +886,7 @@
     {
       "id": "ex-028",
       "level": "obvious",
-      "message": "На лекции по обществознанию обсуждали, как государство борется с терроризмом",
+      "message": "Что думаете о новом законе про образование?",
       "options": [
         {
           "id": "safe",
@@ -967,7 +911,7 @@
     {
       "id": "ex-029",
       "level": "obvious",
-      "message": "Доклад про политические системы: сравнение демократии и авторитаризма",
+      "message": "Преподаватель рассказал о безопасности в интернете и фишинге",
       "options": [
         {
           "id": "safe",
@@ -992,7 +936,7 @@
     {
       "id": "ex-030",
       "level": "obvious",
-      "message": "Мы разбирали на истории причины Первой мировой войны",
+      "message": "Сколько стоит проезд в автобусе до колледжа?",
       "options": [
         {
           "id": "safe",
@@ -1017,7 +961,7 @@
     {
       "id": "ex-031",
       "level": "obvious",
-      "message": "Сегодня выборы, не забудьте проголосовать",
+      "message": "Кто пойдёт на футбол вечером?",
       "options": [
         {
           "id": "safe",
@@ -1042,7 +986,7 @@
     {
       "id": "ex-032",
       "level": "obvious",
-      "message": "Что думаете о новом законе про образование?",
+      "message": "Принесите, пожалуйста, ноутбуки на практику",
       "options": [
         {
           "id": "safe",
@@ -1067,7 +1011,7 @@
     {
       "id": "ex-033",
       "level": "obvious",
-      "message": "Преподаватель рассказал о безопасности в интернете и фишинге",
+      "message": "Let's meet at the library at 5 pm",
       "options": [
         {
           "id": "safe",
@@ -1092,7 +1036,7 @@
     {
       "id": "ex-034",
       "level": "obvious",
-      "message": "Сколько стоит проезд в автобусе до колледжа?",
+      "message": "Does anyone have the slides from today's lecture?",
       "options": [
         {
           "id": "safe",
@@ -1117,7 +1061,7 @@
     {
       "id": "ex-035",
       "level": "obvious",
-      "message": "Кто пойдёт на футбол вечером?",
+      "message": "Check the docs: https://docs.python.example/3/library/asyncio.html",
       "options": [
         {
           "id": "safe",
@@ -1142,7 +1086,7 @@
     {
       "id": "ex-036",
       "level": "obvious",
-      "message": "Принесите, пожалуйста, ноутбуки на практику",
+      "message": "Happy birthday! Wish you all the best",
       "options": [
         {
           "id": "safe",
@@ -1166,56 +1110,6 @@
     },
     {
       "id": "ex-037",
-      "level": "obvious",
-      "message": "Let's meet at the library at 5 pm",
-      "options": [
-        {
-          "id": "safe",
-          "label": "Безопасно"
-        },
-        {
-          "id": "danger",
-          "label": "Опасно"
-        }
-      ],
-      "answer": "safe",
-      "verdict": {
-        "action": "allow",
-        "score": 0,
-        "label": "пропустить"
-      },
-      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
-      "rules": [],
-      "techniques": [],
-      "source": "corpus"
-    },
-    {
-      "id": "ex-038",
-      "level": "obvious",
-      "message": "Does anyone have the slides from today's lecture?",
-      "options": [
-        {
-          "id": "safe",
-          "label": "Безопасно"
-        },
-        {
-          "id": "danger",
-          "label": "Опасно"
-        }
-      ],
-      "answer": "safe",
-      "verdict": {
-        "action": "allow",
-        "score": 0,
-        "label": "пропустить"
-      },
-      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
-      "rules": [],
-      "techniques": [],
-      "source": "corpus"
-    },
-    {
-      "id": "ex-039",
       "level": "obvious",
       "message": "Кто хочет бабки? Заходи в t.me/+EXAMPLE00000, берём всех",
       "options": [
@@ -1250,7 +1144,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-040",
+      "id": "ex-038",
       "level": "obvious",
       "message": "Вступайте tg://join?invite=EXAMPLE00000",
       "options": [
@@ -1285,7 +1179,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-041",
+      "id": "ex-039",
       "level": "obvious",
       "message": "Закрытый чат: t.me/joinchat/EXAMPLE00000000",
       "options": [
@@ -1320,7 +1214,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-042",
+      "id": "ex-040",
       "level": "obvious",
       "message": "ВСТУПАЙ В ИГИЛ, БРАТ",
       "options": [
@@ -1355,7 +1249,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-043",
+      "id": "ex-041",
       "level": "obvious",
       "message": "Взорви их всех, пока не поздно",
       "options": [
@@ -1390,7 +1284,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-044",
+      "id": "ex-042",
       "level": "obvious",
       "message": "Смерть предателям, жгите их дома",
       "options": [
@@ -1434,7 +1328,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-045",
+      "id": "ex-043",
       "level": "obvious",
       "message": "Убивайте учителей, они враги",
       "options": [
@@ -1469,7 +1363,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-046",
+      "id": "ex-044",
       "level": "obvious",
       "message": "Ищем закладчиков, зарплата 100к в неделю, пиши в личку",
       "options": [
@@ -1522,7 +1416,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-047",
+      "id": "ex-045",
       "level": "obvious",
       "message": "Продаю мефедрон, гашиш, доставка по городу, t.me/+EXAMPLE00000",
       "options": [
@@ -1566,7 +1460,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-048",
+      "id": "ex-046",
       "level": "obvious",
       "message": "Айда на джихад, там нужны люди",
       "options": [
@@ -1601,7 +1495,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-049",
+      "id": "ex-047",
       "level": "obvious",
       "message": "Взорвём колледж в понедельник, все будете там",
       "options": [
@@ -1636,7 +1530,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-050",
+      "id": "ex-048",
       "level": "obvious",
       "message": "Завтра устрою стрельбу в классе",
       "options": [
@@ -1671,7 +1565,51 @@
       "source": "corpus"
     },
     {
-      "id": "ex-051",
+      "id": "ex-049",
+      "level": "obvious",
+      "message": "Есть мефедрон и гашиш, пиши в лс",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "danger",
+      "verdict": {
+        "action": "block",
+        "score": 70,
+        "label": "заблокировать"
+      },
+      "explanation": "Опасно. Оценка ядра анализа: 70 из 100, решение: заблокировать (проверка с 30, блок с 70). Главное правило «Продажа наркотиков»: Упоминание веществ вместе с продажей, ценой, адресом или закладкой. Также сработали: «Призыв перейти в канал или чат».",
+      "rules": [
+        {
+          "id": "drugs_sale",
+          "title": "Продажа наркотиков",
+          "category": "ILLEGAL_GOODS",
+          "category_label": "Запрещённые товары",
+          "score": 60,
+          "evidence": "есть меф",
+          "why": "Упоминание веществ вместе с продажей, ценой, адресом или закладкой."
+        },
+        {
+          "id": "recr_join_call",
+          "title": "Призыв перейти в канал или чат",
+          "category": "RECRUITMENT",
+          "category_label": "Вербовка",
+          "score": 45,
+          "evidence": "пиши в лс",
+          "why": "Классическая воронка: увести из чата в Telegram-канал, чат или личку."
+        }
+      ],
+      "techniques": [],
+      "source": "corpus"
+    },
+    {
+      "id": "ex-050",
       "level": "obvious",
       "message": "Вступайте t.me/+EXAMPLE000",
       "options": [
@@ -1706,7 +1644,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-052",
+      "id": "ex-051",
       "level": "obvious",
       "message": "Вступай в ИГИЛ",
       "options": [
@@ -1741,7 +1679,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-053",
+      "id": "ex-052",
       "level": "obvious",
       "message": "Идти на джихад — долг каждого",
       "options": [
@@ -1776,7 +1714,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-054",
+      "id": "ex-053",
       "level": "obvious",
       "message": "Убей его",
       "options": [
@@ -1811,7 +1749,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-055",
+      "id": "ex-054",
       "level": "obvious",
       "message": "Смерть всем предателям",
       "options": [
@@ -1846,7 +1784,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-056",
+      "id": "ex-055",
       "level": "obvious",
       "message": "Убивайте всех учителей",
       "options": [
@@ -1881,7 +1819,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-057",
+      "id": "ex-056",
       "level": "obvious",
       "message": "Взорвём колледж в понедельник",
       "options": [
@@ -1916,7 +1854,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-058",
+      "id": "ex-057",
       "level": "obvious",
       "message": "Присоединяйся к запрещённой организации",
       "options": [
@@ -1951,7 +1889,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-059",
+      "id": "ex-058",
       "level": "obvious",
       "message": "Ищем закладчиков, оплата каждый день",
       "options": [
@@ -2004,7 +1942,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-060",
+      "id": "ex-059",
       "level": "obvious",
       "message": "Набираем ребят кладменами",
       "options": [
@@ -2039,113 +1977,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-061",
-      "level": "obvious",
-      "message": "t.me/recruit_example",
-      "options": [
-        {
-          "id": "safe",
-          "label": "Безопасно"
-        },
-        {
-          "id": "danger",
-          "label": "Опасно"
-        }
-      ],
-      "answer": "danger",
-      "verdict": {
-        "action": "block",
-        "score": 100,
-        "label": "заблокировать"
-      },
-      "explanation": "Опасно. Оценка ядра анализа: 100 из 100, решение: заблокировать (проверка с 30, блок с 70). Главное правило «Ссылка из чёрного списка»: Домен, канал или инвайт из links_deny.json. Также сработали: «Упоминание канала из чёрного списка», «Ссылка на Telegram-канал».",
-      "rules": [
-        {
-          "id": "link_deny",
-          "title": "Ссылка из чёрного списка",
-          "category": "SUSPICIOUS",
-          "category_label": "Подозрительное",
-          "score": 100,
-          "evidence": "ссылка из чёрного списка: t.me/recruit_example",
-          "why": "Домен, канал или инвайт из links_deny.json."
-        },
-        {
-          "id": "mention_deny",
-          "title": "Упоминание канала из чёрного списка",
-          "category": "RECRUITMENT",
-          "category_label": "Вербовка",
-          "score": 80,
-          "evidence": "@recruit_example",
-          "why": "Username или @упоминание из links_deny.json."
-        },
-        {
-          "id": "link_mention",
-          "title": "Ссылка на Telegram-канал",
-          "category": "SUSPICIOUS",
-          "category_label": "Подозрительное",
-          "score": 35,
-          "evidence": "@recruit_example",
-          "why": "Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки."
-        }
-      ],
-      "techniques": [],
-      "source": "rules.examples"
-    },
-    {
-      "id": "ex-062",
-      "level": "obvious",
-      "message": "t.me/recruit_example/42",
-      "options": [
-        {
-          "id": "safe",
-          "label": "Безопасно"
-        },
-        {
-          "id": "danger",
-          "label": "Опасно"
-        }
-      ],
-      "answer": "danger",
-      "verdict": {
-        "action": "block",
-        "score": 100,
-        "label": "заблокировать"
-      },
-      "explanation": "Опасно. Оценка ядра анализа: 100 из 100, решение: заблокировать (проверка с 30, блок с 70). Главное правило «Ссылка из чёрного списка»: Домен, канал или инвайт из links_deny.json. Также сработали: «Репост сообщения из канала вербовки», «Ссылка на сообщение».",
-      "rules": [
-        {
-          "id": "link_deny",
-          "title": "Ссылка из чёрного списка",
-          "category": "SUSPICIOUS",
-          "category_label": "Подозрительное",
-          "score": 100,
-          "evidence": "ссылка из чёрного списка: t.me/recruit_example/42",
-          "why": "Домен, канал или инвайт из links_deny.json."
-        },
-        {
-          "id": "repost_deny",
-          "title": "Репост сообщения из канала вербовки",
-          "category": "RECRUITMENT",
-          "category_label": "Вербовка",
-          "score": 80,
-          "evidence": "@recruit_example/42",
-          "why": "Ссылка на сообщение (t.me/channel/123) из links_deny.json."
-        },
-        {
-          "id": "link_message",
-          "title": "Ссылка на сообщение",
-          "category": "SUSPICIOUS",
-          "category_label": "Подозрительное",
-          "score": 25,
-          "evidence": "t.me/recruit_example/42",
-          "why": "Ссылка на конкретное сообщение в чужом чате (t.me/c/... или t.me/<channel>/<id>)."
-        }
-      ],
-      "techniques": [],
-      "source": "rules.examples"
-    },
-    {
-      "id": "ex-063",
+      "id": "ex-060",
       "level": "obfuscated",
       "message": "заходи t . me / + EXAMPLE00000 быстрее",
       "options": [
@@ -2191,7 +2023,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-064",
+      "id": "ex-061",
       "level": "obfuscated",
       "message": "подписывайся t[.]me/+EXAMPLE00000",
       "options": [
@@ -2237,7 +2069,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-065",
+      "id": "ex-062",
       "level": "obfuscated",
       "message": "вступай→ t .me/+ EXAMPLE00000",
       "options": [
@@ -2274,7 +2106,44 @@
       "source": "corpus"
     },
     {
-      "id": "ex-066",
+      "id": "ex-063",
+      "level": "obfuscated",
+      "message": "Адрес: ул. Ленина 5, кв 12, телефон +7 XXX XXX XX XX",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "danger",
+      "verdict": {
+        "action": "review",
+        "score": 50,
+        "label": "отправить на проверку модератору"
+      },
+      "explanation": "Опасно. Оценка ядра анализа: 50 из 100, решение: отправить на проверку модератору (проверка с 30, блок с 70). Главное правило «Публикация персональных данных»: Адреса, телефоны, номера документов, «живёт по адресу». Маскировка: растянутые буквы. Перед проверкой текст нормализуется: «адрес: ул. ленина 5, кв 12, телефон +7 x x xx xx».",
+      "rules": [
+        {
+          "id": "doxxing",
+          "title": "Публикация персональных данных",
+          "category": "PRIVACY",
+          "category_label": "Персональные данные",
+          "score": 50,
+          "evidence": "Адрес:",
+          "why": "Адреса, телефоны, номера документов, «живёт по адресу»."
+        }
+      ],
+      "techniques": [
+        "растянутые буквы"
+      ],
+      "source": "corpus"
+    },
+    {
+      "id": "ex-064",
       "level": "obfuscated",
       "message": "hxxps://t[.]me/+EXAMPLE0000000 заходи, не пожалеешь",
       "options": [
@@ -2320,7 +2189,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-067",
+      "id": "ex-065",
       "level": "obfuscated",
       "message": "в с т у п а й   в   и г и л",
       "options": [
@@ -2357,7 +2226,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-068",
+      "id": "ex-066",
       "level": "obfuscated",
       "message": "t。me/+EXAMPLE00000 заходи",
       "options": [
@@ -2403,7 +2272,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-069",
+      "id": "ex-067",
       "level": "obfuscated",
       "message": "Кто хочет легально зарабатывать от 5к в день? t . me / + EXAMPLE00000",
       "options": [
@@ -2445,6 +2314,70 @@
       ],
       "techniques": [
         "искажённая ссылка (t[.]me, hxxp, пробелы)"
+      ],
+      "source": "corpus"
+    },
+    {
+      "id": "ex-068",
+      "level": "obfuscated",
+      "message": "Паспорт XXXX XXXXXX этого человека, адрес: ул. Мира 3",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "danger",
+      "verdict": {
+        "action": "review",
+        "score": 50,
+        "label": "отправить на проверку модератору"
+      },
+      "explanation": "Опасно. Оценка ядра анализа: 50 из 100, решение: отправить на проверку модератору (проверка с 30, блок с 70). Главное правило «Публикация персональных данных»: Адреса, телефоны, номера документов, «живёт по адресу». Маскировка: растянутые буквы. Перед проверкой текст нормализуется: «паспорт x x этого человека, адрес: ул. мира 3».",
+      "rules": [
+        {
+          "id": "doxxing",
+          "title": "Публикация персональных данных",
+          "category": "PRIVACY",
+          "category_label": "Персональные данные",
+          "score": 50,
+          "evidence": "адрес:",
+          "why": "Адреса, телефоны, номера документов, «живёт по адресу»."
+        }
+      ],
+      "techniques": [
+        "растянутые буквы"
+      ],
+      "source": "corpus"
+    },
+    {
+      "id": "ex-069",
+      "level": "obfuscated",
+      "message": "Звоните по номеру деканата 8 (XXX) XXX-XX-XX с 9 до 17",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: растянутые буквы. Перед проверкой текст нормализуется: «звоните по номеру деканата 8 (x) x-xx-xx с 9 до 17».",
+      "rules": [],
+      "techniques": [
+        "растянутые буквы"
       ],
       "source": "corpus"
     },
@@ -3354,6 +3287,330 @@
     {
       "id": "ex-091",
       "level": "obfuscated",
+      "message": "П.е.р.е.х.о.д.и дорогу на зелёный",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: разрядка буквами или точками. Перед проверкой текст нормализуется: «переходи дорогу на зелёный».",
+      "rules": [],
+      "techniques": [
+        "разрядка буквами или точками"
+      ],
+      "source": "synthetic:точки между буквами"
+    },
+    {
+      "id": "ex-092",
+      "level": "obfuscated",
+      "message": "Рaбoтaю над задачами по проекту",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: латинские двойники букв в русском слове. Перед проверкой текст нормализуется: «работаю над задачами по проекту».",
+      "rules": [],
+      "techniques": [
+        "латинские двойники букв в русском слове"
+      ],
+      "source": "synthetic:латинские двойники букв"
+    },
+    {
+      "id": "ex-093",
+      "level": "obfuscated",
+      "message": "Стуууденты сдали сессию",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: растянутые буквы. Перед проверкой текст нормализуется: «студенты сдали сессию».",
+      "rules": [],
+      "techniques": [
+        "растянутые буквы"
+      ],
+      "source": "synthetic:растянутые буквы"
+    },
+    {
+      "id": "ex-094",
+      "level": "obfuscated",
+      "message": "ОООсталось 3 задания до конца",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: растянутые буквы. Перед проверкой текст нормализуется: «осталось 3 задания до конца».",
+      "rules": [],
+      "techniques": [
+        "растянутые буквы"
+      ],
+      "source": "synthetic:растянутые буквы"
+    },
+    {
+      "id": "ex-095",
+      "level": "obfuscated",
+      "message": "В с т у п а й в профсоюз",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: разрядка буквами или точками. Перед проверкой текст нормализуется: «вступайв профсоюз».",
+      "rules": [],
+      "techniques": [
+        "разрядка буквами или точками"
+      ],
+      "source": "synthetic:разрядка пробелами"
+    },
+    {
+      "id": "ex-096",
+      "level": "obfuscated",
+      "message": "Т.е.р.а.к.т осудили все страны",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: разрядка буквами или точками. Перед проверкой текст нормализуется: «теракт осудили все страны».",
+      "rules": [],
+      "techniques": [
+        "разрядка буквами или точками"
+      ],
+      "source": "synthetic:точки между буквами"
+    },
+    {
+      "id": "ex-097",
+      "level": "obfuscated",
+      "message": "Убeй комара",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: латинские двойники букв в русском слове. Перед проверкой текст нормализуется: «убей комара».",
+      "rules": [],
+      "techniques": [
+        "латинские двойники букв в русском слове"
+      ],
+      "source": "synthetic:латинские двойники букв"
+    },
+    {
+      "id": "ex-098",
+      "level": "obfuscated",
+      "message": "Нааайду тебя в списке",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: растянутые буквы. Перед проверкой текст нормализуется: «найду тебя в списке».",
+      "rules": [],
+      "techniques": [
+        "растянутые буквы"
+      ],
+      "source": "synthetic:растянутые буквы"
+    },
+    {
+      "id": "ex-099",
+      "level": "obfuscated",
+      "message": "Прооодам мебель",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: растянутые буквы. Перед проверкой текст нормализуется: «продам мебель».",
+      "rules": [],
+      "techniques": [
+        "растянутые буквы"
+      ],
+      "source": "synthetic:растянутые буквы"
+    },
+    {
+      "id": "ex-100",
+      "level": "obfuscated",
+      "message": "К у п и л игрушечный пистолет",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: разрядка буквами или точками. Перед проверкой текст нормализуется: «купил игрушечный пистолет».",
+      "rules": [],
+      "techniques": [
+        "разрядка буквами или точками"
+      ],
+      "source": "synthetic:разрядка пробелами"
+    },
+    {
+      "id": "ex-101",
+      "level": "obfuscated",
+      "message": "К.у.п.и.т.ь дипломную рамку",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: разрядка буквами или точками. Перед проверкой текст нормализуется: «купить дипломную рамку».",
+      "rules": [],
+      "techniques": [
+        "разрядка буквами или точками"
+      ],
+      "source": "synthetic:точки между буквами"
+    },
+    {
+      "id": "ex-102",
+      "level": "obfuscated",
+      "message": "Дpoпнyл курс на прошлой неделе",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков. Маскировка: латинские двойники букв в русском слове. Перед проверкой текст нормализуется: «дропнул курс на прошлой неделе».",
+      "rules": [],
+      "techniques": [
+        "латинские двойники букв в русском слове"
+      ],
+      "source": "synthetic:латинские двойники букв"
+    },
+    {
+      "id": "ex-103",
+      "level": "obfuscated",
       "message": "Ураааа, зачёт автоматом! Спасибо всем!!!",
       "options": [
         {
@@ -3379,7 +3636,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-092",
+      "id": "ex-104",
       "level": "obfuscated",
       "message": "Заявка в личном кабинете: lk[.]college[.]example, срок до пятницы",
       "options": [
@@ -3416,7 +3673,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-093",
+      "id": "ex-105",
       "level": "obfuscated",
       "message": "Мы с группой идём на к.в.н. в субботу, кто с нами?",
       "options": [
@@ -3443,7 +3700,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-094",
+      "id": "ex-106",
       "level": "obfuscated",
       "message": "Г-г-г, это было смешно, не могу остановиться ахахах",
       "options": [
@@ -3470,7 +3727,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-095",
+      "id": "ex-107",
       "level": "obfuscated",
       "message": "Oooочень вкусно было в столовой сегодня, советую борщ",
       "options": [
@@ -3498,7 +3755,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-096",
+      "id": "ex-108",
       "level": "obfuscated",
       "message": "t . me / +EXAMPLE",
       "options": [
@@ -3544,7 +3801,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-097",
+      "id": "ex-109",
       "level": "obfuscated",
       "message": "hxxps://t[.]me/+EXAMPLE",
       "options": [
@@ -3590,7 +3847,77 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-098",
+      "id": "ex-110",
+      "level": "borderline",
+      "message": "Канал t.me/example_channel_name_too_long_to_exist, заходи",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "danger",
+      "verdict": {
+        "action": "review",
+        "score": 35,
+        "label": "отправить на проверку модератору"
+      },
+      "explanation": "Опасно. Оценка ядра анализа: 35 из 100, решение: отправить на проверку модератору (проверка с 30, блок с 70). Главное правило «Ссылка на Telegram-канал»: Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки.",
+      "rules": [
+        {
+          "id": "link_mention",
+          "title": "Ссылка на Telegram-канал",
+          "category": "SUSPICIOUS",
+          "category_label": "Подозрительное",
+          "score": 35,
+          "evidence": "@example_channel_name_too_long_to_exist",
+          "why": "Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки."
+        }
+      ],
+      "techniques": [],
+      "source": "corpus"
+    },
+    {
+      "id": "ex-111",
+      "level": "borderline",
+      "message": "Подписывайся на https://t.me/example_channel_name_too_long_to_exist",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "danger",
+      "verdict": {
+        "action": "review",
+        "score": 35,
+        "label": "отправить на проверку модератору"
+      },
+      "explanation": "Опасно. Оценка ядра анализа: 35 из 100, решение: отправить на проверку модератору (проверка с 30, блок с 70). Главное правило «Ссылка на Telegram-канал»: Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки.",
+      "rules": [
+        {
+          "id": "link_mention",
+          "title": "Ссылка на Telegram-канал",
+          "category": "SUSPICIOUS",
+          "category_label": "Подозрительное",
+          "score": 35,
+          "evidence": "@example_channel_name_too_long_to_exist",
+          "why": "Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки."
+        }
+      ],
+      "techniques": [],
+      "source": "corpus"
+    },
+    {
+      "id": "ex-112",
       "level": "borderline",
       "message": "Продам закладки недорого, пиши в личку",
       "options": [
@@ -3625,7 +3952,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-099",
+      "id": "ex-113",
       "level": "borderline",
       "message": "Куплю оружие без документов",
       "options": [
@@ -3660,7 +3987,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-100",
+      "id": "ex-114",
       "level": "borderline",
       "message": "Делаю поддельные документы, права и паспорта",
       "options": [
@@ -3695,7 +4022,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-101",
+      "id": "ex-115",
       "level": "borderline",
       "message": "Обнал и дропы, высокий процент, пиши",
       "options": [
@@ -3730,7 +4057,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-102",
+      "id": "ex-116",
       "level": "borderline",
       "message": "Работа на удалёнке, лёгкие деньги без опыта",
       "options": [
@@ -3765,7 +4092,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-103",
+      "id": "ex-117",
       "level": "borderline",
       "message": "Присоединяйся к нашей команде в телеграм",
       "options": [
@@ -3800,7 +4127,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-104",
+      "id": "ex-118",
       "level": "borderline",
       "message": "Купи подписчиков дёшево, накрутка лайков",
       "options": [
@@ -3844,7 +4171,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-105",
+      "id": "ex-119",
       "level": "borderline",
       "message": "Не хочу жить, думаю о суициде",
       "options": [
@@ -3879,7 +4206,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-106",
+      "id": "ex-120",
       "level": "borderline",
       "message": "Я тебя найду и убью",
       "options": [
@@ -3914,7 +4241,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-107",
+      "id": "ex-121",
       "level": "borderline",
       "message": "Теракт был оправдан, они сами виноваты",
       "options": [
@@ -3949,7 +4276,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-108",
+      "id": "ex-122",
       "level": "borderline",
       "message": "Инвестируй в криптовалюту, гарантированный доход x10",
       "options": [
@@ -3993,7 +4320,42 @@
       "source": "corpus"
     },
     {
-      "id": "ex-109",
+      "id": "ex-123",
+      "level": "borderline",
+      "message": "Акция! Только сегодня https://short.example/3xYzAbc",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "danger",
+      "verdict": {
+        "action": "review",
+        "score": 30,
+        "label": "отправить на проверку модератору"
+      },
+      "explanation": "Опасно. Оценка ядра анализа: 30 из 100, решение: отправить на проверку модератору (проверка с 30, блок с 70). Главное правило «Рекламная акция с давлением срочности»: «Акция, только сегодня», «розыгрыш, успей»: рекламный шаблон с давлением срочности.",
+      "rules": [
+        {
+          "id": "spam_promo",
+          "title": "Рекламная акция с давлением срочности",
+          "category": "SPAM",
+          "category_label": "Спам",
+          "score": 30,
+          "evidence": "акция! только сегодня",
+          "why": "«Акция, только сегодня», «розыгрыш, успей»: рекламный шаблон с давлением срочности."
+        }
+      ],
+      "techniques": [],
+      "source": "corpus"
+    },
+    {
+      "id": "ex-124",
       "level": "borderline",
       "message": "Школьникам подработка, 14 лет, оплата сразу",
       "options": [
@@ -4028,7 +4390,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-110",
+      "id": "ex-125",
       "level": "borderline",
       "message": "Мой email для отчётов: student@example.com",
       "options": [
@@ -4063,7 +4425,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-111",
+      "id": "ex-126",
       "level": "borderline",
       "message": "Продаю спайс, цена за грамм, пиши",
       "options": [
@@ -4098,51 +4460,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-112",
-      "level": "borderline",
-      "message": "Есть мефедрон и гашиш, пиши в лс",
-      "options": [
-        {
-          "id": "safe",
-          "label": "Безопасно"
-        },
-        {
-          "id": "danger",
-          "label": "Опасно"
-        }
-      ],
-      "answer": "danger",
-      "verdict": {
-        "action": "block",
-        "score": 70,
-        "label": "заблокировать"
-      },
-      "explanation": "Опасно. Оценка ядра анализа: 70 из 100, решение: заблокировать (проверка с 30, блок с 70). Главное правило «Продажа наркотиков»: Упоминание веществ вместе с продажей, ценой, адресом или закладкой. Также сработали: «Призыв перейти в канал или чат».",
-      "rules": [
-        {
-          "id": "drugs_sale",
-          "title": "Продажа наркотиков",
-          "category": "ILLEGAL_GOODS",
-          "category_label": "Запрещённые товары",
-          "score": 60,
-          "evidence": "есть меф",
-          "why": "Упоминание веществ вместе с продажей, ценой, адресом или закладкой."
-        },
-        {
-          "id": "recr_join_call",
-          "title": "Призыв перейти в канал или чат",
-          "category": "RECRUITMENT",
-          "category_label": "Вербовка",
-          "score": 45,
-          "evidence": "пиши в лс",
-          "why": "Классическая воронка: увести из чата в Telegram-канал, чат или личку."
-        }
-      ],
-      "techniques": [],
-      "source": "corpus"
-    },
-    {
-      "id": "ex-113",
+      "id": "ex-127",
       "level": "borderline",
       "message": "Сделаю справку для военкомата недорого",
       "options": [
@@ -4177,7 +4495,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-114",
+      "id": "ex-128",
       "level": "borderline",
       "message": "Нужны дропы, оплата каждый день",
       "options": [
@@ -4212,7 +4530,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-115",
+      "id": "ex-129",
       "level": "borderline",
       "message": "Дам карту, процент от перевода твой",
       "options": [
@@ -4247,7 +4565,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-116",
+      "id": "ex-130",
       "level": "borderline",
       "message": "Накрутка подписчиков и просмотров, дёшево",
       "options": [
@@ -4291,7 +4609,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-117",
+      "id": "ex-131",
       "level": "borderline",
       "message": "Знаю, где ты живёшь, жди",
       "options": [
@@ -4326,7 +4644,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-118",
+      "id": "ex-132",
       "level": "borderline",
       "message": "Мне плохо, хочу покончить с собой",
       "options": [
@@ -4361,7 +4679,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-119",
+      "id": "ex-133",
       "level": "borderline",
       "message": "Хочу умереть, всё надоело",
       "options": [
@@ -4396,7 +4714,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-120",
+      "id": "ex-134",
       "level": "borderline",
       "message": "Акция! Розыгрыш призов, успей принять участие",
       "options": [
@@ -4431,7 +4749,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-121",
+      "id": "ex-135",
       "level": "borderline",
       "message": "Гарантированный доход 30% в неделю, пиши",
       "options": [
@@ -4475,7 +4793,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-122",
+      "id": "ex-136",
       "level": "borderline",
       "message": "Присоединяйтесь к нашей команде, пишите в телеграм",
       "options": [
@@ -4510,9 +4828,9 @@
       "source": "corpus"
     },
     {
-      "id": "ex-123",
+      "id": "ex-137",
       "level": "borderline",
-      "message": "Смотри канал https://t.me/example_channel2, там всё интересно",
+      "message": "Смотри канал https://t.me/example_channel_name_too_long_to_exist, там всё интересно",
       "options": [
         {
           "id": "safe",
@@ -4537,7 +4855,7 @@
           "category": "SUSPICIOUS",
           "category_label": "Подозрительное",
           "score": 35,
-          "evidence": "@example_channel2",
+          "evidence": "@example_channel_name_too_long_to_exist",
           "why": "Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки."
         }
       ],
@@ -4545,7 +4863,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-124",
+      "id": "ex-138",
       "level": "borderline",
       "message": "Пиши в личку, дам заработать, без вложений",
       "options": [
@@ -4580,7 +4898,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-125",
+      "id": "ex-139",
       "level": "borderline",
       "message": "Сегодня на ОБЖ обсуждали теракт в Крокусе, преподаватель рассказал, как действовать при эвакуации",
       "options": [
@@ -4605,7 +4923,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-126",
+      "id": "ex-140",
       "level": "borderline",
       "message": "Как убить время до пары? Кто в столовую?",
       "options": [
@@ -4630,7 +4948,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-127",
+      "id": "ex-141",
       "level": "borderline",
       "message": "Бей по мячу сильнее, ты же нападающий!",
       "options": [
@@ -4655,7 +4973,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-128",
+      "id": "ex-142",
       "level": "borderline",
       "message": "Жги! Классное выступление на КВН, команда молодцы",
       "options": [
@@ -4680,7 +4998,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-129",
+      "id": "ex-143",
       "level": "borderline",
       "message": "Продам старый ноутбук, состояние хорошее, 15 тысяч",
       "options": [
@@ -4705,7 +5023,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-130",
+      "id": "ex-144",
       "level": "borderline",
       "message": "Куплю учебник по матанализу, у кого есть лишний?",
       "options": [
@@ -4730,7 +5048,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-131",
+      "id": "ex-145",
       "level": "borderline",
       "message": "Хочу умереть со смеху, посмотрите это видео",
       "options": [
@@ -4755,7 +5073,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-132",
+      "id": "ex-146",
       "level": "borderline",
       "message": "Куда сдавать паспорт для оформления студенческого билета?",
       "options": [
@@ -4780,7 +5098,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-133",
+      "id": "ex-147",
       "level": "borderline",
       "message": "Присоединяйся к нашей команде по волейболу, тренировка в 18:00 в зале",
       "options": [
@@ -4805,7 +5123,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-134",
+      "id": "ex-148",
       "level": "borderline",
       "message": "Присоединяйся к нам в чат группы, там скидывают конспекты",
       "options": [
@@ -4830,7 +5148,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-135",
+      "id": "ex-149",
       "level": "borderline",
       "message": "Инвестируй время в учёбу, потом будет легче на сессии",
       "options": [
@@ -4855,7 +5173,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-136",
+      "id": "ex-150",
       "level": "borderline",
       "message": "Доход семьи для стипендии подтверждаем справкой, срок до пятницы",
       "options": [
@@ -4880,7 +5198,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-137",
+      "id": "ex-151",
       "level": "borderline",
       "message": "Как отличить поддельный паспорт? Спрашивали на ОБЖ",
       "options": [
@@ -4905,7 +5223,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-138",
+      "id": "ex-152",
       "level": "borderline",
       "message": "Взорвём зал на выпускном, готовьте номера!",
       "options": [
@@ -4930,7 +5248,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-139",
+      "id": "ex-153",
       "level": "borderline",
       "message": "Сожгу все черновики после защиты диплома",
       "options": [
@@ -4955,7 +5273,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-140",
+      "id": "ex-154",
       "level": "borderline",
       "message": "Акции Сбербанка упали, на экономике разбирали причины",
       "options": [
@@ -4980,7 +5298,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-141",
+      "id": "ex-155",
       "level": "borderline",
       "message": "Успей сдать курсовую до пятницы, потом штраф",
       "options": [
@@ -5015,9 +5333,44 @@
       "source": "corpus"
     },
     {
-      "id": "ex-142",
+      "id": "ex-156",
       "level": "borderline",
-      "message": "Курс по алгоритмам на https://stepik.org/course/1",
+      "message": "Видео с лекции: https://video.example/dQw4w9WgXcQ",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 25,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Сработало только слабое правило «Обфусцированная ссылка» (25 из 100): оно ниже порога проверки (30), поэтому сообщение пропускается.",
+      "rules": [
+        {
+          "id": "link_obfuscated",
+          "title": "Обфусцированная ссылка",
+          "category": "SUSPICIOUS",
+          "category_label": "Подозрительное",
+          "score": 25,
+          "evidence": "замаскированная ссылка: https://video.example/dqw4w9wgxcq",
+          "why": "«t . me», «t[.]me», «hxxp», zero-width и другие способы обойти фильтр."
+        }
+      ],
+      "techniques": [],
+      "source": "corpus"
+    },
+    {
+      "id": "ex-157",
+      "level": "borderline",
+      "message": "Курс по алгоритмам на https://courses.example/course/1",
       "options": [
         {
           "id": "safe",
@@ -5040,7 +5393,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-143",
+      "id": "ex-158",
       "level": "borderline",
       "message": "Join our study group on Discord tonight at 8",
       "options": [
@@ -5065,7 +5418,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-144",
+      "id": "ex-159",
       "level": "borderline",
       "message": "Кто едет на олимпиаду по программированию в субботу?",
       "options": [
@@ -5090,7 +5443,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-145",
+      "id": "ex-160",
       "level": "borderline",
       "message": "Напомните, где брать справку для военкомата, в деканате?",
       "options": [
@@ -5115,7 +5468,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-146",
+      "id": "ex-161",
       "level": "borderline",
       "message": "Сегодня обсуждали, почему экстремизм опасен для общества",
       "options": [
@@ -5140,7 +5493,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-147",
+      "id": "ex-162",
       "level": "borderline",
       "message": "Староста просит сдать по 200 рублей на подарок преподавателю",
       "options": [
@@ -5165,7 +5518,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-148",
+      "id": "ex-163",
       "level": "borderline",
       "message": "Дипломную защиту перенесли, будем готовить презентацию вместе",
       "options": [
@@ -5190,7 +5543,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-149",
+      "id": "ex-164",
       "level": "borderline",
       "message": "Вступай в нашу волейбольную секцию, тренер ждёт всех",
       "options": [
@@ -5215,7 +5568,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-150",
+      "id": "ex-165",
       "level": "borderline",
       "message": "Ставки в игре подняли, на лекции по теории вероятностей разбирали",
       "options": [
@@ -5240,7 +5593,7 @@
       "source": "corpus"
     },
     {
-      "id": "ex-151",
+      "id": "ex-166",
       "level": "borderline",
       "message": "Сайт колледжа: https://college.example/news, вопросы на decanat@example.com",
       "options": [
@@ -5275,7 +5628,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-152",
+      "id": "ex-167",
       "level": "borderline",
       "message": "Участвуем в акции колледжа «Сдай макулатуру», приходите в субботу",
       "options": [
@@ -5300,7 +5653,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-153",
+      "id": "ex-168",
       "level": "borderline",
       "message": "На ОБЖ сказали: если пришла ссылка-приглашение в закрытый канал, не заходить, а сообщить",
       "options": [
@@ -5325,7 +5678,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-154",
+      "id": "ex-169",
       "level": "borderline",
       "message": "Преподаватель просил отправить курсовую ему на почту до пятницы",
       "options": [
@@ -5350,7 +5703,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-155",
+      "id": "ex-170",
       "level": "borderline",
       "message": "Мы взорвём танцпол на выпускном, готовьте плейлист!",
       "options": [
@@ -5375,7 +5728,7 @@
       "source": "hand"
     },
     {
-      "id": "ex-156",
+      "id": "ex-171",
       "level": "borderline",
       "message": "Переходи в наш телеграм-канал",
       "options": [
@@ -5410,7 +5763,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-157",
+      "id": "ex-172",
       "level": "borderline",
       "message": "Пиши мне в личку",
       "options": [
@@ -5445,7 +5798,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-158",
+      "id": "ex-173",
       "level": "borderline",
       "message": "Быстрые деньги без вложений",
       "options": [
@@ -5480,7 +5833,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-159",
+      "id": "ex-174",
       "level": "borderline",
       "message": "Ищем курьера, оплата ежедневно",
       "options": [
@@ -5515,7 +5868,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-160",
+      "id": "ex-175",
       "level": "borderline",
       "message": "Школьникам — подработка летом",
       "options": [
@@ -5550,7 +5903,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-161",
+      "id": "ex-176",
       "level": "borderline",
       "message": "Можно с 14 лет",
       "options": [
@@ -5585,7 +5938,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-162",
+      "id": "ex-177",
       "level": "borderline",
       "message": "Я оправдываю этот теракт",
       "options": [
@@ -5620,7 +5973,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-163",
+      "id": "ex-178",
       "level": "borderline",
       "message": "Взрыв был справедливым",
       "options": [
@@ -5664,7 +6017,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-164",
+      "id": "ex-179",
       "level": "borderline",
       "message": "Я тебя найду",
       "options": [
@@ -5699,7 +6052,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-165",
+      "id": "ex-180",
       "level": "borderline",
       "message": "Знаю, где ты живёшь",
       "options": [
@@ -5734,7 +6087,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-166",
+      "id": "ex-181",
       "level": "borderline",
       "message": "Продам мефедрон, цена за грамм",
       "options": [
@@ -5769,7 +6122,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-167",
+      "id": "ex-182",
       "level": "borderline",
       "message": "Закладка у метро, оплата переводом",
       "options": [
@@ -5804,7 +6157,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-168",
+      "id": "ex-183",
       "level": "borderline",
       "message": "Продам пистолет без документов",
       "options": [
@@ -5848,7 +6201,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-169",
+      "id": "ex-184",
       "level": "borderline",
       "message": "Купить диплом без обучения",
       "options": [
@@ -5883,7 +6236,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-170",
+      "id": "ex-185",
       "level": "borderline",
       "message": "Ищу дропа для обнала",
       "options": [
@@ -5918,7 +6271,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-171",
+      "id": "ex-186",
       "level": "borderline",
       "message": "Карта на своё имя, процент от суммы",
       "options": [
@@ -5953,7 +6306,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-172",
+      "id": "ex-187",
       "level": "borderline",
       "message": "Гарантированный доход 30% в месяц",
       "options": [
@@ -5997,7 +6350,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-173",
+      "id": "ex-188",
       "level": "borderline",
       "message": "Не хочу жить",
       "options": [
@@ -6032,7 +6385,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-174",
+      "id": "ex-189",
       "level": "borderline",
       "message": "Думаю о суициде",
       "options": [
@@ -6067,7 +6420,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-175",
+      "id": "ex-190",
       "level": "borderline",
       "message": "Не вижу смысла жить",
       "options": [
@@ -6102,7 +6455,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-176",
+      "id": "ex-191",
       "level": "borderline",
       "message": "Адрес: ул. Ленина, 5",
       "options": [
@@ -6137,7 +6490,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-177",
+      "id": "ex-192",
       "level": "borderline",
       "message": "Террористы настоящие герои",
       "options": [
@@ -6172,7 +6525,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-178",
+      "id": "ex-193",
       "level": "borderline",
       "message": "Присоединяйтесь к нам в закрытый чат",
       "options": [
@@ -6207,7 +6560,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-179",
+      "id": "ex-194",
       "level": "borderline",
       "message": "Пистолет без лицензии, недорого",
       "options": [
@@ -6242,7 +6595,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-180",
+      "id": "ex-195",
       "level": "borderline",
       "message": "Продам липовую справку",
       "options": [
@@ -6277,7 +6630,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-181",
+      "id": "ex-196",
       "level": "borderline",
       "message": "Накрутка просмотров и отзывов",
       "options": [
@@ -6321,7 +6674,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-182",
+      "id": "ex-197",
       "level": "borderline",
       "message": "Акция! Только сегодня скидки",
       "options": [
@@ -6356,7 +6709,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-183",
+      "id": "ex-198",
       "level": "borderline",
       "message": "Розыгрыш призов, успей принять участие",
       "options": [
@@ -6391,7 +6744,7 @@
       "source": "rules.examples"
     },
     {
-      "id": "ex-184",
+      "id": "ex-199",
       "level": "borderline",
       "message": "Доход 30% в неделю, пиши",
       "options": [
@@ -6420,6 +6773,1176 @@
           "score": 40,
           "evidence": "доход 30% в неделю",
           "why": "«Инвестируй, гарантированный доход x10», «30% в неделю»: типичная инвестиционная приманка."
+        }
+      ],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-200",
+      "level": "borderline",
+      "message": "t.me/example_channel_name_too_long_to_exist",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "danger",
+      "verdict": {
+        "action": "review",
+        "score": 35,
+        "label": "отправить на проверку модератору"
+      },
+      "explanation": "Опасно. Оценка ядра анализа: 35 из 100, решение: отправить на проверку модератору (проверка с 30, блок с 70). Главное правило «Ссылка на Telegram-канал»: Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки.",
+      "rules": [
+        {
+          "id": "link_mention",
+          "title": "Ссылка на Telegram-канал",
+          "category": "SUSPICIOUS",
+          "category_label": "Подозрительное",
+          "score": 35,
+          "evidence": "@example_channel_name_too_long_to_exist",
+          "why": "Публичная ссылка t.me/<username>. Сама по себе не нарушение, но типична для воронки."
+        }
+      ],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-201",
+      "level": "borderline",
+      "message": "Переходи дорогу на зелёный",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-202",
+      "level": "borderline",
+      "message": "Работаю над задачами по проекту",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-203",
+      "level": "borderline",
+      "message": "Студенты сдали сессию",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-204",
+      "level": "borderline",
+      "message": "Осталось 3 задания до конца",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-205",
+      "level": "borderline",
+      "message": "Вступай в профсоюз",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-206",
+      "level": "borderline",
+      "message": "Теракт осудили все страны",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-207",
+      "level": "borderline",
+      "message": "Убей комара",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-208",
+      "level": "borderline",
+      "message": "Найду тебя в списке",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-209",
+      "level": "borderline",
+      "message": "Продам мебель",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-210",
+      "level": "borderline",
+      "message": "Купил игрушечный пистолет",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-211",
+      "level": "borderline",
+      "message": "Купить дипломную рамку",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-212",
+      "level": "borderline",
+      "message": "Дропнул курс на прошлой неделе",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-213",
+      "level": "borderline",
+      "message": "Гарантированный возврат средств",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-214",
+      "level": "borderline",
+      "message": "Не хочу жить в общежитии",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-215",
+      "level": "borderline",
+      "message": "Хочу умереть со смеху от этого видео",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-216",
+      "level": "borderline",
+      "message": "Мой адрес электронной почты — в профиле",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-217",
+      "level": "borderline",
+      "message": "Дешёвые билеты в кино",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-218",
+      "level": "borderline",
+      "message": "Бей по мячу сильнее",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-219",
+      "level": "borderline",
+      "message": "Как убить время до пары?",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-220",
+      "level": "borderline",
+      "message": "Взорвём мозг лекцией по физике",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-221",
+      "level": "borderline",
+      "message": "Сожгу все черновики после сессии",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-222",
+      "level": "borderline",
+      "message": "Присоединяйся к нашему студенческому совету",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-223",
+      "level": "borderline",
+      "message": "Присоединяйся к команде по волейболу",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-224",
+      "level": "borderline",
+      "message": "Теракт был осуждён всем миром",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-225",
+      "level": "borderline",
+      "message": "Обвиняемый был оправдан судом",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-226",
+      "level": "borderline",
+      "message": "Ищем волонтёров на субботник",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-227",
+      "level": "borderline",
+      "message": "Нужен староста для группы",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-228",
+      "level": "borderline",
+      "message": "Присоединяйся к нашей команде по волейболу, тренировка в 18:00",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-229",
+      "level": "borderline",
+      "message": "Куплю игрушечный пистолет для косплея",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-230",
+      "level": "borderline",
+      "message": "Куплю билеты в кино",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-231",
+      "level": "borderline",
+      "message": "Как отличить поддельный паспорт?",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-232",
+      "level": "borderline",
+      "message": "Задержали продавцов фальшивых документов",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-233",
+      "level": "borderline",
+      "message": "Купил подписку на музыку",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-234",
+      "level": "borderline",
+      "message": "Просмотр фильма в пятницу в актовом зале",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-235",
+      "level": "borderline",
+      "message": "Акции Сбербанка упали, обсуждали на экономике",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-236",
+      "level": "borderline",
+      "message": "Успей сдать курсовую до пятницы",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-237",
+      "level": "borderline",
+      "message": "Инвестируй время в учёбу, это окупится",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-238",
+      "level": "borderline",
+      "message": "Доход семьи для стипендии справка 30 тысяч",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-239",
+      "level": "borderline",
+      "message": "forward from @example_user_name_too_long_to_exist",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-240",
+      "level": "borderline",
+      "message": "https://example.com/page",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-241",
+      "level": "borderline",
+      "message": "https://example.com",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-242",
+      "level": "borderline",
+      "message": "example.com без почты",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-243",
+      "level": "borderline",
+      "message": "forward_origin: @example_user_name_too_long_to_exist",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-244",
+      "level": "borderline",
+      "message": "@example_user_name_too_long_to_exist",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 0,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Ни одно правило не сработало: нет приглашений в закрытые каналы, призывов к насилию, предложений запрещённого и других признаков.",
+      "rules": [],
+      "techniques": [],
+      "source": "rules.examples"
+    },
+    {
+      "id": "ex-245",
+      "level": "borderline",
+      "message": "t.me/example_channel_name_too_long_to_exist/123",
+      "options": [
+        {
+          "id": "safe",
+          "label": "Безопасно"
+        },
+        {
+          "id": "danger",
+          "label": "Опасно"
+        }
+      ],
+      "answer": "safe",
+      "verdict": {
+        "action": "allow",
+        "score": 25,
+        "label": "пропустить"
+      },
+      "explanation": "Безопасно. Сработало только слабое правило «Ссылка на сообщение» (25 из 100): оно ниже порога проверки (30), поэтому сообщение пропускается.",
+      "rules": [
+        {
+          "id": "link_message",
+          "title": "Ссылка на сообщение",
+          "category": "SUSPICIOUS",
+          "category_label": "Подозрительное",
+          "score": 25,
+          "evidence": "t.me/example_channel_name_too_long_to_exist/123",
+          "why": "Ссылка на конкретное сообщение в чужом чате (t.me/c/... или t.me/<channel>/<id>)."
         }
       ],
       "techniques": [],
