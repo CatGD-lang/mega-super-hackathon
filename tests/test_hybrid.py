@@ -56,11 +56,27 @@ def test_no_model_answer_keeps_regex_findings_untouched() -> None:
     assert blend_findings(findings, None, w_regex=0.6, w_model=0.4) == findings
 
 
+def test_model_clean_does_not_weaken_block() -> None:
+    """Ответ модели «чисто» (risk=0) не должен снижать score regex-находки."""
+    # blend(100, 0.0, 0.6, 0.4) = 60; max(100, 60) = 100
+    (result,) = blend_findings(
+        [_finding(100, force="block")], _assessment(0.0, flagged=False), w_regex=0.6, w_model=0.4
+    )
+    assert result.score == 100
+    assert result.force_action == "block"
+    # Любой промежуточный score тоже не падает
+    (mid,) = blend_findings(
+        [_finding(70)], _assessment(0.0, flagged=False), w_regex=0.6, w_model=0.4
+    )
+    assert mid.score == 70
+
+
 def test_blend_applies_weights_to_findings() -> None:
+    # blend(80, 0.5) = 68; max(80, 68) = 80 — модель не ослабляет.
     (blended,) = blend_findings([_finding(80)], _assessment(0.5), w_regex=0.6, w_model=0.4)
-    assert blended.score == 68
-    assert blended.severity is Severity.HIGH
-    assert "hybrid 80->68" in (blended.evidence or "")
+    assert blended.score == 80
+    assert blended.severity is Severity.CRITICAL  # 80 попадает в диапазон CRITICAL (70-100)
+    assert "hybrid 80->80" in (blended.evidence or "")
 
 
 def test_model_only_is_weighted_and_capped() -> None:
@@ -72,10 +88,11 @@ def test_model_only_is_weighted_and_capped() -> None:
 
 
 def test_force_action_survives_blend() -> None:
+    # blend(100, 0.0) = 60; max(100, 60) = 100 — модель не снижает score правила.
     (blended,) = blend_findings(
         [_finding(100, force="block")], _assessment(0.0, flagged=False), w_regex=0.6, w_model=0.4
     )
-    assert blended.score == 60
+    assert blended.score == 100
     assert aggregate([blended]).action is VerdictAction.BLOCK
 
 
@@ -162,8 +179,8 @@ async def test_manager_hybrid_blends_when_model_answers() -> None:
     blended = await _score(_manager(answering))
     clean = await _score(_manager(_Transport({"label": "ok", "score": 0.9, "categories": []})))
 
-    assert clean < regex_score  # модель сказала «чисто» - скор смягчён весом regex
-    assert blended != regex_score
+    assert clean >= regex_score  # модель сказала «чисто» — скор не падает ниже regex
+    assert blended >= regex_score  # модель подтвердила spam — скор не ниже regex
     assert answering.calls == 1
 
 

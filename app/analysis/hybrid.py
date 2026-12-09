@@ -1,14 +1,13 @@
-"""Гибридный скор: score = w_regex * regex + w_model * model.
+"""Гибридный скор: score = max(regex_score, blend), где blend = w_regex * regex + w_model * model.
 
 Применяется только если модель ответила. Без ответа (сбой, breaker, пустой
 текст) находки правил возвращаются как есть: падение сервиса не ослабляет
 фильтр.
 
-Смешивание делается над находками, а не над итоговым Verdict: сервис потом
-пересчитывает вердикт через `aggregate` с порогами чата, и смешанный score
-обязан пережить эту пересборку. Агрегат берёт максимум, а смешивание
-монотонно, поэтому итог равен смеси максимума правил и оценки модели
-(бонус за несколько категорий добавляется сверху, как и раньше).
+Итоговый скор равен максимуму из исходного regex-скора и смеси весов, поэтому
+модель способна только усилить вердикт: «чистый» ответ модели не понижает
+оценку правила. Агрегат берёт максимум по всем находкам, бонус за несколько
+категорий добавляется сверху, как и раньше.
 `force_action` находок сохраняется: жёсткие правила модель не отменяет.
 """
 
@@ -57,7 +56,7 @@ def blend_findings(
 
     blended: list[Finding] = []
     for finding in findings:
-        points = blend_score(finding.score, assessment.risk, w_regex, w_model)
+        points = max(finding.score, blend_score(finding.score, assessment.risk, w_regex, w_model))
         note = f"hybrid {finding.score}->{points} model={assessment.risk:.2f}"
         blended.append(
             replace(
