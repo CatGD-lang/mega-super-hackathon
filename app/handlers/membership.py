@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 
+import aiosqlite
 from aiogram import Bot, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import ChatMemberUpdated
 
 from app.db.repositories import Repositories
+from app.services import portal
 from app.texts import ru
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,7 @@ async def on_bot_membership(
     event: ChatMemberUpdated,
     bot: Bot,
     repos: Repositories,
+    db: aiosqlite.Connection,
 ) -> None:
     if event.new_chat_member.user.id != bot.id:
         return
@@ -39,6 +42,14 @@ async def on_bot_membership(
         chat = await repos.chats.get_or_create(event.chat.id, title=event.chat.title)
         if not chat.enabled:
             await repos.chats.update(event.chat.id, enabled=True)
+        # Чат принадлежит организации того, кто добавил бота. Если организации
+        # ещё нет, запоминаем автора: create_org привяжет такие чаты задним числом.
+        adder = event.from_user
+        if adder is not None and not adder.is_bot:
+            try:
+                await portal.link_chat(db, event.chat.id, adder.id)
+            except aiosqlite.Error:
+                logger.exception("не удалось привязать чат %s к организации", event.chat.id)
         try:
             await bot.send_message(event.chat.id, ru.BOT_ADDED.format(chat_id=event.chat.id))
         except TelegramAPIError:

@@ -164,11 +164,12 @@ bot/
   trainer/                    тренажёр «факт или фейк» (тема №3)
       generate.py, app.py, leaks.py, exercises.json,
       exercises.schema.json, static/
-  web/                        read-only дашборд «Щит-Контур» над data/bot.db
+  web/                        портал «Щит-Контур»: read-write API + статика
       app.py, db_api.py, requirements.txt
-      site/                   статика демо-сайта (9 HTML, assets/css/js) без правок
+      site/                   статика демо-сайта (10 HTML, assets/css/js)
+                              + portal.html/portal.js — кабинет организаций
   scripts/                    demo_offline.py, metrics.py, gen_commands_doc.py
-  tests/                      66 файлов, 1274 теста, corpus/corpus.jsonl (155)
+  tests/                      69 файлов, 1308 тестов, corpus/corpus.jsonl (155)
   docs/                       ARCHITECTURE, RULES, COMMANDS, CLASSIFIER,
                               DEMO, BOTFATHER, KNOWN_ISSUES, REFERENCE_CHATKEEPER,
                               WEB_DASHBOARD
@@ -352,11 +353,12 @@ bot/
 
 ТЕКУЩЕЕ СОСТОЯНИЕ (проверено на 2026-12-11)
 ----------------------------------------------------------------
-- Ветка main, HEAD 8007dcd (+ web-дашборд), рабочее дерево чистое.
-- pytest: 1274 теста, все проходят (66 файлов тестов).
-- web/: read-only дашборд над data/bot.db (FastAPI + статика, /api/*
-  не пишут в БД); визуал сайта пока не переведён на API — отдельный этап.
-- ruff check: All checks passed; ruff format --check: 169 файлов.
+- Ветка main, HEAD eee80b4 (+ портал: аккаунты, организации, роли).
+- pytest: 1308 тестов, все проходят (69 файлов тестов).
+- web/: портал над data/bot.db — регистрация по Telegram ID, организации
+  (до 10 у владельца), роли/коды, org-скоупинг чтения; кабинет
+  site/portal.html. Демо-вход demo123 на старых страницах пока оставлен.
+- ruff check: All checks passed; ruff format --check: 179 файлов.
 - Локальный .venv: Python 3.14.10 (рантайм-требование: 3.10+).
 - rules.json: 41 правило, 9 категорий (в v1.0 было 28).
 - Реестр команд: 51 (docs/COMMANDS.md генерируется).
@@ -477,5 +479,17 @@ JSON-правила с импортом/экспортом, иммунитет �
   статика web/site/ без изменения визуала), docs/WEB_DASHBOARD.md,
   tests/test_web_api.py (15 тестов). Структура, «Текущее состояние»
   и счётчики тестов (1274) обновлены.
+2026-12-11 v1.3 — организации в ЛС и multi-tenant портал:
+  миграция 009_portal.sql (portal_accounts/orgs/members/roles/codes/
+  sessions + chats.org_id, chats.added_by); домен app/services/portal.py
+  (PBKDF2-пароли, лимит 10 организаций, авто-привязка чатов по тому,
+  кто добавил бота, одноразовые коды connect 5 мин / invite 7 дней,
+  роли-пресеты и кастомные, серверные сессии); ЛС-флоу бота
+  (app/handlers/portal.py: «Создать организацию», «Получить код»);
+  read-write API и org-скоупинг чтения в web/app.py + web/db_api.py;
+  кабинет web/site/portal.html + assets/js/portal.js. Тесты:
+  test_portal_service.py, test_web_auth.py, test_portal_bot.py,
+  обновлён test_handlers.py. Всего 1308 тестов. Демо-вход demo123
+  пока оставлен, визуал — следующим этапом.
 
 ================================================================

@@ -8,6 +8,16 @@
 Маршруты ``/api/*`` монтируются раньше статики и потому имеют приоритет.
 Сайт в ``web/site/`` отдаётся как есть: визуал не меняется, меняется только
 источник данных — вместо синтетики JS может читать эти эндпоинты.
+
+Два слоя API:
+
+* чтение (``/api/chats``, ``/api/dashboard`` …) — только SELECT, данные
+  ограничены активной организацией сессии;
+* портал (``/api/auth/*``, ``/api/orgs/*``) — запись в БД через
+  ``app.services.portal``: аккаунты, сессии, роли, коды подключения.
+
+Без cookie ``portal_sid`` читающие эндпоинты работают как раньше (глобальный
+обзор) — так живёт демо-сайт. С cookie данные всегда ограничены организацией.
 """
 
 from __future__ import annotations
@@ -16,13 +26,57 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
+from app.services import portal
 from web import db_api
 
 WEB_DIR = Path(__file__).resolve().parent
 SITE_DIR = WEB_DIR / "site"
+
+SESSION_COOKIE = "portal_sid"
+
+# Право, необходимое для чтения каждого эндпоинта дашборда.
+READ_PERMISSIONS = {
+    "dashboard": portal.PERM_DASHBOARD,
+    "chats": portal.PERM_CHATS,
+    "events": portal.PERM_JOURNAL,
+    "quarantine": portal.PERM_QUARANTINE,
+    "rules": portal.PERM_RULES,
+    "graph": portal.PERM_GRAPH,
+    "users": portal.PERM_USERS,
+    "punishments": portal.PERM_USERS,
+}
+
+
+class RegisterBody(BaseModel):
+    telegram_id: int
+    password: str
+
+
+class LoginBody(BaseModel):
+    telegram_id: int
+    password: str
+
+
+class OrgBody(BaseModel):
+    name: str = Field(default="", max_length=120)
+
+
+class RedeemBody(BaseModel):
+    code: str
+
+
+class RoleBody(BaseModel):
+    key: str = Field(max_length=40)
+    name: str = Field(default="", max_length=80)
+    perms: list[str] = Field(default_factory=list)
+
+
+class InviteBody(BaseModel):
+    role_key: str = Field(max_length=40)
 
 
 def create_app(db_path: Path | str | None = None) -> FastAPI:
@@ -46,76 +100,382 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         except sqlite3.Error as exc:  # схема не мигрирована / битый файл
             raise HTTPException(status_code=503, detail=f"база данных недоступна: {exc}") from exc
 
+    # --- Сессия портала ----------------------------------------------------
+
+    def session_token(request: Request) -> str | None:
+        return request.cookies.get(SESSION_COOKIE)
+
+    async def _session(conn: Any, request: Request) -> dict[str, Any] | None:
+        return await portal.resolve_session(conn, session_token(request) or "")
+
+    async def _require_session(conn: Any, request: Request) -> dict[str, Any]:
+        session = await _session(conn, request)
+        if session is None:
+            raise HTTPException(status_code=401, detail="нужен вход на сайт")
+        return session
+
+    async def _permissions(conn: Any, session: dict[str, Any]) -> list[str]:
+        org_id = session.get("active_org_id")
+        if org_id is None:
+            return []
+        return await portal.member_permissions(conn, int(org_id), session["telegram_id"])
+
+    async def _read_scope(conn: Any, request: Request, permission: str) -> tuple[int | None, bool]:
+        """Вернуть ``(org_id, scoped)`` для читающего эндпоинта.
+
+        ``scoped=False`` — гость без cookie: глобальный демо-обзор.
+        ``scoped=True`` — сессия: только активная организация; если её нет,
+        ``org_id=0`` даёт пустые наборы (ни одного привязанного чата).
+        """
+        session = await _session(conn, request)
+        if session is None:
+            return None, False
+        org_id = session.get("active_org_id")
+        if org_id is None:
+            # Аккаунт без организации: пустые данные вместо ошибки —
+            # сайт покажет «ещё не привязано ни одного чата».
+            return 0, True
+        perms = await _permissions(conn, session)
+        if permission not in perms:
+            raise HTTPException(status_code=403, detail="недостаточно прав")
+        return int(org_id), True
+
+    async def _me_payload(conn: Any, session: dict[str, Any]) -> dict[str, Any]:
+        telegram_id = int(session["telegram_id"])
+        orgs = await portal.list_orgs(conn, telegram_id)
+        active_org_id = session.get("active_org_id")
+        if active_org_id is not None and not any(org["id"] == int(active_org_id) for org in orgs):
+            active_org_id = None
+        role_key = None
+        permissions: list[str] = []
+        if active_org_id is not None:
+            role_key = await portal.get_membership(conn, int(active_org_id), telegram_id)
+            permissions = await portal.member_permissions(conn, int(active_org_id), telegram_id)
+        return {
+            "authenticated": True,
+            "telegram_id": telegram_id,
+            "orgs": orgs,
+            "active_org_id": active_org_id,
+            "role_key": role_key,
+            "permissions": permissions,
+        }
+
+    # --- Здоровье ----------------------------------------------------------
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         data = await _fetch(db_api.get_health)
         return {**data, "database": str(resolved)}
 
-    @app.get("/api/chats")
-    async def chats() -> dict[str, Any]:
-        items = await _fetch(db_api.list_chats)
+    # --- Аккаунт и сессии --------------------------------------------------
+
+    @app.post("/api/auth/register")
+    async def register(body: RegisterBody, response: Response) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            try:
+                await portal.register_account(conn, body.telegram_id, body.password)
+                orgs = await portal.list_orgs(conn, body.telegram_id)
+                token = await portal.create_session(
+                    conn,
+                    body.telegram_id,
+                    active_org_id=orgs[-1]["id"] if orgs else None,
+                )
+            except portal.PortalError as exc:
+                status = 409 if exc.code == "account_exists" else 400
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=portal.SESSION_TTL,
+            httponly=True,
+            samesite="lax",
+        )
+        return {"authenticated": True, "telegram_id": body.telegram_id}
+
+    @app.post("/api/auth/login")
+    async def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            try:
+                telegram_id = await portal.authenticate(conn, body.telegram_id, body.password)
+            except portal.PortalError as exc:
+                raise HTTPException(status_code=401, detail=str(exc)) from exc
+            old = session_token(request)
+            if old:
+                await portal.destroy_session(conn, old)
+            orgs = await portal.list_orgs(conn, telegram_id)
+            token = await portal.create_session(
+                conn, telegram_id, active_org_id=orgs[-1]["id"] if orgs else None
+            )
+            session = await portal.resolve_session(conn, token)
+            assert session is not None
+            payload = await _me_payload(conn, session)
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=portal.SESSION_TTL,
+            httponly=True,
+            samesite="lax",
+        )
+        return payload
+
+    @app.post("/api/auth/logout")
+    async def logout(request: Request, response: Response) -> dict[str, Any]:
+        token = session_token(request)
+        if token:
+            async with db_api.open_db_rw(resolved) as conn:
+                await portal.destroy_session(conn, token)
+        response.delete_cookie(SESSION_COOKIE)
+        return {"authenticated": False}
+
+    @app.get("/api/auth/me")
+    async def me(request: Request) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _session(conn, request)
+            if session is None:
+                return {"authenticated": False, "telegram_id": None, "orgs": []}
+            return await _me_payload(conn, session)
+
+    @app.post("/api/auth/redeem")
+    async def redeem(body: RedeemBody, request: Request) -> dict[str, Any]:
+        """Погасить код подключения или приглашения и войти в организацию."""
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _require_session(conn, request)
+            try:
+                result = await portal.redeem_code(conn, body.code, session["telegram_id"])
+            except portal.PortalError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            await portal.select_org(
+                conn,
+                session["token"],
+                int(result["org"]["id"]),
+                session["telegram_id"],
+            )
+            session = await portal.resolve_session(conn, session["token"])
+            assert session is not None
+            return {**await _me_payload(conn, session), "redeemed": result}
+
+    # --- Организации, роли, участники --------------------------------------
+
+    @app.get("/api/orgs")
+    async def orgs(request: Request) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _require_session(conn, request)
+            items = await portal.list_orgs(conn, session["telegram_id"])
         return {"total": len(items), "items": items}
 
+    @app.post("/api/orgs")
+    async def create_org(body: OrgBody, request: Request) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _require_session(conn, request)
+            try:
+                org = await portal.create_org(conn, session["telegram_id"], body.name)
+            except portal.PortalError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            await portal.select_org(conn, session["token"], int(org["id"]), session["telegram_id"])
+        return {**org, "active": True}
+
+    @app.post("/api/orgs/{org_id}/select")
+    async def select_org(org_id: int, request: Request) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _require_session(conn, request)
+            try:
+                await portal.select_org(conn, session["token"], org_id, session["telegram_id"])
+            except portal.PortalError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            session = await portal.resolve_session(conn, session["token"])
+            assert session is not None
+            return await _me_payload(conn, session)
+
+    async def _require_member(conn: Any, request: Request, org_id: int) -> dict[str, Any]:
+        session = await _require_session(conn, request)
+        if await portal.get_membership(conn, org_id, session["telegram_id"]) is None:
+            raise HTTPException(status_code=403, detail="нет доступа к организации")
+        return session
+
+    @app.get("/api/orgs/{org_id}/members")
+    async def members(org_id: int, request: Request) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _require_member(conn, request, org_id)
+            try:
+                await portal.ensure_permission(
+                    conn, org_id, session["telegram_id"], portal.PERM_MEMBERS
+                )
+            except portal.PortalError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            items = await portal.members(conn, org_id)
+        return {"total": len(items), "items": items}
+
+    @app.get("/api/orgs/{org_id}/roles")
+    async def roles(org_id: int, request: Request) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            await _require_member(conn, request, org_id)
+            items = await portal.list_roles(conn, org_id)
+            presets = [
+                {"key": key, "name": portal.PRESETS[key]["name"]} for key in portal.PRESET_ORDER
+            ]
+        return {
+            "total": len(items),
+            "items": items,
+            "permissions": list(portal.ALL_PERMS),
+            "presets": presets,
+        }
+
+    @app.post("/api/orgs/{org_id}/roles")
+    async def create_role(org_id: int, body: RoleBody, request: Request) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _require_member(conn, request, org_id)
+            try:
+                role = await portal.create_role(
+                    conn,
+                    org_id,
+                    session["telegram_id"],
+                    body.key,
+                    body.name,
+                    body.perms,
+                )
+            except portal.PortalError as exc:
+                status = 403 if exc.code == "forbidden" else 400
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return role
+
+    @app.post("/api/orgs/{org_id}/invite-codes")
+    async def invite_code(org_id: int, body: InviteBody, request: Request) -> dict[str, Any]:
+        """Код входа в эту организацию с выбранной ролью (для человека с аккаунтом)."""
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _require_member(conn, request, org_id)
+            try:
+                code = await portal.create_invite_code(
+                    conn, org_id, session["telegram_id"], body.role_key
+                )
+            except portal.PortalError as exc:
+                status = 403 if exc.code == "forbidden" else 400
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return code
+
+    @app.get("/api/orgs/{org_id}/chats")
+    async def org_chats(org_id: int, request: Request) -> dict[str, Any]:
+        async with db_api.open_db_rw(resolved) as conn:
+            await _require_member(conn, request, org_id)
+        items = await _fetch(lambda conn: db_api.list_chats(conn, org_id=org_id))
+        return {"total": len(items), "items": items}
+
+    # --- Чтение для дашборда (org-скоупинг по сессии) ----------------------
+
+    @app.get("/api/chats")
+    async def chats(request: Request) -> dict[str, Any]:
+        async def call(conn: Any) -> dict[str, Any]:
+            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["chats"])
+            items = await db_api.list_chats(conn, org_id=org_id if scoped else None)
+            return {"total": len(items), "items": items}
+
+        return await _fetch(call)
+
     @app.get("/api/chats/{chat_id}")
-    async def chat_detail(chat_id: int) -> dict[str, Any]:
-        chat = await _fetch(lambda conn: db_api.get_chat(conn, chat_id))
-        if chat is None:
-            raise HTTPException(status_code=404, detail="чат не найден")
-        return chat
+    async def chat_detail(chat_id: int, request: Request) -> dict[str, Any]:
+        async def call(conn: Any) -> dict[str, Any]:
+            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["chats"])
+            chat = await db_api.get_chat(conn, chat_id, org_id=org_id if scoped else None)
+            if chat is None:
+                raise HTTPException(status_code=404, detail="чат не найден")
+            return chat
+
+        return await _fetch(call)
 
     @app.get("/api/events")
     async def events(
+        request: Request,
         chat_id: int | None = None,
         verdict: str | None = Query(default=None, pattern="^(allow|review|block)$"),
         rule_id: str | None = None,
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        return await _fetch(
-            lambda conn: db_api.list_events(
+        async def call(conn: Any) -> dict[str, Any]:
+            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["events"])
+            return await db_api.list_events(
                 conn,
                 chat_id=chat_id,
                 verdict=verdict,
                 rule_id=rule_id,
                 limit=limit,
                 offset=offset,
+                org_id=org_id if scoped else None,
             )
-        )
+
+        return await _fetch(call)
 
     @app.get("/api/quarantine")
-    async def quarantine(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
-        return await _fetch(lambda conn: db_api.list_quarantine(conn, limit=limit))
+    async def quarantine(request: Request, limit: int = Query(default=100, ge=1, le=500)):
+        async def call(conn: Any) -> dict[str, Any]:
+            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["quarantine"])
+            return await db_api.list_quarantine(
+                conn, limit=limit, org_id=org_id if scoped else None
+            )
+
+        return await _fetch(call)
 
     @app.get("/api/dashboard")
-    async def dashboard(days: int = Query(default=14, ge=1, le=90)) -> dict[str, Any]:
-        return await _fetch(lambda conn: db_api.dashboard_stats(conn, days=days))
+    async def dashboard(request: Request, days: int = Query(default=14, ge=1, le=90)):
+        async def call(conn: Any) -> dict[str, Any]:
+            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["dashboard"])
+            data = await db_api.dashboard_stats(conn, days=days, org_id=org_id if scoped else None)
+            data["scoped"] = scoped
+            return data
+
+        return await _fetch(call)
 
     @app.get("/api/rules")
-    async def rules(chat_id: int | None = None) -> dict[str, Any]:
-        return await _fetch(lambda conn: db_api.list_rules(conn, chat_id=chat_id))
+    async def rules(request: Request, chat_id: int | None = None) -> dict[str, Any]:
+        async def call(conn: Any) -> dict[str, Any]:
+            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["rules"])
+            return await db_api.list_rules(conn, chat_id=chat_id, org_id=org_id if scoped else None)
+
+        return await _fetch(call)
 
     @app.get("/api/graph")
     async def graph(
+        request: Request,
         chat_id: int | None = None,
         limit: int = Query(default=60, ge=1, le=500),
     ) -> dict[str, Any]:
-        return await _fetch(lambda conn: db_api.link_graph(conn, chat_id=chat_id, limit=limit))
+        async def call(conn: Any) -> dict[str, Any]:
+            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["graph"])
+            return await db_api.link_graph(
+                conn,
+                chat_id=chat_id,
+                limit=limit,
+                org_id=org_id if scoped else None,
+            )
+
+        return await _fetch(call)
 
     @app.get("/api/users")
     async def users(
+        request: Request,
         chat_id: int | None = None,
         limit: int = Query(default=200, ge=1, le=1000),
     ) -> dict[str, Any]:
-        return await _fetch(lambda conn: db_api.list_users(conn, chat_id=chat_id, limit=limit))
+        async def call(conn: Any) -> dict[str, Any]:
+            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["users"])
+            return await db_api.list_users(
+                conn, chat_id=chat_id, limit=limit, org_id=org_id if scoped else None
+            )
+
+        return await _fetch(call)
 
     @app.get("/api/punishments")
     async def punishments(
+        request: Request,
         chat_id: int | None = None,
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any]:
-        return await _fetch(
-            lambda conn: db_api.list_punishments(conn, chat_id=chat_id, limit=limit)
-        )
+        async def call(conn: Any) -> dict[str, Any]:
+            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["punishments"])
+            return await db_api.list_punishments(
+                conn, chat_id=chat_id, limit=limit, org_id=org_id if scoped else None
+            )
+
+        return await _fetch(call)
 
     # Статику монтируем последней: маршруты /api/* имеют приоритет.
     app.mount("/", StaticFiles(directory=SITE_DIR, html=True), name="site")

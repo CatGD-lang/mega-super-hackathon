@@ -20,6 +20,7 @@ from app.analysis.rules import load_ruleset
 from app.commands import Access, bind_commands, get_spec, handler, render_help
 from app.db.repositories import Repositories
 from app.filters.roles import ensure_allowed
+from app.handlers import portal as portal_flow
 
 # Импорт регистрирует хендлеры в реестре: extras (стоп-слова, иммунитет, журнал,
 # правила, /me), manual (ручная модерация), pins (закрепы и настройки варнов).
@@ -31,7 +32,16 @@ from app.texts import ru
 
 # Модули с @handler(...) подключаются автоматически: достаточно положить файл в app/handlers.
 _NOT_COMMAND_MODULES = frozenset(
-    {"commands", "admin", "errors", "membership", "members", "moderation", "__init__"}
+    {
+        "commands",
+        "admin",
+        "errors",
+        "membership",
+        "members",
+        "moderation",
+        "portal",
+        "__init__",
+    }
 )
 for _module in pkgutil.iter_modules(_handlers_pkg.__path__):
     if _module.name in _NOT_COMMAND_MODULES:
@@ -66,6 +76,15 @@ async def _allowed(message: Message, bot: Bot, name: str, access: Access | None)
 
 @handler("start")
 async def cmd_start(message: Message) -> None:
+    if message.chat.type == "private":
+        user_id = message.from_user.id if message.from_user else "—"
+        await message.answer(
+            ru.PORTAL_START.format(
+                version=__version__, user_id=user_id, site_url=portal_flow.site_url()
+            ),
+            reply_markup=portal_flow.start_keyboard(),
+        )
+        return
     await message.answer(ru.START.format(version=__version__))
 
 

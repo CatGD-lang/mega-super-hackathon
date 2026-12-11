@@ -90,12 +90,46 @@ def _now(now: int | None = None) -> int:
     return int(time.time()) if now is None else int(now)
 
 
+@asynccontextmanager
+async def open_db_rw(db_path: Path | str) -> AsyncIterator[aiosqlite.Connection]:
+    """Записываемое соединение для портала: аккаунты, сессии, коды, организации.
+
+    WAL + ``busy_timeout``: бот и сайт пишут в одну БД, но короткими
+    транзакциями, поэтому блокировки редки и разрешаются ожиданием.
+    """
+    conn = await aiosqlite.connect(Path(db_path))
+    conn.row_factory = aiosqlite.Row
+    await conn.execute("PRAGMA journal_mode = WAL")
+    await conn.execute("PRAGMA busy_timeout = 5000")
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
 def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(int(value), high))
 
 
 def _rows(rows: list[aiosqlite.Row]) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
+
+
+async def _org_chat_ids(conn: aiosqlite.Connection, org_id: int | None) -> list[int]:
+    if org_id is None:
+        return []
+    async with conn.execute("SELECT chat_id FROM chats WHERE org_id = ?", (org_id,)) as cur:
+        return [int(row["chat_id"]) for row in await cur.fetchall()]
+
+
+def _org_filter(column: str, org_id: int | None, chat_ids: list[int]) -> tuple[str, list[Any]]:
+    """``AND column IN (...)`` для организации; пусто — фильтра нет, ``AND 0`` — нет чатов."""
+    if org_id is None:
+        return "", []
+    if not chat_ids:
+        return " AND 0", []
+    placeholders = ", ".join("?" for _ in chat_ids)
+    return f" AND {column} IN ({placeholders})", list(chat_ids)
 
 
 async def get_health(conn: aiosqlite.Connection) -> dict[str, Any]:
@@ -109,11 +143,14 @@ async def get_health(conn: aiosqlite.Connection) -> dict[str, Any]:
     return {"status": "ok", "generated_at": _now(), "tables": tables}
 
 
-async def list_chats(conn: aiosqlite.Connection, *, now: int | None = None) -> list[dict[str, Any]]:
+async def list_chats(
+    conn: aiosqlite.Connection, *, now: int | None = None, org_id: int | None = None
+) -> list[dict[str, Any]]:
     """Все чаты с настройками и сводными счётчиками (здоровье/интеграции)."""
     timestamp = _now(now)
+    where = "WHERE c.org_id = ?" if org_id is not None else ""
     cur = await conn.execute(
-        """
+        f"""
         SELECT c.*,
           (SELECT COUNT(*) FROM events e WHERE e.chat_id = c.chat_id) AS events_total,
           (SELECT COUNT(*) FROM events e WHERE e.chat_id = c.chat_id
@@ -129,9 +166,10 @@ async def list_chats(conn: aiosqlite.Connection, *, now: int | None = None) -> l
           (SELECT COUNT(*) FROM staff s WHERE s.chat_id = c.chat_id) AS staff_count,
           (SELECT COUNT(*) FROM seen_users u WHERE u.chat_id = c.chat_id) AS members_seen
         FROM chats c
+        {where}
         ORDER BY c.chat_id
         """,
-        (timestamp, timestamp),
+        (timestamp, timestamp, *((org_id,) if org_id is not None else ())),
     )
     rows = await cur.fetchall()
     await cur.close()
@@ -146,9 +184,15 @@ async def get_chat(
     chat_id: int,
     *,
     now: int | None = None,  # noqa: ARG001
+    org_id: int | None = None,
 ) -> dict[str, Any] | None:
-    """Один чат с фильтрами и правилами чата."""
-    cur = await conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))
+    """Один чат с фильтрами и правилами чата; при ``org_id`` — только из неё."""
+    if org_id is not None:
+        cur = await conn.execute(
+            "SELECT * FROM chats WHERE chat_id = ? AND org_id = ?", (chat_id, org_id)
+        )
+    else:
+        cur = await conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))
     row = await cur.fetchone()
     await cur.close()
     if row is None:
@@ -208,10 +252,14 @@ async def list_events(
     rule_id: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    org_id: int | None = None,
 ) -> dict[str, Any]:
     """Журнал инцидентов с фильтрами и пагинацией (join на текст инцидента)."""
     where: list[str] = []
     params: list[Any] = []
+    if org_id is not None:
+        where.append("e.chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
+        params.append(org_id)
     if chat_id is not None:
         where.append("e.chat_id = ?")
         params.append(chat_id)
@@ -243,18 +291,21 @@ async def list_events(
     return {"total": int(total_row["n"]) if total_row else 0, "items": items}
 
 
-async def list_quarantine(conn: aiosqlite.Connection, *, limit: int = 100) -> dict[str, Any]:
+async def list_quarantine(
+    conn: aiosqlite.Connection, *, limit: int = 100, org_id: int | None = None
+) -> dict[str, Any]:
     """Очередь ручной проверки: review-события, ещё не закрытые модератором."""
+    org_clause, org_params = _org_filter("e.chat_id", org_id, await _org_chat_ids(conn, org_id))
     cur = await conn.execute(
-        """
+        f"""
         SELECT e.*, t.text AS incident_text
         FROM events e
         LEFT JOIN incident_texts t ON t.event_id = e.id
-        WHERE e.verdict = 'review' AND e.action NOT LIKE 'manual:%'
+        WHERE e.verdict = 'review' AND e.action NOT LIKE 'manual:%'{org_clause}
         ORDER BY e.created_at DESC, e.id DESC
         LIMIT ?
         """,
-        (_clamp(limit, 1, 500),),
+        (*org_params, _clamp(limit, 1, 500)),
     )
     items = [_event_row(row) for row in await cur.fetchall()]
     await cur.close()
@@ -266,8 +317,13 @@ async def dashboard_stats(
     *,
     days: int = 14,
     now: int | None = None,
+    org_id: int | None = None,
 ) -> dict[str, Any]:
-    """Агрегаты для страницы «Обзор»: KPI, поток по дням, вердикты, категории."""
+    """Агрегаты для страницы «Обзор»: KPI, поток по дням, вердикты, категории.
+
+    При ``org_id`` учитываются только чаты организации; новый аккаунт без
+    привязанных чатов получает нули и пустой список чатов.
+    """
     timestamp = _now(now)
     days = _clamp(days, 1, 90)
     start = timestamp - days * 86400
@@ -278,62 +334,49 @@ async def dashboard_stats(
         await cur.close()
         return rows
 
-    counters = (
-        await one(
-            """
-        SELECT
-          (SELECT COUNT(*) FROM events) AS events_total,
-          (SELECT COUNT(*) FROM chats) AS chats_total,
-          (SELECT COUNT(*) FROM chats WHERE enabled = 1) AS chats_enabled,
-          (SELECT COUNT(*) FROM events WHERE verdict = 'block') AS block_total,
-          (SELECT COUNT(*) FROM events WHERE verdict = 'review') AS review_total,
-          (SELECT COUNT(*) FROM events WHERE verdict = 'allow') AS allow_total,
-          (SELECT COUNT(*) FROM warnings WHERE revoked_at IS NULL
-             AND (expires_at IS NULL OR expires_at > ?)) AS warnings_active,
-          (SELECT COUNT(*) FROM punishments WHERE revoked_at IS NULL
-             AND kind IN ('mute', 'ban')
-             AND (until IS NULL OR until > ?)) AS punishments_active,
-          (SELECT COUNT(*) FROM seen_users) AS members_seen
-        """,
-            (timestamp, timestamp),
-        )
-    )[0]
+    chats = await list_chats(conn, now=timestamp, org_id=org_id)
+    chat_ids = [int(chat["chat_id"]) for chat in chats]
+    org_clause, org_params = _org_filter("chat_id", org_id, chat_ids)
 
-    # Поток по дням: количество событий в каждый день окна.
-    daily_rows = await one(
-        """
-        SELECT CAST(created_at / 86400 AS INTEGER) AS day,
-               COUNT(*) AS total,
-               SUM(CASE WHEN verdict = 'block' THEN 1 ELSE 0 END) AS blocks,
-               SUM(CASE WHEN verdict = 'review' THEN 1 ELSE 0 END) AS reviews
-        FROM events WHERE created_at >= ?
-        GROUP BY day ORDER BY day
-        """,
-        (start,),
+    event_rows = await one(
+        f"SELECT verdict, created_at, findings_json FROM events WHERE 1=1{org_clause}",
+        tuple(org_params),
     )
-    buckets = {int(row["day"]): row for row in daily_rows}
+    verdicts: Counter[str] = Counter()
+    daily_buckets: dict[int, dict[str, int]] = {}
+    for row in event_rows:
+        verdict = str(row["verdict"])
+        verdicts[verdict] += 1
+        day = int(row["created_at"]) // 86400
+        bucket = daily_buckets.setdefault(day, {"total": 0, "blocks": 0, "reviews": 0})
+        bucket["total"] += 1
+        if verdict == "block":
+            bucket["blocks"] += 1
+        elif verdict == "review":
+            bucket["reviews"] += 1
+
     first_day = start // 86400
     today_day = timestamp // 86400
     daily = []
     for day in range(first_day, today_day + 1):
-        bucket = buckets.get(day)
+        bucket = daily_buckets.get(day, {})
         date = dt.datetime.fromtimestamp(day * 86400).strftime("%d.%m")
         daily.append(
             {
                 "day": day,
                 "date": date,
-                "total": int(bucket["total"]) if bucket else 0,
-                "blocks": int(bucket["blocks"] or 0) if bucket else 0,
-                "reviews": int(bucket["reviews"] or 0) if bucket else 0,
+                "total": int(bucket.get("total", 0)),
+                "blocks": int(bucket.get("blocks", 0)),
+                "reviews": int(bucket.get("reviews", 0)),
             }
         )
 
-    # Категории нарушений за 7 дней: считаем по findings_json всех событий.
-    week_rows = await one(
-        "SELECT findings_json FROM events WHERE created_at >= ?", (timestamp - 7 * 86400,)
-    )
+    # Категории нарушений за 7 дней: считаем по findings_json всех событий окна.
+    week_start = timestamp - 7 * 86400
     category_counter: Counter[str] = Counter()
-    for row in week_rows:
+    for row in event_rows:
+        if int(row["created_at"]) < week_start:
+            continue
         for finding in _parse_findings(row["findings_json"]):
             category = finding.get("category")
             if category:
@@ -350,25 +393,53 @@ async def dashboard_stats(
             }
         )
 
-    chats = await list_chats(conn, now=timestamp)
+    warnings_active = int(
+        (
+            await one(
+                "SELECT COUNT(*) AS n FROM warnings WHERE revoked_at IS NULL "
+                f"AND (expires_at IS NULL OR expires_at > ?){org_clause}",
+                (timestamp, *org_params),
+            )
+        )[0]["n"]
+    )
+    punishments_active = int(
+        (
+            await one(
+                "SELECT COUNT(*) AS n FROM punishments WHERE revoked_at IS NULL "
+                f"AND kind IN ('mute', 'ban') AND (until IS NULL OR until > ?){org_clause}",
+                (timestamp, *org_params),
+            )
+        )[0]["n"]
+    )
+    members_seen = int(
+        (
+            await one(
+                f"SELECT COUNT(*) AS n FROM seen_users WHERE 1=1{org_clause}",
+                tuple(org_params),
+            )
+        )[0]["n"]
+    )
+
     return {
         "generated_at": timestamp,
         "days": days,
+        "org_id": org_id,
         "kpis": {
-            "events_total": int(counters["events_total"]),
-            "chats_total": int(counters["chats_total"]),
-            "chats_enabled": int(counters["chats_enabled"]),
-            "block_total": int(counters["block_total"]),
-            "review_total": int(counters["review_total"]),
-            "allow_total": int(counters["allow_total"]),
-            "warnings_active": int(counters["warnings_active"]),
-            "punishments_active": int(counters["punishments_active"]),
-            "members_seen": int(counters["members_seen"]),
+            "events_total": sum(verdicts.values()),
+            "chats_total": len(chats),
+            "chats_linked": len(chats),
+            "chats_enabled": sum(1 for chat in chats if chat["enabled"]),
+            "block_total": verdicts.get("block", 0),
+            "review_total": verdicts.get("review", 0),
+            "allow_total": verdicts.get("allow", 0),
+            "warnings_active": warnings_active,
+            "punishments_active": punishments_active,
+            "members_seen": members_seen,
         },
         "verdicts": {
-            "allow": int(counters["allow_total"]),
-            "review": int(counters["review_total"]),
-            "block": int(counters["block_total"]),
+            "allow": verdicts.get("allow", 0),
+            "review": verdicts.get("review", 0),
+            "block": verdicts.get("block", 0),
         },
         "daily": daily,
         "categories": categories,
@@ -389,8 +460,13 @@ async def dashboard_stats(
     }
 
 
-async def list_rules(conn: aiosqlite.Connection, *, chat_id: int | None = None) -> dict[str, Any]:
+async def list_rules(
+    conn: aiosqlite.Connection, *, chat_id: int | None = None, org_id: int | None = None
+) -> dict[str, Any]:
     """Правила: фильтры чата (если задан) + топ сработавших правил по событиям."""
+    if org_id is not None and chat_id is not None:
+        if chat_id not in await _org_chat_ids(conn, org_id):
+            chat_id = None  # чужой чат: показываем только общую статистику организации
     filters: list[dict[str, Any]] = []
     if chat_id is not None:
         cur = await conn.execute(
@@ -405,12 +481,14 @@ async def list_rules(conn: aiosqlite.Connection, *, chat_id: int | None = None) 
             filters.append(item)
         await cur.close()
 
+    org_clause, org_params = _org_filter("e.chat_id", org_id, await _org_chat_ids(conn, org_id))
     cur = await conn.execute(
-        """
-        SELECT rule_id, COUNT(*) AS hits FROM events
-        WHERE rule_id IS NOT NULL
+        f"""
+        SELECT rule_id, COUNT(*) AS hits FROM events e
+        WHERE rule_id IS NOT NULL{org_clause}
         GROUP BY rule_id ORDER BY hits DESC, rule_id LIMIT 40
-        """
+        """,
+        tuple(org_params),
     )
     top_rules = [
         {"rule_id": row["rule_id"], "hits": int(row["hits"])} for row in await cur.fetchall()
@@ -447,7 +525,11 @@ async def list_rules(conn: aiosqlite.Connection, *, chat_id: int | None = None) 
 
 
 async def link_graph(
-    conn: aiosqlite.Connection, *, chat_id: int | None = None, limit: int = 60
+    conn: aiosqlite.Connection,
+    *,
+    chat_id: int | None = None,
+    limit: int = 60,
+    org_id: int | None = None,
 ) -> dict[str, Any]:
     """Граф связей «правило -> категория -> событие».
 
@@ -456,12 +538,16 @@ async def link_graph(
     альтернатива синтетическому графу мошенников в демо-сайте.
     """
     params: list[Any] = []
-    where = ""
+    where: list[str] = []
+    if org_id is not None:
+        where.append("chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
+        params.append(org_id)
     if chat_id is not None:
-        where = "WHERE chat_id = ?"
+        where.append("chat_id = ?")
         params.append(chat_id)
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
     cur = await conn.execute(
-        f"SELECT id, findings_json, verdict FROM events {where} ORDER BY id DESC LIMIT ?",
+        f"SELECT id, findings_json, verdict FROM events {clause} ORDER BY id DESC LIMIT ?",
         (*params, _clamp(limit, 1, 500)),
     )
     rows = await cur.fetchall()
@@ -501,14 +587,22 @@ async def link_graph(
 
 
 async def list_users(
-    conn: aiosqlite.Connection, *, chat_id: int | None = None, limit: int = 200
+    conn: aiosqlite.Connection,
+    *,
+    chat_id: int | None = None,
+    limit: int = 200,
+    org_id: int | None = None,
 ) -> dict[str, Any]:
     """Участники (seen_users) + активные наказания и роль в штате."""
-    where = ""
+    where_parts: list[str] = []
     params: list[Any] = []
+    if org_id is not None:
+        where_parts.append("u.chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
+        params.append(org_id)
     if chat_id is not None:
-        where = "WHERE u.chat_id = ?"
+        where_parts.append("u.chat_id = ?")
         params.append(chat_id)
+    where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
     timestamp = _now()
     cur = await conn.execute(
         f"""
@@ -536,14 +630,22 @@ async def list_users(
 
 
 async def list_punishments(
-    conn: aiosqlite.Connection, *, chat_id: int | None = None, limit: int = 100
+    conn: aiosqlite.Connection,
+    *,
+    chat_id: int | None = None,
+    limit: int = 100,
+    org_id: int | None = None,
 ) -> dict[str, Any]:
     """Реестр наказаний (авто и ручных), сначала новые."""
-    where = ""
+    where_parts: list[str] = []
     params: list[Any] = []
+    if org_id is not None:
+        where_parts.append("chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
+        params.append(org_id)
     if chat_id is not None:
-        where = "WHERE chat_id = ?"
+        where_parts.append("chat_id = ?")
         params.append(chat_id)
+    where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
     cur = await conn.execute(
         f"SELECT * FROM punishments {where} ORDER BY created_at DESC, id DESC LIMIT ?",
         (*params, _clamp(limit, 1, 500)),

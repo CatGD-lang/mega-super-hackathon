@@ -28,7 +28,7 @@ from app.utils.settings import Settings
 # Одно уведомление на пару (чат, автор) не чаще раза в 30 секунд.
 NOTIFY_COOLDOWN_SECONDS = 30
 # Необязательные модули с собственным роутером (подключаются, если файл существует).
-EXTRA_ROUTER_MODULES = ("lockdown", "queue")
+EXTRA_ROUTER_MODULES = ("portal", "lockdown", "queue")
 
 
 @dataclass(slots=True)

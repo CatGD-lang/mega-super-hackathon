@@ -1,0 +1,195 @@
+"""Домен портала: аккаунты, организации, роли, коды и сессии.
+
+Тесты работают напрямую с ``app.services.portal`` на временной БД: тот же
+код используют бот (ЛС) и HTTP-API сайта, поэтому проверяем правила здесь.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from app.db.repositories import Repositories
+from app.services import portal
+
+OWNER = 101
+MEMBER = 202
+
+
+async def test_password_hash_and_strength() -> None:
+    stored = portal.hash_password("secret123")
+    assert stored.startswith("pbkdf2_sha256$")
+    assert portal.verify_password("secret123", stored)
+    assert not portal.verify_password("secret124", stored)
+    assert not portal.verify_password("secret123", "broken")
+
+    for weak in ("short1", "onlyletters", "12345678"):
+        with pytest.raises(portal.PortalError) as error:
+            portal.check_password_strength(weak)
+        assert error.value.code == "weak_password"
+    portal.check_password_strength("letters1")
+
+
+async def test_register_login_and_duplicates(db) -> None:
+    await portal.register_account(db, OWNER, "secret123")
+    assert await portal.authenticate(db, OWNER, "secret123") == OWNER
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.register_account(db, OWNER, "secret123")
+    assert error.value.code == "account_exists"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.authenticate(db, OWNER, "wrong123")
+    assert error.value.code == "bad_credentials"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.register_account(db, 0, "secret123")
+    assert error.value.code == "bad_telegram_id"
+
+
+async def test_create_org_adds_owner_and_limits(db) -> None:
+    first = await portal.create_org(db, OWNER)
+    assert first["name"] == "Организация 1"
+    assert await portal.get_membership(db, first["id"], OWNER) == "owner"
+
+    for _ in range(portal.MAX_ORGS_PER_OWNER - 1):
+        await portal.create_org(db, OWNER)
+    with pytest.raises(portal.PortalError) as error:
+        await portal.create_org(db, OWNER)
+    assert error.value.code == "org_limit"
+
+    listed = await portal.list_orgs(db, OWNER)
+    assert len(listed) == portal.MAX_ORGS_PER_OWNER
+    assert all(org["is_owner"] for org in listed)
+    assert await portal.list_orgs(db, MEMBER) == []
+
+
+async def test_chat_links_to_owner_org_created_later(db) -> None:
+    """Бот добавили раньше организации: чат привяжется при создании."""
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(-1001)
+    assert await portal.link_chat(db, -1001, OWNER) is None
+    org = await portal.create_org(db, OWNER)
+    row = await (await db.execute("SELECT org_id FROM chats WHERE chat_id = -1001")).fetchone()
+    assert row["org_id"] == org["id"]
+    assert (await portal.list_orgs(db, OWNER))[0]["chats_total"] == 1
+
+    # Второй чат привязывается сразу к уже существующей организации.
+    await repos.chats.get_or_create(-1002)
+    assert await portal.link_chat(db, -1002, OWNER) == org["id"]
+
+
+async def test_chat_links_to_newest_org(db) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(-1001)
+    await portal.create_org(db, OWNER)
+    newest = await portal.create_org(db, OWNER)
+    assert await portal.link_chat(db, -1001, OWNER) == newest["id"]
+
+
+async def test_connect_code_is_one_time_and_owner_only(db) -> None:
+    org = await portal.create_org(db, OWNER)
+    await portal.register_account(db, MEMBER, "secret123")
+
+    with pytest.raises(portal.PortalError):
+        await portal.create_connect_code(db, org["id"], MEMBER)
+
+    issued = await portal.create_connect_code(db, org["id"], OWNER, now=1000)
+    assert issued["expires_at"] == 1000 + portal.CONNECT_CODE_TTL
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.redeem_code(db, issued["code"], MEMBER, now=1100)
+    assert error.value.code == "code_invalid"  # код выдан другому
+
+    result = await portal.redeem_code(db, issued["code"], OWNER, now=1200)
+    assert result["org"]["id"] == org["id"]
+    assert result["role_key"] == "owner"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.redeem_code(db, issued["code"], OWNER, now=1300)
+    assert error.value.code == "code_used"
+
+
+async def test_code_expires_after_five_minutes(db) -> None:
+    org = await portal.create_org(db, OWNER)
+    issued = await portal.create_connect_code(db, org["id"], OWNER, now=1000)
+    with pytest.raises(portal.PortalError) as error:
+        await portal.redeem_code(db, issued["code"], OWNER, now=1000 + portal.CONNECT_CODE_TTL)
+    assert error.value.code == "code_expired"
+
+
+async def test_invite_code_grants_role_permissions(db) -> None:
+    org = await portal.create_org(db, OWNER)
+    await portal.register_account(db, MEMBER, "secret123")
+
+    issued = await portal.create_invite_code(db, org["id"], OWNER, "viewer")
+    result = await portal.redeem_code(db, issued["code"], MEMBER)
+    assert result["role_key"] == "viewer"
+    assert await portal.get_membership(db, org["id"], MEMBER) == "viewer"
+
+    perms = await portal.member_permissions(db, org["id"], MEMBER)
+    assert perms == list(portal.PRESETS["viewer"]["perms"])
+    with pytest.raises(portal.PortalError) as error:
+        await portal.ensure_permission(db, org["id"], MEMBER, portal.PERM_SETTINGS)
+    assert error.value.code == "forbidden"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.create_invite_code(db, org["id"], OWNER, "missing")
+    assert error.value.code == "role_missing"
+
+
+async def test_custom_role_lifecycle(db) -> None:
+    org = await portal.create_org(db, OWNER)
+    role = await portal.create_role(
+        db,
+        org["id"],
+        OWNER,
+        key="Auditor",
+        name="Аудитор",
+        perms=[portal.PERM_DASHBOARD, "unknown"],
+    )
+    assert role["key"] == "auditor"
+    assert role["perms"] == [portal.PERM_DASHBOARD]
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.create_role(db, org["id"], OWNER, "auditor", "", ["dashboard"])
+    assert error.value.code == "role_exists"
+
+    with pytest.raises(portal.PortalError):
+        await portal.create_role(db, org["id"], OWNER, "owner", "", ["dashboard"])
+
+    roles = await portal.list_roles(db, org["id"])
+    keys = {item["key"] for item in roles}
+    assert {"owner", "admin", "analyst", "viewer", "auditor"} <= keys
+    assert await portal.role_permissions(db, org["id"], "auditor") == [portal.PERM_DASHBOARD]
+
+
+async def test_sessions_expire_and_switch_org(db) -> None:
+    org = await portal.create_org(db, OWNER)
+    token = await portal.create_session(db, OWNER, now=1000)
+    session = await portal.resolve_session(db, token, now=1100)
+    assert session is not None and session["telegram_id"] == OWNER
+
+    with pytest.raises(portal.PortalError):
+        await portal.select_org(db, token, org["id"] + 999, OWNER)
+
+    await portal.select_org(db, token, org["id"], OWNER)
+    session = await portal.resolve_session(db, token, now=1200)
+    assert session["active_org_id"] == org["id"]
+
+    await portal.destroy_session(db, token)
+    assert await portal.resolve_session(db, token, now=1300) is None
+
+    expiring = await portal.create_session(db, OWNER, now=2000)
+    assert await portal.resolve_session(db, expiring, now=2000 + portal.SESSION_TTL) is None
+    assert await portal.resolve_session(db, "", now=2000) is None
+
+
+async def test_members_feed_reflects_invites(db) -> None:
+    org = await portal.create_org(db, OWNER)
+    await portal.register_account(db, MEMBER, "secret123")
+    code = await portal.create_invite_code(db, org["id"], OWNER, "analyst")
+    await portal.redeem_code(db, code["code"], MEMBER)
+
+    members = await portal.members(db, org["id"])
+    assert {int(item["telegram_id"]) for item in members} == {OWNER, MEMBER}
+    assert {item["role_key"] for item in members} == {"owner", "analyst"}

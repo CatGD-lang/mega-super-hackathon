@@ -1,0 +1,370 @@
+/* Портал «Щит-Контур»: вход, регистрация, организации, роли и коды.
+ *
+ * Страница portal.html — единственная, которая меняет данные: остальные
+ * разделы сайта пока демонстрационные. Сессия — cookie portal_sid, её
+ * ставит сервер; JS только шлёт запросы и перерисовывает блоки.
+ */
+(function () {
+  "use strict";
+
+  var API = "/api";
+
+  function $(selector, root) {
+    return (root || document).querySelector(selector);
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function request(method, path, body) {
+    var options = {
+      method: method,
+      headers: { Accept: "application/json" },
+      credentials: "same-origin",
+    };
+    if (body !== undefined) {
+      options.headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(body);
+    }
+    return fetch(API + path, options).then(function (response) {
+      return response.json().catch(function () {
+        return {};
+      }).then(function (data) {
+        if (!response.ok) {
+          var message = data.detail || ("HTTP " + response.status);
+          throw new Error(message);
+        }
+        return data;
+      });
+    });
+  }
+
+  function status(text, kind) {
+    var box = $("#portal-status");
+    box.textContent = text || "";
+    box.className = "portal-status" + (kind ? " is-" + kind : "");
+    box.hidden = !text;
+  }
+
+  function busy(button, on) {
+    if (!button) return;
+    button.disabled = on;
+    button.classList.toggle("is-loading", on);
+  }
+
+  // --- Состояние --------------------------------------------------------
+
+  var state = { me: null, org: null, roles: [], members: [] };
+
+  function activeOrg() {
+    if (!state.me || state.me.active_org_id === null) return null;
+    var id = state.me.active_org_id;
+    return (state.me.orgs || []).filter(function (org) {
+      return org.id === id;
+    })[0] || null;
+  }
+
+  function can(permission) {
+    return (state.me && state.me.permissions || []).indexOf(permission) !== -1;
+  }
+
+  // --- Вход и регистрация ----------------------------------------------
+
+  function showAuth(mode) {
+    $("#auth-view").hidden = false;
+    $("#account-view").hidden = true;
+    Array.prototype.forEach.call(document.querySelectorAll("[data-auth-tab]"), function (tab) {
+      tab.classList.toggle("is-active", tab.getAttribute("data-auth-tab") === mode);
+    });
+    $("#login-form").hidden = mode !== "login";
+    $("#register-form").hidden = mode !== "register";
+  }
+
+  function bindAuth() {
+    Array.prototype.forEach.call(document.querySelectorAll("[data-auth-tab]"), function (tab) {
+      tab.addEventListener("click", function () {
+        showAuth(tab.getAttribute("data-auth-tab"));
+        status("");
+      });
+    });
+
+    var codeKind = $("#reg-code-kind");
+    codeKind.addEventListener("change", function () {
+      $("#reg-code-field").hidden = codeKind.value === "none";
+    });
+
+    $("#login-form").addEventListener("submit", function (event) {
+      event.preventDefault();
+      var button = event.target.querySelector("button[type=submit]");
+      busy(button, true);
+      status("");
+      request("POST", "/auth/login", {
+        telegram_id: Number($("#login-id").value),
+        password: $("#login-password").value,
+      }).then(function () {
+        return loadMe();
+      }).catch(function (error) {
+        status(error.message, "error");
+      }).finally(function () {
+        busy(button, false);
+      });
+    });
+
+    $("#register-form").addEventListener("submit", function (event) {
+      event.preventDefault();
+      var button = event.target.querySelector("button[type=submit]");
+      var code = $("#reg-code").value.trim();
+      busy(button, true);
+      status("");
+      request("POST", "/auth/register", {
+        telegram_id: Number($("#reg-id").value),
+        password: $("#reg-password").value,
+      }).then(function () {
+        if (code) {
+          return request("POST", "/auth/redeem", { code: code });
+        }
+        return null;
+      }).then(function () {
+        return loadMe();
+      }).catch(function (error) {
+        status(error.message, "error");
+      }).finally(function () {
+        busy(button, false);
+      });
+    });
+  }
+
+  // --- Аккаунт и организации -------------------------------------------
+
+  function loadMe() {
+    return request("GET", "/auth/me").then(function (me) {
+      state.me = me;
+      if (!me.authenticated) {
+        showAuth("login");
+        return;
+      }
+      $("#auth-view").hidden = true;
+      $("#account-view").hidden = false;
+      renderAccount();
+      return refreshOrg();
+    });
+  }
+
+  function renderAccount() {
+    $("#account-id").textContent = state.me.telegram_id;
+    var list = $("#org-list");
+    list.textContent = "";
+    (state.me.orgs || []).forEach(function (org) {
+      var button = el("button", "org-chip", org.name);
+      button.type = "button";
+      button.title = "Чатов: " + org.chats_total + " · роль: " + org.role_key;
+      if (org.id === state.me.active_org_id) button.classList.add("is-active");
+      button.addEventListener("click", function () {
+        status("");
+        request("POST", "/orgs/" + org.id + "/select").then(function (me) {
+          state.me = me;
+          renderAccount();
+          refreshOrg();
+        }).catch(function (error) {
+          status(error.message, "error");
+        });
+      });
+      list.appendChild(button);
+    });
+    $("#org-empty").hidden = (state.me.orgs || []).length > 0;
+    $("#org-actions").hidden = !state.me.authenticated;
+  }
+
+  function refreshOrg() {
+    state.org = activeOrg();
+    if (!state.org) {
+      $("#org-panel").hidden = true;
+      return Promise.resolve();
+    }
+    $("#org-panel").hidden = false;
+    $("#org-name").textContent = state.org.name;
+    $("#org-role").textContent = state.org.role_key;
+    return Promise.all([
+      request("GET", "/dashboard?days=14").then(renderSummary),
+      loadRoles(),
+      can("members") ? loadMembers() : Promise.resolve(),
+    ]);
+  }
+
+  function renderSummary(data) {
+    var kpis = data.kpis || {};
+    $("#kpi-chats").textContent = kpis.chats_total || 0;
+    $("#kpi-events").textContent = kpis.events_total || 0;
+    $("#kpi-block").textContent = kpis.block_total || 0;
+    $("#kpi-quarantine").textContent = kpis.review_total || 0;
+    var empty = (kpis.chats_total || 0) === 0;
+    $("#org-empty-state").hidden = !empty;
+    $("#kpi-grid").hidden = empty;
+  }
+
+  function loadRoles() {
+    return request("GET", "/orgs/" + state.org.id + "/roles").then(function (data) {
+      state.roles = data.items || [];
+      renderRoles(data.permissions || []);
+    }).catch(function (error) {
+      status(error.message, "error");
+    });
+  }
+
+  function renderRoles(permissions) {
+    var list = $("#role-list");
+    list.textContent = "";
+    state.roles.forEach(function (role) {
+      var row = el("div", "role-row");
+      var info = el("div", "role-info");
+      info.appendChild(el("strong", "", role.name));
+      info.appendChild(el("span", "role-key", role.key + (role.preset ? " · пресет" : "")));
+      info.appendChild(el("span", "role-perms", (role.perms || []).join(", ")));
+      row.appendChild(info);
+      if (can("codes")) {
+        var button = el("button", "btn btn-ghost btn-sm", "Код входа");
+        button.type = "button";
+        button.addEventListener("click", function () {
+          createInvite(role.key, button);
+        });
+        row.appendChild(button);
+      }
+      list.appendChild(row);
+    });
+
+    $("#role-create").hidden = !can("settings");
+    var box = $("#perm-checkboxes");
+    if (!box.childElementCount) {
+      permissions.forEach(function (permission) {
+        var label = el("label", "perm-item");
+        var input = document.createElement("input");
+        input.type = "checkbox";
+        input.value = permission;
+        label.appendChild(input);
+        label.appendChild(document.createTextNode(" " + permission));
+        box.appendChild(label);
+      });
+    }
+  }
+
+  function createInvite(roleKey, button) {
+    busy(button, true);
+    status("");
+    request("POST", "/orgs/" + state.org.id + "/invite-codes", {
+      role_key: roleKey,
+    }).then(function (data) {
+      status(
+        "Код для роли «" + roleKey + "»: " + data.code +
+          " (действует 7 дней, одноразовый). Введите его на сайте после входа.",
+        "success"
+      );
+    }).catch(function (error) {
+      status(error.message, "error");
+    }).finally(function () {
+      busy(button, false);
+    });
+  }
+
+  function loadMembers() {
+    return request("GET", "/orgs/" + state.org.id + "/members").then(function (data) {
+      state.members = data.items || [];
+      var list = $("#member-list");
+      list.textContent = "";
+      state.members.forEach(function (member) {
+        var row = el("div", "member-row");
+        row.appendChild(el("code", "", String(member.telegram_id)));
+        row.appendChild(el("span", "", member.role_key));
+        list.appendChild(row);
+      });
+      $("#members-panel").hidden = false;
+    }).catch(function () {
+      $("#members-panel").hidden = true;
+    });
+  }
+
+  function bindAccount() {
+    $("#logout").addEventListener("click", function () {
+      request("POST", "/auth/logout").then(function () {
+        state.me = null;
+        showAuth("login");
+        status("Вы вышли из кабинета.", "success");
+      });
+    });
+
+    $("#create-org").addEventListener("submit", function (event) {
+      event.preventDefault();
+      var button = event.target.querySelector("button[type=submit]");
+      busy(button, true);
+      status("");
+      request("POST", "/orgs", { name: $("#new-org-name").value.trim() }).then(function () {
+        $("#new-org-name").value = "";
+        return loadMe();
+      }).catch(function (error) {
+        status(error.message, "error");
+      }).finally(function () {
+        busy(button, false);
+      });
+    });
+
+    $("#redeem").addEventListener("submit", function (event) {
+      event.preventDefault();
+      var button = event.target.querySelector("button[type=submit]");
+      busy(button, true);
+      status("");
+      request("POST", "/auth/redeem", { code: $("#redeem-code").value.trim() }).then(function (data) {
+        $("#redeem-code").value = "";
+        status("Организация «" + data.redeemed.org.name + "» подключена.", "success");
+        return loadMe();
+      }).catch(function (error) {
+        status(error.message, "error");
+      }).finally(function () {
+        busy(button, false);
+      });
+    });
+
+    $("#role-create").addEventListener("submit", function (event) {
+      event.preventDefault();
+      var button = event.target.querySelector("button[type=submit]");
+      var perms = Array.prototype.map.call(
+        document.querySelectorAll("#perm-checkboxes input:checked"),
+        function (input) {
+          return input.value;
+        }
+      );
+      busy(button, true);
+      status("");
+      request("POST", "/orgs/" + state.org.id + "/roles", {
+        key: $("#role-key").value.trim(),
+        name: $("#role-name").value.trim(),
+        perms: perms,
+      }).then(function () {
+        $("#role-key").value = "";
+        $("#role-name").value = "";
+        Array.prototype.forEach.call(
+          document.querySelectorAll("#perm-checkboxes input"),
+          function (input) {
+            input.checked = false;
+          }
+        );
+        return loadRoles();
+      }).catch(function (error) {
+        status(error.message, "error");
+      }).finally(function () {
+        busy(button, false);
+      });
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    bindAuth();
+    bindAccount();
+    loadMe().catch(function (error) {
+      showAuth("login");
+      status(error.message, "error");
+    });
+  });
+})();
