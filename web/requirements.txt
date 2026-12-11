@@ -1,0 +1,8 @@
+# Веб-дашборд «Щит-Контур» (Python 3.10+). Ядро бота (aiogram) не нужно:
+# только FastAPI, uvicorn и aiosqlite для чтения data/bot.db.
+fastapi==0.166.0
+uvicorn==0.56.0
+aiosqlite==0.22.1
+pydantic==2.14.4
+# Нужен для fastapi.testclient.TestClient (только тесты)
+httpx==0.29.0

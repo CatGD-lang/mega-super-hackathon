@@ -1,0 +1,628 @@
+
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="Щит-Контур — AI-премодерация и защита от угроз. Демонстрационный веб-кабинет.">
+  <title>Правила и страйки — Щит-Контур</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563c9'/%3E%3Cpath d='M16 5l9 3.4v5.9c0 5.4-3.6 9.4-9 11.7-5.4-2.3-9-6.3-9-11.7V8.4L16 5z' fill='white'/%3E%3Cpath d='m12 16 2.7 2.7L21 12' fill='none' stroke='%232563c9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/css/app.css">
+</head>
+<body class="app-body" data-page="rules">
+  <a class="skip-link" href="#main-content">Перейти к содержанию</a>
+
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="dashboard.html" aria-label="Щит-Контур — на главную">
+        <span class="brand-mark">
+          <svg class="brand-shield" viewBox="0 0 40 44" fill="none" aria-hidden="true">
+            <path d="M20 2.5 36 8.5v11.8c0 10.2-6.6 17.7-16 21.2C10.6 38 4 30.5 4 20.3V8.5L20 2.5Z" fill="currentColor"/>
+            <path d="M20 7.5 31.5 11.8v8.5c0 7.2-4.7 12.7-11.5 15.4-6.8-2.7-11.5-8.2-11.5-15.4v-8.5L20 7.5Z" fill="#ffffff" fill-opacity=".14"/>
+            <path d="m14.5 21.5 3.6 3.6 7.4-7.4" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">Щит-Контур</span>
+          <span class="brand-sub">AI-премодерация и защита от угроз</span>
+        </span>
+      </a>
+
+      <div class="sidebar-tenant">
+        <div class="sidebar-tenant-label">Текущий чат</div>
+        <div class="sidebar-tenant-name">Академия ТОП</div>
+        <div class="sidebar-tenant-meta">
+          <span class="badge badge-gov">демо</span>
+          <span class="sidebar-plan">синтетические данные</span>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Основная навигация">
+        <div class="nav-label">Кабинет</div>
+        
+        <a class="nav-item" href="dashboard.html">
+          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-dashboard"></use></svg></span>
+          <span class="nav-text">Обзор</span>
+          
+        </a>
+        
+        <a class="nav-item" href="quarantine.html">
+          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-quarantine"></use></svg></span>
+          <span class="nav-text">Карантин</span>
+          
+          <span class="nav-count" title="Ожидают решения">7</span>
+          
+        </a>
+        
+        <a class="nav-item" href="journal.html">
+          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-journal"></use></svg></span>
+          <span class="nav-text">Журнал</span>
+          
+        </a>
+        
+        <a class="nav-item" href="graph.html">
+          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-graph"></use></svg></span>
+          <span class="nav-text">Граф связей</span>
+          
+        </a>
+        
+        <a class="nav-item active" href="rules.html" aria-current="page">
+          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-rules"></use></svg></span>
+          <span class="nav-text">Правила и страйки</span>
+          
+        </a>
+        
+        <a class="nav-item" href="integrations.html">
+          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-integrations"></use></svg></span>
+          <span class="nav-text">Интеграции</span>
+          
+        </a>
+        
+        <a class="nav-item" href="users.html">
+          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-users"></use></svg></span>
+          <span class="nav-text">Пользователи</span>
+          
+        </a>
+        
+        <a class="nav-item" href="playground.html">
+          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-playground"></use></svg></span>
+          <span class="nav-text">Live-стенд</span>
+          
+        </a>
+        
+      </nav>
+
+      <div class="sidebar-demo">
+        <div class="sidebar-demo-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg> Демо-режим</div>
+        <p>Синтетические данные и имитация действий. Внешние сервисы не требуются — стенд работает автономно.</p>
+        <button class="link-btn" type="button" data-demo="Демо-сценарий: вход → обзор → карантин → live-стенд → вебхук. Все переходы доступны в меню.">Как проходит показ <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-arrow-right"></use></svg></button>
+      </div>
+
+      <div class="sidebar-foot">
+        <span class="sidebar-version">v0.2.0 · демо</span>
+        <span class="sidebar-status"><span class="live-dot"></span> Контур доступен</span>
+      </div>
+    </aside>
+
+    <button class="sidebar-scrim" type="button" data-sidebar-close tabindex="-1" aria-label="Закрыть меню"></button>
+
+    <div class="app-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn topbar-menu" type="button" data-sidebar-toggle aria-label="Открыть меню" aria-controls="sidebar" aria-expanded="false">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-menu"></use></svg>
+          </button>
+          <div class="breadcrumbs">
+            <span class="breadcrumb-root">Щит-Контур</span>
+            <span class="breadcrumb-sep">/</span>
+            <span class="breadcrumb-current">Правила и страйки</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          
+
+          <span class="badge badge-gov topbar-gov" title="Все данные на страницах синтетические"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg> демо: синтетические данные</span>
+
+          <span class="live-pill" title="Демонстрационный поток активен">
+            <span class="live-dot"></span>
+            <span>Live</span>
+          </span>
+
+          <div class="topbar-user" title="admin@academy-top.ru · Админ чата">
+            <span class="avatar">ИС</span>
+            <span class="user-meta">
+              <span class="user-name">Ирина Соколова</span>
+              <span class="user-role">Админ чата</span>
+            </span>
+          </div>
+
+          <a class="btn btn-ghost btn-sm logout-btn" href="index.html" title="Выйти из кабинета">
+            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-logout"></use></svg>
+            <span class="logout-text">Выйти</span>
+          </a>
+        </div>
+      </header>
+
+      <main class="content" id="main-content">
+        <div class="page-head">
+          <div class="page-head-main">
+            <div class="page-eyebrow"><span class="eyebrow-dot"></span>Политика чата · Академия ТОП</div>
+            <h1 class="page-title">Правила и страйки</h1>
+            <p class="page-subtitle">Пороги, детекторы и лестница наказаний применяются к следующему сообщению после сохранения.</p>
+          </div>
+          <div class="page-actions">
+            
+  <span class="badge badge-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-file"></use></svg> Политика v12</span>
+  <button class="btn btn-secondary btn-sm" type="button" data-confirm data-confirm-title="Сбросить настройки?" data-confirm-text="Пороги, детекторы и лестница вернутся к значениям по умолчанию платформы «Щит-Контур»." data-confirm-done="Настройки сброшены к демо-значениям по умолчанию." data-reload-after-confirm>
+    <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-reset"></use></svg> Сбросить
+  </button>
+  <button class="btn btn-primary btn-sm" type="button" data-demo="Сохранение правил будет доступно в рабочей версии.">
+    <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-check"></use></svg> Сохранить изменения
+  </button>
+
+          </div>
+        </div>
+
+        
+<div class="rules-layout">
+  <section class="card rules-card">
+    <div class="tabs" data-tabs>
+      <div class="tab-list" role="tablist" aria-label="Настройки правил">
+        <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="thresholds"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg> Пороги</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="detectors"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg> Детекторы</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="ladder"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg> Страйки</button>
+        <button class="tab" type="button" role="tab" aria-selected="false" data-tab="words"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-list"></use></svg> Слова</button>
+      </div>
+
+      <div class="tab-panel card-body" data-tab-panel="thresholds">
+        <div class="callout callout-blue">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg>
+          <p>Нижний порог отсекает заведомо безопасные сообщения. Верхний — сразу блокирует критичные. AI вызывается только в серой зоне.</p>
+        </div>
+
+        <div class="threshold-scale" aria-hidden="true">
+          <span class="scale-segment scale-green" style="width: 15%">Fast allow</span>
+          <span class="scale-segment scale-blue" style="width: 75%">Классификатор</span>
+          <span class="scale-segment scale-red" style="width: 10%">Block</span>
+        </div>
+
+        <div class="range-list">
+          <div class="range-field">
+            <div class="range-head">
+              <label for="threshold-fast">Верхняя граница fast allow</label>
+              <span class="range-value" id="fast-allow-value">15</span>
+            </div>
+            <input class="range" type="range" id="threshold-fast" min="0" max="30" step="1" value="15" data-range-output="fast-allow-value">
+            <div class="range-hint"><span>0 — AI проверяет всё</span><span>30 — мягкий режим</span></div>
+            <p class="field-description">Сообщения с риском ниже этого значения проходят без AI и без записи в audit DB.</p>
+          </div>
+
+          <div class="range-field">
+            <div class="range-head">
+              <label for="threshold-ai">Нижняя граница автоматической блокировки</label>
+              <span class="range-value range-value-red" id="ai-upper-value">90</span>
+            </div>
+            <input class="range" type="range" id="threshold-ai" min="70" max="100" step="1" value="90" data-range-output="ai-upper-value">
+            <div class="range-hint"><span>70 — больше блокировок</span><span>100 — только явные угрозы</span></div>
+            <p class="field-description">При риске выше порога сообщение блокируется детерминированно, AI не вызывается.</p>
+          </div>
+
+          <div class="range-field">
+            <div class="range-head">
+              <label for="threshold-quarantine">Порог отправки в карантин</label>
+              <span class="range-value range-value-amber" id="quarantine-min-value">40</span>
+            </div>
+            <input class="range" type="range" id="threshold-quarantine" min="0" max="90" step="1" value="40" data-range-output="quarantine-min-value">
+            <div class="range-hint"><span>0 — проверять всё</span><span>90 — только критичное</span></div>
+            <p class="field-description">Минимальный риск для ручной проверки, если вердикт AI неоднозначен.</p>
+          </div>
+        </div>
+
+        <div class="switch-list">
+          <label class="switch-row">
+            <span class="switch-copy">
+              <span class="switch-title">Ошибка AI → карантин</span>
+              <span class="switch-desc">При таймауте, невалидном JSON или недоступности модели не пропускать сообщение.</span>
+            </span>
+            <span class="switch"><input type="checkbox" checked><span class="switch-track"></span></span>
+          </label>
+          <label class="switch-row">
+            <span class="switch-copy">
+              <span class="switch-title">Повышать allow до карантина</span>
+              <span class="switch-desc">Если скор ≥ 70, а AI вернул allow — отправить на ручную проверку.</span>
+            </span>
+            <span class="switch"><input type="checkbox" checked><span class="switch-track"></span></span>
+          </label>
+          <label class="switch-row">
+            <span class="switch-copy">
+              <span class="switch-title">Глобальный бан после 5 страйков</span>
+              <span class="switch-desc">Распространять блокировку аккаунта и его индикаторов на все чаты платформы.</span>
+            </span>
+            <span class="switch"><input type="checkbox" checked><span class="switch-track"></span></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="tab-panel card-body" data-tab-panel="detectors" hidden>
+        <div class="callout callout-slate">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg>
+          <p>Каждый детектор добавляет вес к score. Итоговый score собирается как максимум плюс бонус за разные категории.</p>
+        </div>
+        <div class="detector-list">
+          
+          <div class="detector-row">
+            <span class="detector-icon detector-red"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg></span>
+            <div class="detector-main">
+              <div class="detector-title-row">
+                <span class="detector-name">Вербовка и дропперство</span>
+                <span class="badge badge-red">вес 42</span>
+              </div>
+              <p class="detector-desc">Поиск людей для приёма чужих переводов, обнала и транзита средств.</p>
+            </div>
+            <label class="switch" aria-label="Включить детектор Вербовка и дропперство">
+              <input type="checkbox" checked>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          
+          <div class="detector-row">
+            <span class="detector-icon detector-red"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg></span>
+            <div class="detector-main">
+              <div class="detector-title-row">
+                <span class="detector-name">Фишинг и поддельные ссылки</span>
+                <span class="badge badge-red">вес 38</span>
+              </div>
+              <p class="detector-desc">Сокращатели, punycode, клоны платёжных и образовательных порталов.</p>
+            </div>
+            <label class="switch" aria-label="Включить детектор Фишинг и поддельные ссылки">
+              <input type="checkbox" checked>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          
+          <div class="detector-row">
+            <span class="detector-icon detector-amber"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg></span>
+            <div class="detector-main">
+              <div class="detector-title-row">
+                <span class="detector-name">iCloud-лок и блокировка устройств</span>
+                <span class="badge badge-amber">вес 45</span>
+              </div>
+              <p class="detector-desc">Угрозы блокировки Apple ID, запросы кодов подтверждения и Apple ID.</p>
+            </div>
+            <label class="switch" aria-label="Включить детектор iCloud-лок и блокировка устройств">
+              <input type="checkbox" checked>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          
+          <div class="detector-row">
+            <span class="detector-icon detector-amber"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg></span>
+            <div class="detector-main">
+              <div class="detector-title-row">
+                <span class="detector-name">Социальная инженерия</span>
+                <span class="badge badge-amber">вес 34</span>
+              </div>
+              <p class="detector-desc">Просьбы сообщить код из СМС, оформить пропуск, подтвердить личность.</p>
+            </div>
+            <label class="switch" aria-label="Включить детектор Социальная инженерия">
+              <input type="checkbox" checked>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          
+          <div class="detector-row">
+            <span class="detector-icon detector-blue"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg></span>
+            <div class="detector-main">
+              <div class="detector-title-row">
+                <span class="detector-name">Спам и запрещённая реклама</span>
+                <span class="badge badge-blue">вес 22</span>
+              </div>
+              <p class="detector-desc">Массовые рассылки, накрутка, реклама сторонних каналов и сомнительных курсов.</p>
+            </div>
+            <label class="switch" aria-label="Включить детектор Спам и запрещённая реклама">
+              <input type="checkbox" checked>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          
+          <div class="detector-row">
+            <span class="detector-icon detector-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg></span>
+            <div class="detector-main">
+              <div class="detector-title-row">
+                <span class="detector-name">Prompt-injection</span>
+                <span class="badge badge-slate">вес 40</span>
+              </div>
+              <p class="detector-desc">Попытки управлять моделью через текст сообщения и подменить вердикт.</p>
+            </div>
+            <label class="switch" aria-label="Включить детектор Prompt-injection">
+              <input type="checkbox" checked>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          
+          <div class="detector-row">
+            <span class="detector-icon detector-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg></span>
+            <div class="detector-main">
+              <div class="detector-title-row">
+                <span class="detector-name">Реквизиты и платёжные данные</span>
+                <span class="badge badge-slate">вес 18</span>
+              </div>
+              <p class="detector-desc">Карты, телефоны, крипто-кошельки и email в подозрительном контексте.</p>
+            </div>
+            <label class="switch" aria-label="Включить детектор Реквизиты и платёжные данные">
+              <input type="checkbox" checked>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          
+          <div class="detector-row">
+            <span class="detector-icon detector-green"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield-check"></use></svg></span>
+            <div class="detector-main">
+              <div class="detector-title-row">
+                <span class="detector-name">Глобальный чёрный список</span>
+                <span class="badge badge-green">вес 100</span>
+              </div>
+              <p class="detector-desc">Мгновенная блокировка известных доменов, телефонов и инвайтов.</p>
+            </div>
+            <label class="switch" aria-label="Включить детектор Глобальный чёрный список">
+              <input type="checkbox" checked>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          
+        </div>
+        <p class="form-note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg> Отключение детектора не отключает глобальный чёрный список и пороговые блокировки.</p>
+      </div>
+
+      <div class="tab-panel card-body" data-tab-panel="ladder" hidden>
+        <div class="callout callout-amber">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>
+          <p>Страйки начисляются автоматически по вердикту и снимаются по истечении срока. Ручное решение модератора может изменить шаг лестницы.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="table ladder-table">
+            <caption class="sr-only">Лестница наказаний</caption>
+            <thead>
+              <tr>
+                <th>Страйк</th>
+                <th>Действие</th>
+                <th>Срок</th>
+                <th>Триггер</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              
+              <tr>
+                <td><span class="strike-badge strike-slate">1</span></td>
+                <td><span class="cell-main">Предупреждение</span></td>
+                <td>без ограничений</td>
+                <td class="cell-sub">первое нарушение</td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+              </tr>
+              
+              <tr>
+                <td><span class="strike-badge strike-amber">2</span></td>
+                <td><span class="cell-main">Мут</span></td>
+                <td>1 час</td>
+                <td class="cell-sub">повторное нарушение</td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+              </tr>
+              
+              <tr>
+                <td><span class="strike-badge strike-amber">3</span></td>
+                <td><span class="cell-main">Мут</span></td>
+                <td>24 часа</td>
+                <td class="cell-sub">повторное нарушение</td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+              </tr>
+              
+              <tr>
+                <td><span class="strike-badge strike-red">4</span></td>
+                <td><span class="cell-main">Бан в канале</span></td>
+                <td>7 дней</td>
+                <td class="cell-sub">повторное нарушение</td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+              </tr>
+              
+              <tr>
+                <td><span class="strike-badge strike-red">5</span></td>
+                <td><span class="cell-main">Глобальный бан</span></td>
+                <td>бессрочно</td>
+                <td class="cell-sub">глобальный бан</td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+              </tr>
+              
+            </tbody>
+          </table>
+        </div>
+        <div class="ladder-actions">
+          <button class="btn btn-secondary btn-sm" type="button" data-demo="Добавление шага в демо имитируется."><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg> Добавить шаг</button>
+          <span class="form-note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-clock"></use></svg> Изменения вступят в силу после сохранения политики.</span>
+        </div>
+      </div>
+
+      <div class="tab-panel card-body" data-tab-panel="words" hidden>
+        <div class="callout callout-blue">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-list"></use></svg>
+          <p>Кастомные слова и фразы усиливают score. Нормализация выполняется до проверки: leet, zero-width, омоглифы и разрядка.</p>
+        </div>
+        <div class="word-chips" id="word-list">
+          
+          <span class="chip chip-removable">дроп<button class="chip-remove" type="button" data-remove-chip aria-label="Удалить дроп"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></span>
+          
+          <span class="chip chip-removable">обнал<button class="chip-remove" type="button" data-remove-chip aria-label="Удалить обнал"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></span>
+          
+          <span class="chip chip-removable">перевод на карту<button class="chip-remove" type="button" data-remove-chip aria-label="Удалить перевод на карту"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></span>
+          
+          <span class="chip chip-removable">код из смс<button class="chip-remove" type="button" data-remove-chip aria-label="Удалить код из смс"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></span>
+          
+          <span class="chip chip-removable">icloud<button class="chip-remove" type="button" data-remove-chip aria-label="Удалить icloud"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></span>
+          
+          <span class="chip chip-removable">быстрый доход<button class="chip-remove" type="button" data-remove-chip aria-label="Удалить быстрый доход"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></span>
+          
+          <span class="chip chip-removable">гарантированный заработок<button class="chip-remove" type="button" data-remove-chip aria-label="Удалить гарантированный заработок"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></span>
+          
+          <span class="chip chip-removable">подписывайся<button class="chip-remove" type="button" data-remove-chip aria-label="Удалить подписывайся"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></span>
+          
+          <span class="chip chip-removable">заблокирован аккаунт<button class="chip-remove" type="button" data-remove-chip aria-label="Удалить заблокирован аккаунт"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button></span>
+          
+        </div>
+        <form class="word-form" data-word-form>
+          <div class="input-with-icon">
+            <span class="input-icon" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg></span>
+            <input class="input" type="text" name="word" placeholder="Новое слово или фраза" aria-label="Новое слово или фраза" maxlength="80">
+          </div>
+          <button class="btn btn-secondary" type="submit">Добавить</button>
+        </form>
+        <div class="form-note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg> Не добавляйте слишком общие слова: они повысят нагрузку на карантин.</div>
+      </div>
+    </div>
+  </section>
+
+  <aside class="rules-side">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Как применяется</h2>
+          <p class="card-subtitle">Путь одного сообщения</p>
+        </div>
+      </div>
+      <div class="card-body">
+        <ol class="mini-flow">
+          <li><span class="mini-flow-num">1</span><span><strong>Нормализация</strong><small>NFKC, zero-width, омоглифы, leet</small></span></li>
+          <li><span class="mini-flow-num">2</span><span><strong>Правила и индикаторы</strong><small>домены, реквизиты, invite hash</small></span></li>
+          <li><span class="mini-flow-num">3</span><span><strong>Score и пороги</strong><small>fast allow · AI · block</small></span></li>
+          <li><span class="mini-flow-num">4</span><span><strong>Классификатор</strong><small>контекст 5 реплик и репутация</small></span></li>
+          <li><span class="mini-flow-num">5</span><span><strong>Решение и действие</strong><small>бот, вебхук, страйк, граф</small></span></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Журнал изменений</h2>
+          <p class="card-subtitle">admin_actions</p>
+        </div>
+      </div>
+      <div class="card-body card-body-flush">
+        <ul class="audit-list">
+          <li><span class="audit-time">04.12 · 16:20</span><span class="audit-text">Порог fast allow: 12 → 15</span><span class="audit-by">И. Соколова</span></li>
+          <li><span class="audit-time">02.12 · 11:05</span><span class="audit-text">Включён детектор prompt-injection</span><span class="audit-by">И. Соколова</span></li>
+          <li><span class="audit-time">28.11 · 09:40</span><span class="audit-text">Добавлены слова «дроп», «обнал»</span><span class="audit-by">П. Морозов</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="card card-muted">
+      <div class="card-body">
+        <div class="callout callout-warning callout-flush">
+          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>
+          <p><strong>Осторожно с порогами.</strong> Снижение границы block увеличит число удалений. Перед демонстрацией проверьте пресеты на Live-стенде.</p>
+        </div>
+        <a class="btn btn-ghost btn-sm btn-block" href="playground.html"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-playground"></use></svg> Проверить на стенде</a>
+      </div>
+    </section>
+  </aside>
+</div>
+
+      </main>
+
+      <footer class="app-footer">
+        <span>© 2026 «Щит-Контур». Демонстрационный контур AI-премодерации.</span>
+        <span class="footer-meta">Данные синтетические · v0.2.0</span>
+      </footer>
+    </div>
+  </div>
+
+  <div class="modal" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+    <button class="modal-backdrop" type="button" data-modal-close aria-label="Закрыть окно"></button>
+    <div class="modal-dialog modal-sm">
+      <div class="modal-head">
+        <h2 id="confirm-title">Подтвердите действие</h2>
+        <button class="icon-btn" type="button" data-modal-close aria-label="Закрыть"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-text" class="text-secondary">В демо-режиме действие будет только имитировано.</p>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary" type="button" data-modal-close>Отмена</button>
+        <button class="btn btn-danger" type="button" id="confirm-yes">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-host" id="toast-host" aria-live="polite" aria-atomic="false"></div>
+
+  <svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-dashboard" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/></symbol>
+    <symbol id="i-quarantine" viewBox="0 0 24 24"><path d="M12 21.5c4.2-2 7-5.6 7-10V5.8L12 2.5 5 5.8v5.7c0 4.4 2.8 8 7 10Z"/><path d="M12 8v4.2"/><path d="M12 16.1h.01"/></symbol>
+    <symbol id="i-journal" viewBox="0 0 24 24"><path d="M6.5 3.5h11A1.5 1.5 0 0 1 19 5v15l-3.1-2-3.9 2-3.9-2L5 20V5a1.5 1.5 0 0 1 1.5-1.5Z"/><path d="M9 8.2h6"/><path d="M9 12.1h6"/></symbol>
+    <symbol id="i-graph" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.4"/><circle cx="18" cy="7" r="2.4"/><circle cx="12" cy="18" r="2.4"/><path d="m8.1 7.2 7.6-.1M7.2 8.1l3.6 7.6M16.6 9.1l-3.5 6.7"/></symbol>
+    <symbol id="i-rules" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+    <symbol id="i-integrations" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18"/><path d="M7 15h3"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 20v-1.7c0-1.9-1.6-3.4-3.5-3.4h-5C5.6 14.9 4 16.4 4 18.3V20"/><circle cx="10" cy="8" r="3.2"/><path d="M17 11.2a3 3 0 0 0 0-5.9M20.5 20v-1.6c0-1.6-1-2.9-2.5-3.3"/></symbol>
+    <symbol id="i-playground" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.2"/><path d="m7 9 3 3-3 3M12.5 15H17"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21.5c4.2-2 7-5.6 7-10V5.8L12 2.5 5 5.8v5.7c0 4.4 2.8 8 7 10Z"/></symbol>
+    <symbol id="i-shield-check" viewBox="0 0 24 24"><path d="M12 21.5c4.2-2 7-5.6 7-10V5.8L12 2.5 5 5.8v5.7c0 4.4 2.8 8 7 10Z"/><path d="m9 11.8 2.1 2.1 4.2-4.2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.2 4.2L19 7"/></symbol>
+    <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12.2 2.6 2.6L16.4 9"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4.1 2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.1a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 16.5h.01"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2v-2"/><path d="M9 12h11"/><path d="m17 8 4 4-4 4"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 5h16l-6.2 7.2V19l-3.6 1.6v-8.4L4 5Z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8M16.5 6.5l3 3M14 9l2 2"/></symbol>
+    <symbol id="i-webhook" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 12h4.5l3-4M13 12l3 4"/></symbol>
+    <symbol id="i-telegram" viewBox="0 0 24 24"><path d="m21 3-4.2 18-5.4-6.6L4 11.8 21 3Z"/><path d="m11.4 14.4 8.1-9.1"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M4 12h16"/><path d="m14 6 6 6-6 6"/></symbol>
+    <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M20 12H4"/><path d="m10 6-6 6 6 6"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4.5 13.2H11l-1 8.8L19.5 10H13l0-8Z"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 6.2"/><path d="M20 4v7h-7"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13"/><path d="M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 4.5 14 2.5-7h4.5"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></symbol>
+    <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="7" ry="3"/><path d="M5 5.5v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/><path d="M5 11.5v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><path d="M7.5 3.5h-2A2.5 2.5 0 0 0 3 6c0 8.3 6.7 15 15 15a2.5 2.5 0 0 0 2.5-2.5v-2l-4.5-1.2-1.5 3A13.8 13.8 0 0 1 5.7 9.3l3-1.5L7.5 3.5Z"/></symbol>
+    <symbol id="i-card" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2"/><path d="M2.5 9.5h19"/><path d="M6 15h4"/></symbol>
+    <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 21a7.5 7.5 0 0 1 15 0"/></symbol>
+    <symbol id="i-channel" viewBox="0 0 24 24"><path d="M9 3 7 21M17 3l-2 18M4 9h17M3 15h17"/></symbol>
+    <symbol id="i-dots" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></symbol>
+    <symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7V5Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="m21 3-9.8 18-2.1-7.1L2 11.8 21 3Z"/><path d="m9.1 13.9 5.6-5.6"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3Z"/><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z"/></symbol>
+    <symbol id="i-building" viewBox="0 0 24 24"><rect x="4" y="3" width="12" height="18" rx="1.5"/><path d="M16 9h4v12h-4M8 7h4M8 11h4M8 15h4M8 19h4"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M8 3v4M16 3v4M3 10h18"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.1-.1l-2 2a5 5 0 0 0 7.1 7.1l1.1-1.1"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 2.5h8l4 4V21H6V2.5Z"/><path d="M14 2.5v4h4M9 12h6M9 16h6"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></symbol>
+    <symbol id="i-reset" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z"/></symbol>
+  </svg>
+
+  <script src="assets/js/app.js" defer></script>
+  
+  <script src="assets/js/static-demo.js"></script>
+</body>
+</html>
