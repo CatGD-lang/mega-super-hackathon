@@ -42,20 +42,25 @@
 
   function usersCard() {
     var body = el("div", "card-body");
-    body.appendChild(el("p", "text-secondary", "Загружаем участников чатов…"));
+    var note = el("p", "text-secondary", "Загружаем участников чатов…");
+    var slot = el("div");
     var card = ui.card({
       title: "Люди в чатах",
       subtitle: "Кого бот видел в привязанных чатах",
       body: body,
     });
-    api.request("/users?limit=200").then(function (data) {
-      body.textContent = "";
-      var items = data.items || [];
+
+    var items = [];
+
+    function paint() {
+      slot.textContent = "";
       if (!items.length) {
-        body.appendChild(ui.empty("Пока никого не видели", "Бот запомнит участников после первого сообщения в чате."));
+        slot.appendChild(
+          ui.empty("Пока никого не видели", "Бот запомнит участников после первого сообщения в чате.")
+        );
         return;
       }
-      body.appendChild(
+      slot.appendChild(
         ui.table(
           ["Участник", "Username", "Роль", "Варны", "Наказания", "Последняя активность"],
           items.map(function (item) {
@@ -70,10 +75,37 @@
           })
         )
       );
-    }).catch(function (error) {
-      body.textContent = "";
-      body.appendChild(live.errorCard(error));
+    }
+
+    // Участники листаются курсором next_cursor; повторы отсекаются по паре
+    // «чат + пользователь», поэтому «Показать ещё» не даёт дублей.
+    var loader = live.section({
+      path: "/users",
+      limit: 200,
+      key: function (item) {
+        if (!item || item.user_id === undefined || item.user_id === null) return null;
+        return "user:" + (item.chat_id === undefined ? "" : item.chat_id) + ":" + item.user_id;
+      },
+      onPage: function (added, meta) {
+        if (meta.reset) items = [];
+        items = items.concat(added);
+        note.hidden = true;
+        paint();
+      },
+      onError: function (error) {
+        note.hidden = true;
+        slot.textContent = "";
+        slot.appendChild(live.errorCard(error));
+      },
     });
+
+    var bar = live.moreBar(loader);
+
+    body.appendChild(note);
+    body.appendChild(slot);
+    body.appendChild(bar);
+
+    loader.loadPage({ reset: true });
     return card;
   }
 
