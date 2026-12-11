@@ -1,0 +1,25 @@
+# Нормализация переводов строк.
+#
+# В этом окружении `core.autocrlf=true`, из-за чего новые git worktree чекаутили
+# текстовые файлы с CRLF. Это ломало `tests/test_classifier_artifacts.py`
+# (метрики классификатора считаются по байтам `tests/corpus/corpus.jsonl`).
+# Здесь фиксируем LF для всех текстовых файлов проекта; бинарные файлы git
+# определяет автоматически (`text=auto`).
+* text=auto
+
+*.py      text eol=lf
+*.json    text eol=lf
+*.jsonl   text eol=lf
+*.md      text eol=lf
+*.sql     text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+*.toml    text eol=lf
+*.html    text eol=lf
+*.css     text eol=lf
+*.js      text eol=lf
+*.txt     text eol=lf
+*.cfg     text eol=lf
+*.ini     text eol=lf
+*.sh      text eol=lf
+*.ps1     text eol=lf
