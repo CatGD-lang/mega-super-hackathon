@@ -1,7 +1,18 @@
 ================================================================
  ПЛАН РАБОТ: Telegram-бот премодерации чатов и пабликов
- Хакатон, тема №1. Версия 1.0 (2026-12-04)
+ Хакатон, тема №1. Версия 1.1 (2026-12-11)
+ Обновлено по фактическому состоянию кода (main, HEAD 36df8bd).
 ================================================================
+
+ИЗМЕНЕНИЯ В 1.1
+----------------------------------------------------------------
+Версия 1.0 (2026-12-04) описывала план этапов 0-10. С тех пор код
+вышел за его рамки: добавлены ручная модерация, штат и роли, репорты,
+закрепы, правила чата, стоп-слова, иммунитет, lockdown/rollback/queue,
+status, реестр команд и миграции 003-008. В 1.1 эти работы сведены в
+новый этап 11, статусы этапов 0-10 приведены к реальности, добавлены
+раздел «Текущее состояние», риски R9-R10 и обновлён регламент
+коммитов. История правок — в разделе 10.
 
 0. ЦЕЛЬ И ГРАНИЦЫ
 ----------------------------------------------------------------
@@ -22,88 +33,130 @@
   - журнал модерации и метрики для демо;
   - 100% офлайн-тесты без запуска бота.
 
+Фактически в репозитории сверх MVP (этап 11, пост-релиз):
+  - единый реестр команд: префиксы / ! ., русские синонимы, /help из
+    реестра, генерация docs/COMMANDS.md (51 команда);
+  - ручная модерация ответом: /mute /unmute /ban /unban /kick /warn
+    /unwarn /dm с причинами, сроками и реестром наказаний;
+  - штат и роли (auditor/moderator/admin), иммунитет, seen_users;
+  - закрепы, правила чата /rules /setrules /me, репорты /report;
+  - настройки варнов /warnlimit /warnaction, стоп-слова /stopword;
+  - lockdown: /ro /rooff (тишина), /kickall /kickalloff (рейд);
+  - массовые и откатные меры /unmuteall /unbanall /rollback;
+  - очередь/кейсы/экспорт /queue /case /export, /status участника;
+  - журнал в канал /setlog /testlog /dellog; миграции 003-008.
+
 НЕ входит (сознательно):
   - обучение своей ML-модели с нуля;
   - веб-панель, платежи, мультиязычный интерфейс;
   - webhook-инфраструктура и хостинг «под ключ»;
   - автопроверка приватных чатов, куда бота не добавили.
 
-1. ЦЕЛЕВАЯ СТРУКТУРА ПРОЕКТА
+1. ЦЕЛЕВАЯ СТРУКТУРА ПРОЕКТА (фактическая на 2026-12-11)
 ----------------------------------------------------------------
 bot/
-  main.py                     точка входа (запускает пользователь, не мы)
+  main.py                     точка входа (--check / polling)
   config.py                   секреты (в .gitignore)
   config.example.py           шаблон конфига
-  requirements.txt            рантайм-зависимости (зафиксированы)
-  requirements-dev.txt        pytest/pytest-asyncio/ruff
+  requirements.txt            рантайм (aiogram 3.34.0, aiosqlite 0.22.1)
+  requirements-dev.txt        pytest/pytest-asyncio/ruff/httpx + подпроекты
   pyproject.toml              конфиг pytest + ruff
-  .gitignore / .vscode/
-  README.md                   установка, запуск, архитектура
+  Dockerfile / docker-compose.yml / .dockerignore
+  README.md / ROADMAP.txt / .gitignore / .vscode/
   run.cmd / run.ps1           запуск через локальный .venv
-  ROADMAP.txt                 этот файл
   data/                       bot.db и рабочие файлы (в .gitignore)
-  migrations/
-    001_init.sql
+  backups/                    архивы релиза (в .gitignore)
+  migrations/                 001_init .. 008_incident_texts (8 миграций)
   app/
-    __init__.py
+    __init__.py               __version__
     bot.py                    фабрика Bot + Dispatcher, роутеры
+    commands.py               единый реестр команд и публикация в меню
     handlers/
-      commands.py             /start /help /ping /id /health
-      errors.py               глобальный error handler
+      commands.py             /start /help /ping /id /health /stats /check ...
       moderation.py           message, edited_message, caption
       admin.py                inline-кнопки, callback-и
-      membership.py           bot added/removed, права
+      membership.py           my_chat_member, права бота
+      errors.py               глобальный error handler
+      manual.py               /mute /ban /kick /warn /dm и т.п.
+      pins.py                 /pin /npin /unpin /unpinall
+      extras.py               /rules /setrules /me и прочие мелочи
+      members.py              маршрутизация chat_member
+      staffcmds.py            /staff /staffadd /staffdel, /un
+      reports.py              /report
+      queue.py                /queue /case /export
+      rollback.py             /unmuteall /unbanall /rollback
+      status.py               /status
+      lockdown.py             /ro /rooff /kickall /kickalloff
     middlewares/
       logging.py              структурные логи, request id
       throttle.py             антифлуд и защита от петель
       context.py              подстановка БД/настроек в хендлеры
+      command_gate.py         распознавание команд с префиксами / ! .
+      seen_users.py           учёт первого входа и username
     filters/
       chat.py                 только включённые чаты/каналы
       roles.py                админ/бот/белый список
     services/
       moderation.py           оркестратор: собрать -> оценить -> решить
       actions.py              delete / warn / mute / ban / notify
+      telegram_executor.py    исполнение действий в Telegram
       strikes.py              политика наказаний
       review.py               очередь ручной проверки
       dedup.py                повторы сообщений с TTL
-    analysis/                 <-- точка встраивания темы №2
+      cooldown.py             анти-спам уведомлений
+      manual.py               ручные меры модератора
+      queue.py                очередь/кейсы/экспорт инцидентов
+      reports.py              обработка жалоб
+      staff.py, directory.py  сотрудники, роли, справочник участников
+      chat_rules.py           правила чата
+      stopwords.py            стоп-слова чата
+      immunity.py             иммунитет участника (TTL)
+      warn_settings.py        лимит и действие по варнам
+      lockdown.py             тишина/рейд с TTL
+      rollback.py             откат массовых мер
+    analysis/                 <-- общий пакет без aiogram (темы №2/№3)
       base.py                 Severity, Category, Finding, Verdict, Detector
       manager.py              запуск детекторов, агрегация score
       registry.py             сборка детекторов из конфига
       normalize.py            NFKC, zero-width, омоглифы, leet
-      lists.py                links_allow/deny.json + host-файлы filters/
+      links.py, lists.py      извлечение ссылок, allow/deny-списки
+      rules.py                JSON loader + валидация правил
+      hybrid.py               гибридный скор regex + модель
+      stopwords.py            детектор стоп-слов
       detectors/
         keywords.py           словари/регэкспы с весами
         links_detector.py     Telegram-инвайты, сокращатели, обфускация
         forwarded.py          источник пересылки
         mentions.py           @каналы и упоминания
-        classifier.py         адаптер внешней модели (заглушка темы №2)
+        classifier.py         адаптер внешней модели (тема №2)
+        profile.py            ник/юзернейм, CJK/RTL (по умолчанию выключен)
       data/
-        rules.json            28 правил: категория, severity, score,
+        rules.json            41 правило: категория, severity, score,
                               match, examples; спецификация docs/RULES.md
         links_allow.json      белые домены/каналы
         links_deny.json       взрослый контент, азартные игры, известные каналы
     db/
-      database.py             подключение, init, транзакции
-      repositories.py         chats / whitelist / warnings / events
+      database.py             подключение, init, идемпотентные миграции
+      repositories.py         chats / whitelist / warnings / events / staff ...
     keyboards/
       admin.py                инлайн-клавиатуры
     texts/
-      ru.py                   все строки интерфейса в одном месте
+      ru.py                   основные строки интерфейса
+      queue.py, rollback.py, status.py, lockdown.py  тексты новых разделов
     utils/
       logging.py              настройка logging, ротация файла
       settings.py             загрузка config.py + fallback на env
-      time.py                 UTC + локальное время для отчётов
-  tests/
-    conftest.py               фикстуры: tmp-БД, фейковое сообщение
-    test_normalize.py
-    test_keywords.py
-    test_links.py
-    test_manager.py
-    test_strikes.py
-    test_repositories.py
-    test_moderation_service.py
-    corpus/                   размеченные примеры для метрик
+      duration.py             парсинг сроков (2h/1d/30м)
+      rights.py               проверка прав бота при старте
+  classifier_service/         FastAPI + TF-IDF + LR (тема №2)
+      train.py, service.py, engine.py, dataset.py, model/, requirements.txt
+  trainer/                    тренажёр «факт или фейк» (тема №3)
+      generate.py, app.py, leaks.py, exercises.json,
+      exercises.schema.json, static/
+  scripts/                    demo_offline.py, metrics.py, gen_commands_doc.py
+  tests/                      66 файлов, 1261 тест, corpus/corpus.jsonl (155)
+  docs/                       ARCHITECTURE, RULES, COMMANDS, CLASSIFIER,
+                              DEMO, BOTFATHER, KNOWN_ISSUES, REFERENCE_CHATKEEPER
 
 2. ПОТОК ОБРАБОТКИ СООБЩЕНИЯ
 ----------------------------------------------------------------
@@ -118,6 +171,9 @@ bot/
  8) действие: удалить + предупредить / отправить админу / пропустить
  9) страйки и эскалация (мут/бан), запись события в БД
 10) уведомление админов + метрика (latency, category, detector)
+11) ручные меры модератора и реестр наказаний (этап 11)
+12) lockdown/rollback: тишина, рейд, откат массовых мер
+13) очередь/кейсы/экспорт: /queue /case /export
 
 Оценки: info=0, low=10, medium=30, high=60, critical=100.
 Порог по умолчанию: allow <30, review 30..69, block >=70 (на чат).
@@ -251,8 +307,46 @@ bot/
        backups/bot-v1.0-demo.zip — git archive тега (без config.py, .env,
        data/, filters/, .venv); копия data/ — вручную]
   10.4 репетиция демо, распределение ролей на защите  [вручную]
+  10.5 ВАЖНО: тег v1.0-demo указывает на ccb8fb8 и не включает 4
+       последних коммита (~15 тыс. строк). Тег и BACKUP устарели —
+       перетегировать на актуальный HEAD после зелёных проверок.
 
-ИТОГО: MVP (этапы 0-7) ~19-20 ч, с темами №2/№3 ~24-25 ч.
+ЭТАП 11. Пост-релизное расширение (после тега v1.0-demo). [ГОТОВО]
+  11.1 единый реестр команд: префиксы / ! ., русские синонимы, /help из
+       реестра, docs/COMMANDS.md генерируется и проверяется тестом — 51 команда
+  11.2 ручная модерация: /mute /unmute /ban /unban /kick /warn /unwarn /dm,
+       модерация ответом, причины, сроки (2h/1d), реестр наказаний
+  11.3 штат и роли: /staff /staffadd /staffdel (auditor/moderator/admin),
+       иммунитет /un (5 мин), seen_users (первый вход и username)
+  11.4 закрепы и правила чата: /pin /npin /unpin /unpinall, /rules /setrules /me
+  11.5 репорты: /report с уведомлением модераторов и записью в БД
+  11.6 настройки варнов: /warnlimit /warnaction (mute/kick/ban + срок)
+  11.7 стоп-слова: /stopword add/del/list/weight + детектор stopwords
+  11.8 lockdown: /ro /rooff (тишина), /kickall /kickalloff (рейд) с TTL
+  11.9 массовые/откатные меры: /unmuteall /unbanall, /rollback
+  11.10 очередь и разбор: /queue /case /export
+  11.11 статус участника: /status (вход, варны, наказания)
+  11.12 журнал в канал: /setlog /testlog /dellog
+  11.13 миграции 003-008: seen_users, punishments, staff, chat_rules,
+        reports, immunities, lockdowns, incident_texts + индексы
+  DoD: pytest 1261 тест зелёный, ruff check + format чисто, миграции
+       идемпотентны, команды сверены с docs/COMMANDS.md.
+
+ИТОГО: MVP (этапы 0-7) ~19-20 ч, с темами №2/№3 ~24-25 ч; этап 11 —
+       пост-релизные функции сверх исходного плана.
+
+ТЕКУЩЕЕ СОСТОЯНИЕ (проверено на 2026-12-11)
+----------------------------------------------------------------
+- Ветка main, HEAD 36df8bd, рабочее дерево чистое.
+- pytest: 1261 тест, все проходят (66 файлов тестов).
+- ruff check: All checks passed; ruff format --check: 169 файлов.
+- Локальный .venv: Python 3.14.10 (рантайм-требование: 3.10+).
+- rules.json: 41 правило, 9 категорий (в v1.0 было 28).
+- Реестр команд: 51 (docs/COMMANDS.md генерируется).
+- Корпус: 155 сообщений; recall 89%, FP 2.7% (оговорки — docs/KNOWN_ISSUES.md).
+- Тег v1.0-demo -> ccb8fb8, отстаёт от HEAD на 4 коммита — устарел.
+- docs/KNOWN_ISSUES.md описывает состояние на 2026-12-09 (там 583 теста,
+  1 падавший) — раздел «Не исправлено» нужно сверить с текущим кодом.
 
 4. ТРАССИРОВКА ТЕМ ХАКАТОНА
 ----------------------------------------------------------------
@@ -280,6 +374,14 @@ R7. Утечка токена.
     -> config.py в .gitignore, проверка `git check-ignore` перед push.
 R8. Обход фильтров (zero-width, омоглифы, "t . me").
     -> normalize.py + тесты на обфускацию, регулярное пополнение словарей.
+R9. Тег и документация отстают от HEAD (v1.0-demo на 4 коммита позади;
+    KNOWN_ISSUES/ROADMAP долго не обновлялись).
+    -> после зелёных проверок перетегировать релиз на HEAD, обновлять
+    docs вместе с фичами (этот раздел и раздел «Текущее состояние»).
+R10. Засорённая история git: два чужих remote (hakaton-files,
+     mega-super-hackathon), коммиты "Update"/"test"/"new", merge-конфликты.
+     -> осмысленные подробные сообщения (регламент, раздел 6), не пушить
+     мусор, при необходимости отдельная чистая ветка/репозиторий релиза.
 
 6. РЕГЛАМЕНТ РАБОТЫ
 ----------------------------------------------------------------
@@ -291,6 +393,17 @@ R8. Обход фильтров (zero-width, омоглифы, "t . me").
   - Новые библиотеки — только после согласования.
   - Секреты только в config.py (в .gitignore), в коде — чтение из конфига.
   - Ветки: основная main, при параллельной работе — feature/<тема>.
+  - После КАЖДОГО значимого шага — git commit с ПОДРОБНЫМ описанием:
+    заголовок "type: кратко"; тело — что и зачем сделано, затронутые
+    файлы/модули, результаты проверок (pytest/ruff); финальная строка
+    с точной датой и временем с ПК:
+      "Дата: 2026-12-11 21:05:00 +02:00" (брать из `Get-Date`).
+  - Один коммит — одна логически завершённая единица; не дробить на
+    "test"/"new"/"Update", не смешивать несвязанные изменения.
+  - Пушить только осмысленные коммиты: перед push — git status/log,
+    проверка секретов (`git check-ignore config.py`), свежая ветка.
+  - Тег ставить на актуальный HEAD после зелёных проверок; старый тег
+    не переписывать force-пушем без согласования.
 
 7. ЧЕК-ЛИСТ ДЕМО
 ----------------------------------------------------------------
@@ -309,6 +422,8 @@ R8. Обход фильтров (zero-width, омоглифы, "t . me").
 [ ] Слайд: архитектура, метрики, ограничения. (вручную; материал: docs/ARCHITECTURE.md)
 [x] Резервный план: offline-демо на корпусе (scripts/demo_offline.py, scripts/metrics.py).
 Живая проверка Telegram API (реальные удаление, мут, бан, кнопки): [ ] вручную.
+Примечание: чек-лист относится к MVP; функции этапа 11 покрыты офлайн-
+тестами (1261), но живой прогон в Telegram — всё ещё вручную.
 
 8. ОПРЕДЕЛЕНИЕ ГОТОВНОСТИ (Definition of Done)
 ----------------------------------------------------------------
@@ -331,4 +446,14 @@ JSON-правила с импортом/экспортом, иммунитет �
 временные окна фильтров, лимиты контента, /purge*, /un.
 Не берём: медиа-фильтры, экономику/репутацию, кабинет, сетки чатов,
 формы, розыгрыши, визуальный конструктор триггеров.
+
+10. ЖУРНАЛ РЕВИЗИЙ ROADMAP
+----------------------------------------------------------------
+2026-12-04 v1.0 — первичный план этапов 0-10.
+2026-12-11 v1.1 — сверка с фактическим кодом (main, HEAD 36df8bd):
+  добавлен этап 11 (пост-релизные функции), обновлена структура,
+  приведены статусы этапов, добавлен раздел «Текущее состояние»,
+  риски R9-R10, регламент коммитов (подробные сообщения + точные
+  дата/время с ПК), отмечено устаревание тега v1.0-demo.
+
 ================================================================
