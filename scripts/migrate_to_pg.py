@@ -259,7 +259,9 @@ def canonical_value(value: Any, kind: str, *, column: str = "") -> str:
         return "1" if to_bool(value) else "0"
     if kind == KIND_JSON:
         text = to_json_text(value, JSON_DEFAULTS.get(column))
-        return json.dumps(json.loads(text), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps(
+            json.loads(text), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
     if kind == KIND_EPOCH:
         return str(to_epoch(value))
     if kind == KIND_NUM:
@@ -526,7 +528,9 @@ async def copy_table(
     return stats
 
 
-async def verify_counts(src_conn: aiosqlite.Connection, dst_pool: Any) -> dict[str, tuple[int, int]]:
+async def verify_counts(
+    src_conn: aiosqlite.Connection, dst_pool: Any
+) -> dict[str, tuple[int, int]]:
     """Сравнить количество строк по каждой таблице: ``table -> (источник, приёмник)``."""
     result: dict[str, tuple[int, int]] = {}
     for spec in TABLES:
