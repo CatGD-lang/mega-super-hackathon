@@ -131,6 +131,9 @@ class Verdict:
     categories: tuple[Category, ...] = ()
     no_punish: bool = False
     forced: bool = False
+    # Анализ не смог отработать (таймаут/сбой): решение неизвестно.
+    # Такое сообщение нельзя ни пропускать молча, ни наказывать.
+    degraded: bool = False
 
     @property
     def triggered(self) -> bool:
@@ -167,6 +170,12 @@ def aggregate(
         )
 
     items = tuple(findings)
+    if not items:
+        # Нет находок — наказывать нечего. Без этой ветки порог review=0
+        # (`/threshold 0 70`) отправлял на проверку и удалял вообще все
+        # сообщения чата, а block=0 блокировал даже чистый текст.
+        return Verdict(score=0, action=VerdictAction.ALLOW, findings=(), categories=())
+
     categories = tuple(sorted({finding.category for finding in items}, key=lambda c: c.value))
     base = max((finding.score for finding in items), default=0)
     bonus = min(
@@ -176,12 +185,12 @@ def aggregate(
     score = min(max_score, base + bonus)
 
     forced = any(finding.force_action == FORCE_BLOCK for finding in items)
-    punishable = [
-        finding
-        for finding in items
-        if not finding.sensitive and finding.action_hint is not ActionHint.REVIEW_NO_PUNISH
-    ]
-    no_punish = bool(items) and not punishable
+    # Самоповреждение переопределяет всё: если оно есть, наказывать нельзя,
+    # даже когда рядом сработало ещё и спам-правило. Иначе «Думаю о суициде»
+    # рядом с рекламой удалялось и наказывалось, а помощь не отправлялась.
+    no_punish = any(
+        finding.sensitive or finding.action_hint is ActionHint.REVIEW_NO_PUNISH for finding in items
+    )
 
     if forced:
         action = VerdictAction.BLOCK

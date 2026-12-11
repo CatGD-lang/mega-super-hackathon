@@ -13,7 +13,7 @@ from aiogram.types import ChatPermissions
 
 from app.commands import Access, get_spec
 from app.db.repositories import EventRepository, PunishmentRepository, Repositories
-from app.handlers.rollback import cmd_unbanall, cmd_unmuteall
+from app.handlers.rollback import cmd_rollback, cmd_unbanall, cmd_unmuteall
 from app.services.manual import DEFAULT_PERMISSIONS, ManualError
 from app.services.rollback import MAX_FLOOD_WAIT, RollbackService, parse_window
 from app.texts import rollback as texts
@@ -454,6 +454,75 @@ async def test_long_flood_wait_stops_and_leaves_the_rest(db: aiosqlite.Connectio
     assert await revoked_at(repos, rest) is None
 
 
+# --- rollback_all (команда /rollback) ----------------------------------------
+
+
+async def test_rollback_all_lifts_mutes_and_bans_in_one_call(db: aiosqlite.Connection) -> None:
+    service, bot, repos, _ = build(db)
+    mute = await punish(repos, 10, "mute", ago=2 * MINUTE)
+    ban = await punish(repos, 20, "ban", ago=MINUTE)
+
+    result = await service.rollback_all(CHAT_ID, HOUR, moderator_id=MODERATOR)
+
+    assert result.ok
+    assert result.lifted == (10, 20)
+    assert texts.ROLLBACK_MUTE_DONE.format(period="1 ч", count=1) in result.text
+    assert texts.ROLLBACK_BAN_DONE.format(period="1 ч", count=1) in result.text
+    assert texts.ROLLBACK_NONE.format(period="1 ч") not in result.text
+    assert [args[1] for args, _ in bot.of("restrict_chat_member")] == [10]
+    assert [args[1] for args, _ in bot.of("unban_chat_member")] == [20]
+    assert await revoked_at(repos, mute) == NOW
+    assert await revoked_at(repos, ban) == NOW
+    actions = [event.action for event in await repos.events.recent(chat_id=CHAT_ID)]
+    assert actions == ["manual:unbanall", "manual:unmuteall"]
+    assert result.event_id == max(event.id for event in await repos.events.recent(chat_id=CHAT_ID))
+
+
+async def test_rollback_all_with_nothing_reports_nothing(db: aiosqlite.Connection) -> None:
+    service, bot, repos, _ = build(db)
+
+    result = await service.rollback_all(CHAT_ID, HOUR, moderator_id=MODERATOR)
+
+    assert result.ok
+    assert result.lifted == result.failed == ()
+    assert result.text == texts.ROLLBACK_NONE.format(period="1 ч")
+    assert bot.mutating() == []
+    assert await repos.events.recent(chat_id=CHAT_ID) == []
+
+
+async def test_rollback_all_reports_rights_error_instead_of_nothing(
+    db: aiosqlite.Connection,
+) -> None:
+    """Если бот не может снимать, это ошибка, а не «снимать нечего»."""
+    service, bot, repos, _ = build(db, FakeBot(bot_status="member"))
+    await punish(repos, 10, "mute", ago=MINUTE)
+
+    result = await service.rollback_all(CHAT_ID, HOUR, moderator_id=MODERATOR)
+
+    assert not result.ok
+    assert result.text == ru.MANUAL_BOT_NOT_ADMIN.format(rights=ru.MANUAL_RIGHT_RESTRICT)
+    assert bot.mutating() == []
+
+
+async def test_rollback_all_keeps_a_failed_kind_and_lifts_the_other(
+    db: aiosqlite.Connection,
+) -> None:
+    service, bot, repos, _ = build(db)
+    mute = await punish(repos, 10, "mute", ago=MINUTE)
+    ban = await punish(repos, 20, "ban", ago=MINUTE)
+    bot.fail("unban_chat_member:20", bad_request("Bad Request: user not found"))
+
+    result = await service.rollback_all(CHAT_ID, HOUR, moderator_id=MODERATOR)
+
+    assert not result.ok
+    assert (result.lifted, result.failed) == ((10,), (20,))
+    assert await revoked_at(repos, mute) == NOW
+    assert await revoked_at(repos, ban) is None
+    assert texts.ROLLBACK_MUTE_DONE.format(period="1 ч", count=1) in result.text
+    assert texts.ROLLBACK_FAILED.format(count=1, error="") not in result.text
+    assert "Не удалось: 1." in result.text
+
+
 # --- хендлеры -----------------------------------------------------------------
 
 
@@ -474,7 +543,11 @@ class FakeMessage:
         self.answers.append(text)
 
 
-HANDLERS = {"unmuteall": cmd_unmuteall, "unbanall": cmd_unbanall}
+HANDLERS = {
+    "unmuteall": cmd_unmuteall,
+    "unbanall": cmd_unbanall,
+    "rollback": cmd_rollback,
+}
 
 
 async def call(
@@ -530,7 +603,11 @@ async def test_private_chat_is_refused(db: aiosqlite.Connection, name: str) -> N
 
 @pytest.mark.parametrize(
     ("name", "usage"),
-    [("unmuteall", texts.ROLLBACK_MUTE_USAGE), ("unbanall", texts.ROLLBACK_BAN_USAGE)],
+    [
+        ("unmuteall", texts.ROLLBACK_MUTE_USAGE),
+        ("unbanall", texts.ROLLBACK_BAN_USAGE),
+        ("rollback", texts.ROLLBACK_USAGE),
+    ],
 )
 @pytest.mark.parametrize("args", ["", " всех", " 2h всех"])
 async def test_without_duration_shows_usage(
@@ -567,3 +644,20 @@ async def test_handler_rolls_back_and_reports_count(db: aiosqlite.Connection) ->
     [event] = await repos.events.recent(chat_id=CHAT_ID)
     assert event.action == "manual:unmuteall"
     assert event.findings[0]["moderator_id"] == MODERATOR
+
+
+async def test_rollback_handler_lifts_mutes_and_bans(db: aiosqlite.Connection) -> None:
+    repos = make_repos(db)
+    real = int(__import__("time").time())
+    await repos.punishments.add(CHAT_ID, 10, "mute", source="auto", now=real - 10 * MINUTE)
+    await repos.punishments.add(CHAT_ID, 20, "ban", source="auto", now=real - 5 * MINUTE)
+
+    message, bot, repos = await call("rollback", "!откат 1ч", db)
+
+    [answer] = message.answers
+    assert texts.ROLLBACK_MUTE_DONE.format(period="1 ч", count=1) in answer
+    assert texts.ROLLBACK_BAN_DONE.format(period="1 ч", count=1) in answer
+    assert [args[1] for args, _ in bot.of("restrict_chat_member")] == [10]
+    assert [args[1] for args, _ in bot.of("unban_chat_member")] == [20]
+    actions = {event.action for event in await repos.events.recent(chat_id=CHAT_ID)}
+    assert actions == {"manual:unmuteall", "manual:unbanall"}

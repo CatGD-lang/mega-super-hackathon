@@ -57,6 +57,23 @@ def test_allow_list_has_priority_over_deny_list() -> None:
     assert detector.detect(content) == ()
 
 
+def test_allowed_channel_title_matches_whole_value() -> None:
+    """Заголовок сравнивается целиком: «Telegram» ≠ «Telegram News»."""
+    lists = LinkLists(allow_channels=frozenset({"telegram"}))
+
+    assert lists.is_allowed_channel(title="Telegram")
+    assert lists.is_allowed_channel(title="  TELEGRAM  ")
+    assert not lists.is_allowed_channel(title="Telegram News")
+    assert not lists.is_allowed_channel(title="Telegram Recruitment")
+
+
+def test_allowed_channel_username_has_priority_over_title() -> None:
+    lists = LinkLists(allow_channels=frozenset({"telegram"}))
+
+    assert lists.is_allowed_channel(username="Telegram", title="Telegram News")
+    assert not lists.is_allowed_channel(title="Telegram News")
+
+
 def test_forward_from_user_deny_by_id() -> None:
     # Правило forward_deny проверяет chat_ids/usernames от forward_from_chat
     # и usernames от forward_from

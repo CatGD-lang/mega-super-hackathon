@@ -184,6 +184,44 @@ async def test_sessions_expire_and_switch_org(db) -> None:
     assert await portal.resolve_session(db, "", now=2000) is None
 
 
+async def test_resolve_session_works_on_read_only_connection(db) -> None:
+    """Чтение сессии не должно писать в БД: API открывает ``query_only``."""
+    token = await portal.create_session(db, OWNER, now=1000)
+    await db.execute("PRAGMA query_only=ON")
+    try:
+        assert await portal.resolve_session(db, token, now=1000 + portal.SESSION_TTL) is None
+        assert (await portal.resolve_session(db, token, now=1100))["telegram_id"] == OWNER
+    finally:
+        await db.execute("PRAGMA query_only=OFF")
+
+    # Просроченная сессия осталась в таблице: чистит отдельный вызов.
+    async with db.execute("SELECT COUNT(*) AS n FROM portal_sessions") as cur:
+        assert int((await cur.fetchone())["n"]) == 1
+    assert await portal.purge_expired_sessions(db, now=1000 + portal.SESSION_TTL) == 1
+
+
+async def test_insert_code_retries_on_collision(db, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Короткий код мог совпасть с уже существующим: повторяем, а не падаем."""
+    org = await portal.create_org(db, OWNER)
+    other = await portal.create_org(db, MEMBER)
+    # Занимаем код, который генератор выдаст первым: вставка упрётся в PRIMARY KEY.
+    await db.execute(
+        "INSERT INTO portal_codes(code, org_id, kind, role_key, telegram_id, "
+        "created_at, expires_at) VALUES ('AABBCCDD', ?, 'connect', 'owner', ?, 1, 999999)",
+        (other["id"], MEMBER),
+    )
+    await db.commit()
+
+    original = portal._new_code
+    codes = iter(["AABBCCDD", "EEFF0011"])
+    monkeypatch.setattr(portal, "_new_code", lambda: next(codes))
+    try:
+        issued = await portal.create_connect_code(db, org["id"], OWNER, now=1000)
+    finally:
+        monkeypatch.setattr(portal, "_new_code", original)
+    assert issued["code"] == "EEFF0011"
+
+
 async def test_members_feed_reflects_invites(db) -> None:
     org = await portal.create_org(db, OWNER)
     await portal.register_account(db, MEMBER, "secret123")

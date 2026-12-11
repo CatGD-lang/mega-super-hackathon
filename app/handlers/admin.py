@@ -20,6 +20,7 @@ from app.db.repositories import Repositories
 from app.filters.roles import user_access
 from app.keyboards import admin as review_keys
 from app.keyboards.admin import parse_review_callback
+from app.middlewares.throttle import CallbackThrottleMiddleware
 from app.services.moderation import ModerationService
 from app.texts import ru
 
@@ -39,6 +40,8 @@ DECISION_TEXTS = {
 def build_router() -> Router:
     """Роутер callback-ов ручной проверки."""
     router = Router(name="admin")
+    # Двойной клик по одной и той же кнопке не должен слать два решения.
+    router.callback_query.middleware(CallbackThrottleMiddleware())
     router.callback_query.register(on_review_callback, F.data.startswith("review:"))
     return router
 
@@ -71,7 +74,14 @@ async def on_review_callback(
         await _answer(callback, ru.ADMIN_ONLY, alert=True)
         return
 
-    resolution = await moderation.resolve_review(event_id, action, moderator_id=user.id)
+    try:
+        resolution = await moderation.resolve_review(event_id, action, moderator_id=user.id)
+    except Exception:
+        # Сбой БД/Telegram не должен оставлять кнопку «крутиться»: отвечаем
+        # алертом, иначе админ думает, что решение принято.
+        logger.exception("не удалось применить решение по событию %s", event_id)
+        await _answer(callback, ru.REVIEW_FAILED, alert=True)
+        return
     if resolution is None:
         await _answer(callback, ru.REVIEW_STALE, alert=True)
         await _drop_keyboard(callback)

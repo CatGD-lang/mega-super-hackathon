@@ -14,8 +14,6 @@
 
 from __future__ import annotations
 
-import os
-
 import aiosqlite
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
@@ -27,14 +25,9 @@ from aiogram.types import (
 
 from app.services import portal
 from app.texts import ru
+from app.utils.settings import Settings
 
 CALLBACK_PREFIX = "portal"
-
-DEFAULT_SITE_URL = "http://127.0.0.1:8090/"
-
-
-def site_url() -> str:
-    return os.environ.get("SITE_URL", "").strip() or DEFAULT_SITE_URL
 
 
 def build_router() -> Router:
@@ -65,7 +58,9 @@ def start_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-async def on_create(callback: CallbackQuery, db: aiosqlite.Connection) -> None:
+async def on_create(
+    callback: CallbackQuery, db: aiosqlite.Connection, app_settings: Settings
+) -> None:
     if callback.from_user is None or callback.message is None:
         await callback.answer()
         return
@@ -85,13 +80,17 @@ async def on_create(callback: CallbackQuery, db: aiosqlite.Connection) -> None:
     await callback.answer()
     try:
         await callback.message.answer(
-            ru.PORTAL_ORG_CREATED.format(name=org["name"], org_id=org["id"], site_url=site_url())
+            ru.PORTAL_ORG_CREATED.format(
+                name=org["name"], org_id=org["id"], site_url=app_settings.site_url
+            )
         )
     except TelegramAPIError:
         pass
 
 
-async def on_code(callback: CallbackQuery, db: aiosqlite.Connection) -> None:
+async def on_code(
+    callback: CallbackQuery, db: aiosqlite.Connection, app_settings: Settings
+) -> None:
     if callback.from_user is None or callback.message is None:
         await callback.answer()
         return
@@ -100,7 +99,7 @@ async def on_code(callback: CallbackQuery, db: aiosqlite.Connection) -> None:
         await callback.answer(ru.PORTAL_NO_ORGS, show_alert=True)
         return
     if len(orgs) == 1:
-        await _send_code(callback, db, int(orgs[0]["id"]))
+        await _send_code(callback, db, int(orgs[0]["id"]), app_settings)
         return
     await callback.answer()
     buttons = [
@@ -121,15 +120,22 @@ async def on_code(callback: CallbackQuery, db: aiosqlite.Connection) -> None:
         pass
 
 
-async def on_code_org(callback: CallbackQuery, db: aiosqlite.Connection) -> None:
+async def on_code_org(
+    callback: CallbackQuery, db: aiosqlite.Connection, app_settings: Settings
+) -> None:
     parts = (callback.data or "").split(":")
     if len(parts) != 3 or not parts[2].isdigit():
         await callback.answer()
         return
-    await _send_code(callback, db, int(parts[2]))
+    await _send_code(callback, db, int(parts[2]), app_settings)
 
 
-async def _send_code(callback: CallbackQuery, db: aiosqlite.Connection, org_id: int) -> None:
+async def _send_code(
+    callback: CallbackQuery,
+    db: aiosqlite.Connection,
+    org_id: int,
+    app_settings: Settings,
+) -> None:
     if callback.from_user is None or callback.message is None:
         await callback.answer()
         return
@@ -147,7 +153,7 @@ async def _send_code(callback: CallbackQuery, db: aiosqlite.Connection, org_id: 
                 name=name,
                 code=code["code"],
                 minutes=portal.CONNECT_CODE_TTL // 60,
-                site_url=site_url(),
+                site_url=app_settings.site_url,
             )
         )
     except TelegramAPIError:

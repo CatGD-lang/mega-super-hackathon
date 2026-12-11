@@ -49,27 +49,28 @@ def _split_statements(script: str) -> list[str]:
 
 
 async def _run_script(conn: aiosqlite.Connection, script: str) -> None:
-    """Выполнить миграцию; уже существующие колонки (``ADD COLUMN``) не ошибка.
+    """Выполнить миграцию одной транзакцией.
 
-    SQLite не умеет ``ADD COLUMN IF NOT EXISTS``. Если БД восстановлена из
-    копии, где колонка уже есть, а записи в ``schema_migrations`` нет,
-    повторяем скрипт по одному выражению и пропускаем только такие ALTER.
+    ``executescript`` коммитит до и после скрипта, поэтому падение на
+    середине оставляло схему наполовину применённой. Здесь все выражения
+    идут по одному внутри явной транзакции: ошибка откатывает миграцию
+    целиком. Уже существующие колонки (``ADD COLUMN``) не ошибка — SQLite
+    не умеет ``ADD COLUMN IF NOT EXISTS``, а БД могли восстановить из копии,
+    где колонка есть, без записи в ``schema_migrations``.
     """
+    statements = _split_statements(script)
+    await conn.execute("BEGIN IMMEDIATE")
     try:
-        await conn.executescript(script)
-    except sqlite3.OperationalError as exc:
-        if "duplicate column name" not in str(exc):
-            raise
-    else:
-        return
-
-    for statement in _split_statements(script):
-        try:
-            await conn.execute(statement)
-        except sqlite3.OperationalError as exc:
-            if "duplicate column name" not in str(exc):
-                raise
-    await conn.commit()
+        for statement in statements:
+            try:
+                await conn.execute(statement)
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc):
+                    raise
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
 
 
 async def init_db(

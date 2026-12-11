@@ -117,3 +117,16 @@ def test_reserved_telegram_paths_are_not_mentions() -> None:
     assert not any(
         link.kind is LinkKind.MENTION and link.username == "joinchat" for link in result.links
     )
+
+
+def test_bare_domain_label_length_is_bounded() -> None:
+    """Очень длинный «домен» не должен превращаться в ссылку (и в квадратичный поиск)."""
+    assert extract_links("a" * 500 + ".com").links == ()
+
+    result = extract_links("example.com")
+    assert [link.domain for link in result.links if link.kind is LinkKind.URL] == ["example.com"]
+
+
+def test_telegram_domain_is_not_duplicated_by_bare_domain_scan() -> None:
+    result = extract_links("пиши в t.me/durov")
+    assert [link.kind for link in result.links] == [LinkKind.MENTION]

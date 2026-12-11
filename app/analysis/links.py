@@ -61,10 +61,12 @@ TRAILING_PUNCTUATION = ".,;:!?)]}>\"'"
 URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"'\[\]{}]+", re.IGNORECASE)
 # Голый домен без схемы: «pornhub.com», «spankbang.com/video».
 # Не матчит email и часть уже найденного URL: перед доменом не должно
-# быть буквы, цифры, «@», точки, слэша или дефиса.
+# быть буквы, цифры, «@», точки, слэша или дефиса. Длины метки и число
+# меток ограничены (RFC 1035: метка <= 63, имя <= 253), иначе перебор
+# стартовых позиций на длинном тексте даёт квадратичное время.
 BARE_DOMAIN_RE = re.compile(
-    r"(?<![\w@./-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}"
-    r"(?:/[^\s<>\"'\[\]{}]*)?",
+    r"(?<![\w@./-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,10}[a-z]{2,24}"
+    r"(?:/[^\s<>\"'\[\]{}]{0,2048})?",
     re.IGNORECASE,
 )
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -187,7 +189,7 @@ def _other_links(text: str) -> list[Link]:
     for match in URL_RE.finditer(text):
         url = _trim(match.group(0))
         domain = _domain_of(url)
-        if domain is None:
+        if domain is None or domain in TELEGRAM_DOMAINS:
             continue
         is_ip = bool(IP_HOST_RE.match(domain))
         found.append(
@@ -202,7 +204,9 @@ def _other_links(text: str) -> list[Link]:
     for match in BARE_DOMAIN_RE.finditer(text):
         url = _trim(match.group(0))
         domain = _domain_of(url)
-        if domain is None:
+        if domain is None or domain in TELEGRAM_DOMAINS:
+            # Telegram-ссылки уже разобраны отдельно: иначе один и тот же
+            # инвайт попадал в находки дважды (invite и url).
             continue
         found.append(
             Link(

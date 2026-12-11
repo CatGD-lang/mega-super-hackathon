@@ -116,6 +116,32 @@ class RollbackService:
         """Разбанить всех, кого бот забанил за ``window`` секунд."""
         return await self._rollback(BAN_MODE, chat_id, window, moderator_id)
 
+    async def rollback_all(
+        self, chat_id: int, window: int, *, moderator_id: int | None
+    ) -> RollbackResult:
+        """Снять и муты, и баны бота за окно — одна команда ``/rollback``.
+
+        Каждый вид откатывается своим проходом: у мута и бана разные вызовы
+        Telegram и разные записи журнала. Пустые проходы в ответ не попадают.
+        """
+        period = format_duration(window)
+        mute = await self.unmute_all(chat_id, window, moderator_id=moderator_id)
+        ban = await self.unban_all(chat_id, window, moderator_id=moderator_id)
+        # Ошибку прав (или иную причину ``ok=False``) нельзя проглотить:
+        # иначе на «снимать нечего» жалоба на права потеряется.
+        parts = [
+            result.text for result in (mute, ban) if result.lifted or result.failed or not result.ok
+        ]
+        if not parts:
+            return RollbackResult(True, texts.ROLLBACK_NONE.format(period=period))
+        return RollbackResult(
+            mute.ok and ban.ok and not (mute.failed or ban.failed),
+            "\n".join(parts),
+            mute.lifted + ban.lifted,
+            mute.failed + ban.failed,
+            ban.event_id or mute.event_id,
+        )
+
     async def candidates(self, chat_id: int, kind: str, window: int, *, now: int) -> list[int]:
         """Участники с действующими наказаниями ``kind`` от бота за окно, по порядку выдачи."""
         async with self.repos.punishments.conn.execute(

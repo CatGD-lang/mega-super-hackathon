@@ -140,6 +140,35 @@ def test_dashboard_aggregates(client) -> None:
     assert data["categories"][0]["count"] >= data["categories"][-1]["count"]
 
 
+@pytest.fixture
+async def client_with_old_event(seeded, db) -> TestClient:
+    """Клиент с событием трёхдневной давности: вне суток, но внутри недели."""
+    repos = Repositories.from_connection(db)
+    base = int(time.time())
+    await repos.events.add(
+        CHAT_ID,
+        verdict="block",
+        score=70,
+        findings=[{"rule_id": "caps_lock", "category": "FLOOD", "score": 70}],
+        rule_id="caps_lock",
+        now=base - 3 * 86400,
+    )
+    await db.commit()
+    return TestClient(create_app(seeded["path"]))
+
+
+def test_dashboard_days_window_and_week_categories(client_with_old_event) -> None:
+    """KPI и график — за выбранный период, категории — всегда за неделю.
+
+    Старое событие не попадает в суточные KPI, но остаётся в категориях.
+    """
+    data = client_with_old_event.get("/api/dashboard", params={"days": 1}).json()
+    assert data["kpis"]["events_total"] == 3
+    assert all(point["total"] <= 3 for point in data["daily"])
+    codes = {c["code"] for c in data["categories"]}
+    assert "FLOOD" in codes
+
+
 def test_rules_and_graph(client) -> None:
     rules = client.get("/api/rules", params={"chat_id": CHAT_ID}).json()
     assert rules["chat_id"] == CHAT_ID

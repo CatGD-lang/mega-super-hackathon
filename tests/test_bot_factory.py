@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import aiosqlite
 from aiogram import Bot, Dispatcher
 
-from app.bot import build_app, create_bot, create_dispatcher
+import app.bot as bot_module
+from app.bot import App, build_app, create_bot, create_dispatcher
 from app.db.database import MIGRATIONS_DIR
 from app.utils.settings import Settings
 
@@ -45,5 +48,85 @@ async def test_build_app_runs_migrations(tmp_path) -> None:
             row = await cur.fetchone()
         assert row[0] == len(list(MIGRATIONS_DIR.glob("*.sql")))
         assert {r.name for r in app.dispatcher.sub_routers} >= ROUTERS
+    finally:
+        await app.close()
+
+
+class _FakeSession:
+    async def close(self) -> None:
+        pass
+
+
+async def test_maintenance_loop_reports_expired_and_survives_send_error(
+    db: aiosqlite.Connection, monkeypatch
+) -> None:
+    """Фоновый таймер снимает истёкшие режимы и не падает из-за одного чата."""
+    sent: list[tuple[int, str]] = []
+    delivered = asyncio.Event()
+
+    class FakeBot:
+        session = _FakeSession()
+
+        async def send_message(self, chat_id: int, text: str) -> None:
+            if chat_id == -2:
+                raise RuntimeError("бот не может писать в чат")
+            sent.append((chat_id, text))
+            delivered.set()
+
+    class FakeLockdown:
+        calls = 0
+
+        def __init__(self, bot: object, conn: object) -> None:
+            pass
+
+        async def expire_due(self) -> list[tuple[int, str]]:
+            FakeLockdown.calls += 1
+            if FakeLockdown.calls == 1:
+                return [(-1, "ro истёк"), (-2, "raid истёк")]
+            await asyncio.sleep(0)
+            return []
+
+    monkeypatch.setattr(bot_module, "LockdownService", FakeLockdown)
+    monkeypatch.setattr(bot_module, "LOCKDOWN_CHECK_SECONDS", 0.0)
+
+    app = App(  # type: ignore[arg-type]
+        settings=make_settings(), conn=db, bot=FakeBot(), dispatcher=None
+    )
+    app.start_maintenance()
+    try:
+        await asyncio.wait_for(delivered.wait(), timeout=5)
+        for _ in range(10):
+            if FakeLockdown.calls >= 2:
+                break
+            await asyncio.sleep(0)
+        assert FakeLockdown.calls >= 2  # ошибка отправки не остановила цикл
+        assert sent == [(-1, "ro истёк")]
+    finally:
+        await app.close()
+
+    assert app._maintenance is None
+
+
+async def test_start_maintenance_is_idempotent(db: aiosqlite.Connection, monkeypatch) -> None:
+    class IdleBot:
+        session = _FakeSession()
+
+    class FakeLockdown:
+        def __init__(self, bot: object, conn: object) -> None:
+            pass
+
+        async def expire_due(self) -> list[tuple[int, str]]:
+            await asyncio.sleep(3600)
+            return []
+
+    monkeypatch.setattr(bot_module, "LockdownService", FakeLockdown)
+    app = App(  # type: ignore[arg-type]
+        settings=make_settings(), conn=db, bot=IdleBot(), dispatcher=None
+    )
+    app.start_maintenance()
+    first = app._maintenance
+    try:
+        app.start_maintenance()
+        assert app._maintenance is first
     finally:
         await app.close()

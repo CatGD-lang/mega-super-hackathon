@@ -216,11 +216,16 @@ class LinkLists:
         return False
 
     def is_allowed_channel(self, username: str | None = None, title: str | None = None) -> bool:
+        """Канал в белом списке.
+
+        Название сверяется целиком, а не подстрокой: иначе канал
+        «telegram recruit_example» попадал в белый список из-за слова
+        «telegram» и обнулял правило `forward_deny` из чёрного списка.
+        """
         if username:
             return username.lower() in self.allow_channels
         if title:
-            lowered = title.lower()
-            return any(channel in lowered for channel in self.allow_channels)
+            return title.strip().lower() in self.allow_channels
         return False
 
     def is_denied_channel(self, username: str | None = None, title: str | None = None) -> bool:

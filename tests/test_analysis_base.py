@@ -125,6 +125,13 @@ def test_sensitive_rule_not_punished() -> None:
 
 
 def test_sensitive_plus_punishable_rule_stays_punishable() -> None:
+    """Самоповреждение отменяет наказание, даже если рядом сработал спам.
+
+    Действие становится REVIEW: сообщение не удаляется автоматически, а
+    уходит админам, и автору отправляется ссылка на помощь. Наказывать
+    человека в кризисном состоянии нельзя, даже если в том же сообщении
+    была реклама.
+    """
     verdict = aggregate(
         [
             make_finding(
@@ -142,9 +149,9 @@ def test_sensitive_plus_punishable_rule_stays_punishable() -> None:
             ),
         ]
     )
-    assert verdict.action is VerdictAction.BLOCK
-    assert verdict.no_punish is False
-    assert verdict.punishable is True
+    assert verdict.action is VerdictAction.REVIEW
+    assert verdict.no_punish is True
+    assert verdict.punishable is False
 
 
 def test_custom_thresholds() -> None:
@@ -158,6 +165,30 @@ def test_custom_thresholds() -> None:
 def test_invalid_thresholds() -> None:
     with pytest.raises(ValueError, match="review_threshold"):
         aggregate([], review_threshold=80, block_threshold=70)
+
+
+def test_zero_review_threshold_does_not_flag_clean_text() -> None:
+    """`/threshold 0 70`: порог 0 не должен отправлять на проверку чистый текст."""
+    verdict = aggregate([], review_threshold=0, block_threshold=70)
+
+    assert verdict.action is VerdictAction.ALLOW
+    assert verdict.score == 0
+    assert verdict.triggered is False
+
+
+def test_zero_block_threshold_does_not_block_clean_text() -> None:
+    """`/threshold 0 0` невозможен, но block=0 не должен блокировать пустоту."""
+    verdict = aggregate([], review_threshold=0, block_threshold=0)
+
+    assert verdict.action is VerdictAction.ALLOW
+
+
+def test_zero_review_threshold_flags_any_finding() -> None:
+    """А вот любая находка при пороге 0 — уже повод для проверки."""
+    verdict = aggregate([make_finding(score=5)], review_threshold=0, block_threshold=70)
+
+    assert verdict.action is VerdictAction.REVIEW
+    assert verdict.triggered is True
 
 
 def test_analysis_input_normalized_fallback() -> None:

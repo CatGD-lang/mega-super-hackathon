@@ -66,11 +66,15 @@ class FakeSeen:
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail
         self.calls: list[tuple[int, int, dict]] = []
+        self.known: set[int] = set()
 
-    async def touch(self, chat_id: int, user_id: int, **kwargs: object) -> None:
+    async def touch(self, chat_id: int, user_id: int, **kwargs: object) -> bool:
         if self.fail:
             raise RuntimeError("база недоступна")
         self.calls.append((chat_id, user_id, kwargs))
+        is_new = user_id not in self.known
+        self.known.add(user_id)
+        return is_new
 
 
 def fake_repos(seen: FakeSeen) -> object:
@@ -166,6 +170,51 @@ async def test_repeated_touch_is_debounced_until_interval_or_change() -> None:
     await middleware(handler, make_message(user=human(username="alice2")), data)
     assert len(seen.calls) == 3  # окно прошло - обновляем last_seen
     assert handler.calls == 4
+
+
+async def test_first_message_flag_is_true_for_new_author() -> None:
+    """Политика первого сообщения читает флаг из данных middleware."""
+    seen, handler = FakeSeen(), Handler()
+    middleware = SeenUsersMiddleware()
+    data = {"repos": fake_repos(seen)}
+
+    await middleware(handler, make_message(user=human()), data)
+
+    assert data["seen_user_is_new"] is True
+
+
+async def test_first_message_flag_is_false_for_returning_author() -> None:
+    clock = Clock()
+    seen, handler = FakeSeen(), Handler()
+    # interval=0: антидребезг не мешает второму касанию дойти до репозитория.
+    middleware = SeenUsersMiddleware(interval=0, clock=clock)
+    data = {"repos": fake_repos(seen)}
+
+    await middleware(handler, make_message(user=human()), data)
+    clock.now = 5
+    await middleware(handler, make_message(user=human()), data)
+
+    assert data["seen_user_is_new"] is False
+
+
+async def test_cache_evicts_oldest_tenth_instead_of_clearing() -> None:
+    """При переполнении кеша уходят самые старые записи, а не весь кеш."""
+    clock = Clock()
+    seen = FakeSeen()
+    middleware = SeenUsersMiddleware(interval=60, clock=clock, max_cache=10)
+    data = {"repos": fake_repos(seen)}
+
+    for user_id in range(10):
+        clock.now = float(user_id)
+        await middleware(Handler(), make_message(user=human(user_id)), data)
+    assert len(middleware._cache) == 10
+
+    clock.now = 100.0
+    await middleware(Handler(), make_message(user=human(99)), data)
+
+    assert len(middleware._cache) == 10
+    assert (CHAT_ID, 0) not in middleware._cache  # самый старый вытеснен
+    assert (CHAT_ID, 99) in middleware._cache
 
 
 async def test_message_is_stored_in_real_db(db: aiosqlite.Connection) -> None:

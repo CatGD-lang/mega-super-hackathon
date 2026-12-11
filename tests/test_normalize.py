@@ -119,6 +119,19 @@ def test_normalize_does_not_break_plain_english() -> None:
     assert normalize_text("Telegram channel") == "telegram channel"
 
 
+def test_leet_decode_does_not_eat_numbers() -> None:
+    """Одиночная цифра декодируется только между буквами: «x10» не станет «xlo»."""
+    assert normalize_text("x10") == "x10"
+    assert normalize_text("у6ей23") == "убей23"
+    assert normalize_text("Билет 10 на поезд") == "билет 10 на поезд"
+
+
+def test_normalize_link_text_glues_letters_of_the_domain() -> None:
+    """Разрядка внутри домена: «t . m e / + AbCd» — по-прежнему инвайт."""
+    assert normalize_link_text("t . m e / + AbCd") == "t.me/+abcd"
+    assert normalize_link_text("t . m e/+AbCd") == "t.me/+abcd"
+
+
 def test_normalize_joins_spaced_letters_only_for_words() -> None:
     assert normalize_text("я и ты") == "я и ты"
     assert normalize_text("в с е м") == "всем"

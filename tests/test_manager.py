@@ -106,7 +106,12 @@ class HungDetector:
 
 
 @pytest.mark.asyncio
-async def test_manager_total_timeout_returns_allow() -> None:
+async def test_manager_total_timeout_returns_review() -> None:
+    """Общий таймаут — fail-closed: решение уходит на ручную проверку.
+
+    Раньше здесь возвращался ALLOW, поэтому при медленном детекторе даже
+    сообщение с force_action: block проходило как чистое.
+    """
     # Общий таймаут намного меньше таймаута детектора: срабатывает именно он.
     hung = HungDetector()
     slow_manager = create_manager(
@@ -117,8 +122,9 @@ async def test_manager_total_timeout_returns_allow() -> None:
         verdict = await slow_manager.analyze(AnalysisContext(text="Переходи в наш телеграм-канал"))
     finally:
         hung.release.set()
-    # Находка зависшего детектора (80, block) не учтена: ALLOW без находок.
-    assert verdict.action == VerdictAction.ALLOW
+    # Находок нет, но вердикт не ALLOW: админ проверит сообщение сам.
+    assert verdict.action == VerdictAction.REVIEW
+    assert verdict.degraded is True
     assert not verdict.findings
 
 

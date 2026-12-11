@@ -26,6 +26,9 @@ DATABASE_PATH: str = "data/bot.db"
 # 0 — не удалять.
 NOTICE_TTL: int = 60
 
+# Адрес панели «Щит-Контур»: бот присылает его в ЛС вместе с кодом подключения.
+SITE_URL: str = "http://127.0.0.1:8090/"
+
 # Любое из полей можно не заполнять и задать переменной окружения:
 # BOT_TOKEN, ALLOWED_CHAT_IDS (через запятую), LOG_LEVEL, LOG_FILE,
-# DATABASE_PATH, NOTICE_TTL.
+# DATABASE_PATH, NOTICE_TTL, SITE_URL.

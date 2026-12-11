@@ -6,7 +6,15 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from aiogram.enums import MessageEntityType
-from aiogram.types import Chat, MessageEntity, MessageOriginChannel, MessageOriginHiddenUser
+from aiogram.types import (
+    Chat,
+    MessageEntity,
+    MessageOriginChannel,
+    MessageOriginChat,
+    MessageOriginHiddenUser,
+    MessageOriginUser,
+    User,
+)
 
 from app.filters.chat import SupportedChatFilter
 from app.handlers.moderation import on_edited_message, on_message
@@ -54,9 +62,6 @@ def make_message(**overrides: object) -> SimpleNamespace:
         "entities": (),
         "caption_entities": (),
         "forward_origin": None,
-        "forward_from": None,
-        "forward_from_chat": None,
-        "forward_sender_name": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -133,6 +138,45 @@ async def test_hidden_forward_sender_is_mapped() -> None:
     await on_message(make_message(forward_origin=origin), service)  # type: ignore[arg-type]
 
     assert service.requests[0].forwarded == {"forward_sender_name": "Аноним"}
+
+
+async def test_plain_message_has_no_forward_source() -> None:
+    """Устаревшие forward_from* не читаются: источник берём только из forward_origin."""
+    service = FakeModeration()
+    message = make_message()
+    message.forward_from_chat = SimpleNamespace(id=-1009, title="Канал", username="channel")
+    message.forward_from = SimpleNamespace(id=1, username="someone")
+
+    await on_message(message, service)  # type: ignore[arg-type]
+
+    assert service.requests[0].forwarded is None
+    assert service.requests[0].forward_from is None
+
+
+async def test_forward_origin_user_is_mapped() -> None:
+    service = FakeModeration()
+    origin = MessageOriginUser(
+        type="user",
+        date=datetime.now(UTC),
+        sender_user=User(id=4242, is_bot=False, first_name="Иван", username="ivan"),
+    )
+    await on_message(make_message(forward_origin=origin), service)  # type: ignore[arg-type]
+
+    assert service.requests[0].forwarded == {"forward_from": {"id": 4242, "username": "ivan"}}
+
+
+async def test_forward_origin_chat_is_mapped() -> None:
+    service = FakeModeration()
+    origin = MessageOriginChat(
+        type="chat",
+        date=datetime.now(UTC),
+        sender_chat=Chat(id=-100555, type="group", title="Группа", username="grp"),
+    )
+    await on_message(make_message(forward_origin=origin), service)  # type: ignore[arg-type]
+
+    assert service.requests[0].forwarded == {
+        "forward_from_chat": {"id": -100555, "title": "Группа", "username": "grp"}
+    }
 
 
 async def test_supported_chat_filter() -> None:

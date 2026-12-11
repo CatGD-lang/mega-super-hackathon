@@ -52,30 +52,35 @@ class SeenUsersMiddleware(BaseMiddleware):
     ) -> Any:
         repos = data.get("repos")
         if isinstance(event, Message) and event.chat.type in GROUP_TYPES and repos is not None:
-            await self._remember(repos, event)
+            # Флаг для политики первого сообщения: автор пишет в этот чат
+            # впервые. Заполняется до вызова хендлера, иначе он всегда
+            # видел False и уведомление о новичке не срабатывало.
+            data["seen_user_is_new"] = await self._remember(repos, event)
         return await handler(event, data)
 
-    async def _remember(self, repos: Repositories, message: Message) -> None:
+    async def _remember(self, repos: Repositories, message: Message) -> bool:
+        is_new = False
         # Вступившие: служебное сообщение надёжнее chat_member, он требует прав админа.
         for user in message.new_chat_members or ():
             await self._touch(repos, message.chat.id, user, joined=True)
         user = message.from_user
         if user is not None:
-            await self._touch(repos, message.chat.id, user)
+            is_new = await self._touch(repos, message.chat.id, user)
+        return is_new
 
     async def _touch(
         self, repos: Repositories, chat_id: int, user: User, *, joined: bool = False
-    ) -> None:
+    ) -> bool:
         if user.is_bot:
-            return
+            return False
         key = (chat_id, user.id)
         now = self.clock()
         cached = self._cache.get(key)
         same = cached is not None and cached[:2] == (user.username, user.full_name)
         if not joined and same and now - cached[2] < self.interval:
-            return
+            return False
         try:
-            await repos.seen_users.touch(
+            is_new = await repos.seen_users.touch(
                 chat_id,
                 user.id,
                 username=user.username,
@@ -84,7 +89,13 @@ class SeenUsersMiddleware(BaseMiddleware):
             )
         except Exception:
             logger.exception("seen_users: не удалось записать %s в чате %s", user.id, chat_id)
-            return
+            return False
         if len(self._cache) >= self.max_cache:
-            self._cache.clear()
+            # Вытесняем десятую часть самых старых, а не очищаем всё:
+            # полная очистка давала лишние записи в БД по всему чату.
+            overflow = max(1, len(self._cache) // 10)
+            oldest = sorted(self._cache, key=lambda item: self._cache[item][2])[:overflow]
+            for old_key in oldest:
+                self._cache.pop(old_key, None)
         self._cache[key] = (user.username, user.full_name, now)
+        return is_new

@@ -76,6 +76,15 @@ SPACED_SLASH_RE = re.compile(r"\s*/\s*")
 # «t.me/+ AbCd»: пробел между плюсом инвайта и хешем.
 INVITE_PLUS_SPACE_RE = re.compile(r"(?i:(t\.me|telegram\.me|telegram\.dog))/\+\s+(?=[\w-])")
 IDEOGRAPHIC_DOTS = "。｡"
+# Разрядка внутри ссылки: «t . m e / +AbC». Склеиваем только короткие
+# фрагменты из ссылочных символов и только если получился кусок с «.»/«/».
+LINK_FRAGMENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-_+:/@")
+# Фрагмент может быть и куском домена («t.m», «telegram»), и целым хвостом
+# ссылки: важно, что он состоит только из ссылочных символов. Склейка всё
+# равно срабатывает лишь когда в результате есть «.» или «/», поэтому
+# обычный текст не страдает.
+LINK_FRAGMENT_MAX = 12
+DIGIT_RUN_RE = re.compile(r"\d+")
 
 
 def _strip_invisible(text: str) -> str:
@@ -90,28 +99,54 @@ def _scripts(token: str) -> tuple[int, int]:
 
 
 def _decode_token(token: str) -> str:
-    """Раскрыть leet и омоглифы внутри одного слова."""
+    """Раскрыть leet и омоглифы внутри одного слова.
+
+    Цифры раскрываются только когда это действительно leet: одиночная
+    цифра внутри слова («c0л0», «зaк0н»). Числа из двух и более цифр
+    («доход x10», «600») остаются как есть — иначе правило «доход x10»
+    никогда не срабатывает, потому что текст превращается в «доход хио».
+    """
     cyrillic, latin = _scripts(token)
     if not cyrillic and not latin:
         return token
 
+    digits = LEET_CYRILLIC
     value = token
     if cyrillic and latin:
         if cyrillic >= latin:
             value = value.translate(LATIN_TO_CYRILLIC)
-            value = value.translate(LEET_CYRILLIC)
         else:
             value = value.translate(CYRILLIC_TO_LATIN)
-            value = value.translate(LEET_LATIN)
-    elif cyrillic:
-        value = value.translate(LEET_CYRILLIC)
-    else:
-        value = value.translate(LEET_LATIN)
+            digits = LEET_LATIN
+    elif latin:
+        digits = LEET_LATIN
+
+    letters = sum(1 for char in value if char.isalpha())
+    if letters >= 2:
+        value = _decode_leet_digits(value, digits)
 
     letters = sum(1 for char in value if char.isalpha())
     if letters < 2 or letters * 2 < len(value):
         return token
     return REPEATS_RE.sub(r"\1", value)
+
+
+def _decode_leet_digits(token: str, table: dict[int, str]) -> str:
+    """Заменить одиночные цифры внутри слова, не трогая числа."""
+    pieces: list[str] = []
+    last = 0
+    for match in DIGIT_RUN_RE.finditer(token):
+        pieces.append(token[last : match.start()])
+        run = match.group(0)
+        left_letter = match.start() > 0 and token[match.start() - 1].isalpha()
+        right_letter = match.end() < len(token) and token[match.end()].isalpha()
+        if len(run) == 1 and left_letter and right_letter:
+            pieces.append(run.translate(table))
+        else:
+            pieces.append(run)
+        last = match.end()
+    pieces.append(token[last:])
+    return "".join(pieces)
 
 
 def _join_spaced_letters(text: str) -> str:
@@ -120,6 +155,55 @@ def _join_spaced_letters(text: str) -> str:
         lambda match: "".join(char for char in match.group(0) if char not in LETTER_SEPARATORS),
         text,
     )
+
+
+def _is_link_fragment(chunk: str) -> bool:
+    """Короткий кусок ссылки: «t», «.», «m», «e», «/», «+»."""
+    lowered = chunk.lower()
+    return 0 < len(chunk) <= LINK_FRAGMENT_MAX and set(lowered) <= LINK_FRAGMENT_CHARS
+
+
+INVITE_DOMAIN_RE = re.compile(r"(?i)^(?:t\.me|telegram\.me|telegram\.dog)/\+$")
+
+
+def _flush_fragments(run: list[str], result: list[str]) -> None:
+    """Склеить накопленные фрагменты, если из них выходит подобие ссылки."""
+    if not run:
+        return
+    glued = "".join(run)
+    if "." in glued or "/" in glued:
+        result.append(glued)
+    else:
+        # «я и ты» — не ссылка, разрядку не трогаем.
+        result.extend(run)
+    run.clear()
+
+
+def _glue_link_fragments(text: str) -> str:
+    """«t . m e / + AbC» -> «t.me/+AbC».
+
+    Разрядка внутри домена раньше не расклеивалась: «t . m e / +AbCdEf»
+    не давало ни ссылки, ни находки обфускации.
+    """
+    result: list[str] = []
+    run: list[str] = []
+    for chunk in text.split(" "):
+        if _is_link_fragment(chunk):
+            # «example.com/ + 3» — плюс и число вне инвайта не склеиваем:
+            # иначе арифметика «2 + 3» превращалась бы в «+3».
+            if (
+                chunk.isdigit()
+                and run
+                and run[-1] == "+"
+                and not INVITE_DOMAIN_RE.match("".join(run))
+            ):
+                _flush_fragments(run, result)
+            run.append(chunk)
+            continue
+        _flush_fragments(run, result)
+        result.append(chunk)
+    _flush_fragments(run, result)
+    return " ".join(result)
 
 
 def normalize_text(text: str) -> str:
@@ -149,6 +233,7 @@ def normalize_link_text(text: str, *, casefold: bool = True) -> str:
     value = HXXP_RE.sub(lambda match: "http" + match.group(1), value)
     value = BRACKET_DOT_RE.sub(".", value)
     value = SPACED_DOT_RE.sub(".", value)
+    value = _glue_link_fragments(value)
     value = SPACED_SLASH_RE.sub("/", value)
     value = INVITE_PLUS_SPACE_RE.sub(lambda match: f"{match.group(1)}/+", value)
     if casefold:

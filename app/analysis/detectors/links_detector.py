@@ -127,9 +127,15 @@ class LinksDetector:
         ]
 
     def _check_obfuscated(self, extraction: LinkExtraction | None, rule: Rule) -> list[Finding]:
-        if extraction is None or not extraction.obfuscated or not extraction.links:
+        """Обфускация — самодостаточный сигнал.
+
+        Раньше требовалась хотя бы одна разобранная ссылка, поэтому
+        «t . m e / +AbCd» (разрядка, которую не удалось склеить) не давала
+        ни одной находки и проходила как чистое сообщение.
+        """
+        if extraction is None or not extraction.obfuscated:
             return []
-        evidence = extraction.links[0].normalized[:50]
+        evidence = extraction.links[0].normalized[:50] if extraction.links else "obfuscated"
         return [rule.to_finding(self.name, f"obfuscated:{evidence}")]
 
     def _check_ip(self, links: tuple[Link, ...], rule: Rule) -> list[Finding]:
@@ -143,7 +149,7 @@ class LinksDetector:
         return [
             rule.to_finding(self.name, f"email:{link.normalized}")
             for link in links
-            if link.kind is LinkKind.EMAIL
+            if link.kind is LinkKind.EMAIL and not self.lists.is_allowed_link(link)
         ]
 
     def _check_deny_list(self, links: tuple[Link, ...], rule: Rule) -> list[Finding]:

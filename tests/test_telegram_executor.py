@@ -113,8 +113,12 @@ async def test_help_replies_to_source_message() -> None:
 
     _, chat_id, text, kwargs = bot.calls[0]
     assert (chat_id, text) == (CHAT_ID, "помощь")
-    assert kwargs["reply_to_message_id"] == MESSAGE_ID
-    assert kwargs["allow_sending_without_reply"] is True
+    # Актуальный способ: ReplyParameters вместо deprecated reply_to_message_id.
+    reply = kwargs["reply_parameters"]
+    assert reply.message_id == MESSAGE_ID
+    assert reply.allow_sending_without_reply is True
+    assert "reply_to_message_id" not in kwargs
+    assert "allow_sending_without_reply" not in kwargs
 
 
 async def test_missing_user_is_ignored() -> None:

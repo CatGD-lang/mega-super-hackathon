@@ -73,3 +73,30 @@ async def cmd_unbanall(
 ) -> None:
     """``unbanall <срок>``: разбанить тех, кого бот забанил за этот срок."""
     await _run(message, command, bot, repos, moderation, access, "unbanall")
+
+
+@handler("rollback")
+async def cmd_rollback(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    repos: Repositories,
+    moderation: Any = None,
+    access: Access | None = None,
+) -> None:
+    """``rollback <срок>``: снять и муты, и баны бота за этот срок."""
+    if not await ensure_allowed(message, bot, get_spec("rollback"), access):
+        return
+    try:
+        window = parse_window(command.args)
+    except ManualError as exc:
+        await _say(message, moderation, exc.text)
+        return
+    if window is None:
+        await _say(message, moderation, texts.ROLLBACK_USAGE)
+        return
+    service = RollbackService(bot, repos)
+    result = await service.rollback_all(
+        message.chat.id, window, moderator_id=_moderator_id(message)
+    )
+    await _say(message, moderation, result.text)

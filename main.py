@@ -74,6 +74,8 @@ async def run(check: bool) -> int:
             # Меню команд — удобство: без него бот модерирует как обычно.
             logger.exception("не удалось обновить меню команд, продолжаю запуск")
         logger.info("polling запущен, updates: %s", ", ".join(allowed_updates))
+        # Снятие истёкших /ro и /lockdown без действий админа.
+        app.start_maintenance()
         await app.dispatcher.start_polling(app.bot, allowed_updates=allowed_updates)
         return 0
     finally:

@@ -710,11 +710,16 @@ class SeenUsersRepository:
         full_name: str = "",
         joined: bool = False,
         now: int | None = None,
-    ) -> None:
-        """Запомнить или обновить участника; ``joined`` — только что вступил."""
+    ) -> bool:
+        """Запомнить или обновить участника; ``joined`` — только что вступил.
+
+        Возвращает True, если участник в этом чате встретился впервые: это
+        признак первого сообщения. ``first_seen`` при обновлении не меняется,
+        поэтому сравнение с текущим временем отличает INSERT от UPDATE.
+        """
         timestamp = _now(now)
         name = (username or "").lstrip("@") or None
-        await self.conn.execute(
+        async with self.conn.execute(
             """
             INSERT INTO seen_users(chat_id, user_id, username, full_name,
                                    first_seen, last_seen, joined_at)
@@ -724,6 +729,7 @@ class SeenUsersRepository:
                 full_name = excluded.full_name,
                 last_seen = excluded.last_seen,
                 joined_at = COALESCE(excluded.joined_at, seen_users.joined_at)
+            RETURNING first_seen
             """,
             (
                 chat_id,
@@ -734,7 +740,9 @@ class SeenUsersRepository:
                 timestamp,
                 timestamp if joined else None,
             ),
-        )
+        ) as cur:
+            row = await cur.fetchone()
+        is_new = bool(row) and row[0] == timestamp
         if name is not None:
             # Ник мог перейти к другому человеку: у прежнего владельца он устарел.
             await self.conn.execute(
@@ -745,6 +753,7 @@ class SeenUsersRepository:
                 (chat_id, user_id, name),
             )
         await self.conn.commit()
+        return is_new
 
     async def get(self, chat_id: int, user_id: int) -> SeenUser | None:
         async with self.conn.execute(

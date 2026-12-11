@@ -211,7 +211,8 @@ mentions) → агрегация score → вердикт (allow/review/block) �
 - Polling и graceful shutdown.
 - SQLite: схема, миграции (WAL, foreign keys, идемпотентность).
 - Команды `/start`, `/help`, `/ping`, `/id`, `/health`, `/mode`, `/check`,
-  `/stats`, `/wl`, `/settings`, `/threshold`, `/lastlog`, `/diag`.
+  `/stats`, `/wl`, `/settings`, `/threshold`, `/muteduration`, `/banduration`,
+  `/editpolicy`, `/lastlog`, `/diag`.
 - Модерация сообщений, подписей и редактирований.
 - Удаление, варн, мут, бан и уведомления с инлайн-кнопками.
 - Страйки: предупреждение → мут → бан по матрице чата.

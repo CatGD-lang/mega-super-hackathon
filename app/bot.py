@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
+import logging
 from dataclasses import dataclass
 
 import aiosqlite
@@ -21,12 +23,17 @@ from app.middlewares.logging import LoggingMiddleware
 from app.middlewares.seen_users import SeenUsersMiddleware
 from app.services.actions import ActionExecutor
 from app.services.cooldown import Cooldown
+from app.services.lockdown import LockdownService
 from app.services.moderation import ModerationService
 from app.services.telegram_executor import TelegramActionExecutor
 from app.utils.settings import Settings
 
+logger = logging.getLogger(__name__)
+
 # Одно уведомление на пару (чат, автор) не чаще раза в 30 секунд.
 NOTIFY_COOLDOWN_SECONDS = 30
+# Как часто проверять, не истёк ли таймер /ro, /lockdown, /raid.
+LOCKDOWN_CHECK_SECONDS = 60.0
 # Необязательные модули с собственным роутером (подключаются, если файл существует).
 EXTRA_ROUTER_MODULES = ("portal", "lockdown", "queue")
 
@@ -38,8 +45,41 @@ class App:
     bot: Bot
     dispatcher: Dispatcher
     executor: TelegramActionExecutor | None = None
+    _maintenance: asyncio.Task[None] | None = None
+
+    def start_maintenance(self) -> None:
+        """Фоновые задачи: снятие истёкших блокировок без участия админа.
+
+        ``on_startup`` снимает просроченные режимы только при запуске;
+        если бот работал, когда таймер /ro истёк, чат оставался закрытым
+        до следующего вступления участника.
+        """
+        if self._maintenance is None:
+            self._maintenance = asyncio.create_task(self._expire_loop())
+
+    async def _expire_loop(self) -> None:
+        while True:
+            await asyncio.sleep(LOCKDOWN_CHECK_SECONDS)
+            try:
+                expired = await LockdownService(self.bot, self.conn).expire_due()
+                for chat_id, text in expired:
+                    try:
+                        await self.bot.send_message(chat_id, text)
+                    except Exception:
+                        logger.exception("не удалось сообщить о снятии режима в чате %s", chat_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("не удалось проверить истёкшие режимы чатов")
 
     async def close(self) -> None:
+        if self._maintenance is not None:
+            self._maintenance.cancel()
+            try:
+                await self._maintenance
+            except asyncio.CancelledError:
+                pass
+            self._maintenance = None
         if self.executor is not None:
             await self.executor.close()
         await self.bot.session.close()

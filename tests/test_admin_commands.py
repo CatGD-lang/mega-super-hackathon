@@ -10,10 +10,13 @@ from aiogram.filters import CommandObject
 from app.analysis.base import ActionHint, Category, Finding, Severity, aggregate
 from app.db.repositories import Repositories
 from app.handlers.commands import (
+    cmd_banduration,
     cmd_check,
     cmd_diag,
+    cmd_editpolicy,
     cmd_lastlog,
     cmd_mode,
+    cmd_muteduration,
     cmd_settings,
     cmd_stats,
     cmd_threshold,
@@ -399,6 +402,90 @@ async def test_threshold_shows_current_and_rejects_garbage(db: aiosqlite.Connect
 
     await cmd_threshold(message, CommandObject(args="высоко 70"), FakeBot(), repos)  # type: ignore[arg-type]
     assert message.answers[-1] == ru.THRESHOLD_USAGE
+
+
+async def test_muteduration_sets_and_shows_default(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_muteduration(message, CommandObject(args=None), FakeBot(), repos)  # type: ignore[arg-type]
+    assert "1 ч" in message.answers[-1]
+
+    await cmd_muteduration(message, CommandObject(args="2h"), FakeBot(), repos)  # type: ignore[arg-type]
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None and chat.mute_duration == 7200
+    assert "2 ч" in message.answers[-1]
+
+    await cmd_muteduration(message, CommandObject(args="off"), FakeBot(), repos)  # type: ignore[arg-type]
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None and chat.mute_duration == 0
+    assert "навсегда" in message.answers[-1]
+
+
+async def test_muteduration_rejects_garbage(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_muteduration(message, CommandObject(args="30"), FakeBot(), repos)  # type: ignore[arg-type]
+
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None and chat.mute_duration == 3600
+    assert message.answers == [ru.DURATION_USAGE]
+
+
+async def test_banduration_sets_default(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_banduration(message, CommandObject(args="1d"), FakeBot(), repos)  # type: ignore[arg-type]
+
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None and chat.ban_duration == 86400
+    assert "1 д" in message.answers[-1]
+
+
+async def test_editpolicy_sets_and_shows_policy(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_editpolicy(message, CommandObject(args=None), FakeBot(), repos)  # type: ignore[arg-type]
+    assert "<code>reanalyze</code>" in message.answers[-1]
+
+    await cmd_editpolicy(message, CommandObject(args="Удалять"), FakeBot(), repos)  # type: ignore[arg-type]
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None and chat.edit_policy == "delete"
+    assert "<code>delete</code>" in message.answers[-1]
+
+
+async def test_editpolicy_rejects_unknown_value(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_editpolicy(message, CommandObject(args="<b>хаос</b>"), FakeBot(), repos)  # type: ignore[arg-type]
+
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None and chat.edit_policy == "reanalyze"
+    assert "<b>хаос</b>" not in message.answers[-1]
+    assert "&lt;b&gt;" in message.answers[-1]
+
+
+async def test_duration_commands_require_admin(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    message = FakeMessage()
+
+    await cmd_muteduration(message, CommandObject(args="2h"), FakeBot(status="member"), repos)  # type: ignore[arg-type]
+    await cmd_banduration(message, CommandObject(args="2h"), FakeBot(status="member"), repos)  # type: ignore[arg-type]
+    await cmd_editpolicy(message, CommandObject(args="delete"), FakeBot(status="member"), repos)  # type: ignore[arg-type]
+
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None
+    assert (chat.mute_duration, chat.ban_duration, chat.edit_policy) == (3600, 0, "reanalyze")
 
 
 async def test_lastlog_lists_recent_events(db: aiosqlite.Connection) -> None:

@@ -35,7 +35,12 @@ class DedupCache:
 
     ttl: float = DEFAULT_DEDUP_TTL
     clock: Callable[[], float] = time.monotonic
+    # Чистка не на каждом сообщении: скан словаря на каждый вызов — O(n)
+    # при размере трафика за TTL. Просроченные записи всё равно не считаются
+    # дублями, чистка нужна только чтобы память не росла.
+    purge_interval: float = 60.0
     _seen: dict[str, float] = field(default_factory=dict)
+    _last_purge: float = 0.0
 
     def is_duplicate(
         self,
@@ -53,12 +58,18 @@ class DedupCache:
         now = self.clock()
         key = make_key(chat_id, user_id, normalized_text)
         seen_at = self._seen.get(key)
-        self.purge(now)
+        self._maybe_purge(now)
         if seen_at is not None and now - seen_at < self.ttl:
             return True
 
         self._seen[key] = now
         return False
+
+    def _maybe_purge(self, now: float) -> None:
+        if now - self._last_purge < self.purge_interval:
+            return
+        self._last_purge = now
+        self.purge(now)
 
     def purge(self, now: float | None = None) -> int:
         """Удалить просроченные записи, вернуть их количество."""

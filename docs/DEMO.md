@@ -164,7 +164,7 @@ score 30 попадает в диапазон 30–69. Раньше правил
 |---|---|
 | `/start`, `/help` | `tests/test_handlers.py::test_start_and_help` |
 | `/stats`, `/lastlog` (журнал событий) | `tests/test_admin_commands.py::test_stats_counts_events_and_warnings`, `::test_lastlog_lists_recent_events` |
-| `/mode`, `/check`, `/settings`, `/threshold`, `/wl`, `/diag` | `tests/test_admin_commands.py` |
+| `/mode`, `/check`, `/settings`, `/threshold`, `/muteduration`, `/banduration`, `/editpolicy`, `/wl`, `/diag` | `tests/test_admin_commands.py` |
 | Ссылка `t.me/+...` распознаётся и даёт правило `recr_invite_link` | `tests/test_links_detector.py`, `tests/test_manager.py::test_manager_invite_link_triggers`, `tests/test_links.py` |
 | Обфусцированная ссылка `t . me / +...` | `tests/test_normalize.py`, `tests/test_links_detector.py` (`link_obfuscated`), `tests/test_rules_recall.py::test_spaced_invite_blocks` (вердикт block) |
 | Сокращатели (`bit.ly`) | `tests/test_links.py`, `tests/test_links_detector.py` (`link_shortener`) |

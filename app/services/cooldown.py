@@ -20,7 +20,12 @@ class Cooldown:
 
     interval: float
     clock: Callable[[], float] = time.monotonic
+    # Чистка раз в purge_interval секунд, а не на каждое событие: скан
+    # словаря на каждый вызов — O(n), а просроченные ключи и так не
+    # считаются активными.
+    purge_interval: float = 60.0
     _last: dict[Hashable, float] = field(default_factory=dict)
+    _last_purge: float = 0.0
 
     def __post_init__(self) -> None:
         if self.interval < 0:
@@ -32,13 +37,19 @@ class Cooldown:
             return True
 
         now = self.clock()
-        self.purge(now)
+        self._maybe_purge(now)
         last = self._last.get(key)
         if last is not None and now - last < self.interval:
             return False
 
         self._last[key] = now
         return True
+
+    def _maybe_purge(self, now: float) -> None:
+        if now - self._last_purge < self.purge_interval:
+            return
+        self._last_purge = now
+        self.purge(now)
 
     def purge(self, now: float | None = None) -> int:
         """Удалить устаревшие ключи, вернуть их количество."""

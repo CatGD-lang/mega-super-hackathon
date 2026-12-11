@@ -111,5 +111,9 @@ async def ensure_allowed(
     denial = denial_text(spec, access, message.chat.type)
     if denial is None:
         return True
-    await message.answer(denial)
+    try:
+        await message.answer(denial)
+    except TelegramAPIError as exc:
+        # Отказ не должен превращаться в необработанную ошибку апдейта.
+        logger.warning("отказ на /%s не доставлен: %s", spec.name, exc)
     return False

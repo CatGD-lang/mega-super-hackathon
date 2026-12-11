@@ -23,6 +23,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import BaseMiddleware
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import TelegramObject
 
 logger = logging.getLogger(__name__)
@@ -85,8 +86,12 @@ class ThrottleMiddleware(BaseMiddleware):
             del self._last[key]
 
 
-def event_key(event: TelegramObject) -> tuple[int | None, int | None] | None:
-    """Ключ ``(chat_id, user_id)`` для сообщения или callback-а."""
+def event_key(event: TelegramObject) -> tuple[int | None, int | None, str | None] | None:
+    """Ключ ``(chat_id, user_id, callback_data)`` для сообщения или callback-а.
+
+    Для callback-ов в ключ входит ``data``: повторное нажатие той же кнопки
+    гасится, а разные кнопки (решения по разным событиям) не мешают друг другу.
+    """
     user = getattr(event, "from_user", None)
     chat = getattr(event, "chat", None)
     if chat is None:
@@ -98,4 +103,29 @@ def event_key(event: TelegramObject) -> tuple[int | None, int | None] | None:
     user_id = getattr(user, "id", None)
     if chat_id is None and user_id is None:
         return None
-    return chat_id, user_id
+    data = getattr(event, "data", None)
+    return chat_id, user_id, None if data is None else str(data)
+
+
+class CallbackThrottleMiddleware(ThrottleMiddleware):
+    """Троттлинг инлайн-кнопок: повторное нажатие гасим пустым ответом.
+
+    Без ответа на callback у админа «крутится» кнопка и кажется, что бот
+    завис, поэтому отброшенное нажатие подтверждаем без текста.
+    """
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        if self.allow(event):
+            return await handler(event, data)
+        answer = getattr(event, "answer", None)
+        if answer is not None:
+            try:
+                await answer()
+            except TelegramAPIError:
+                logger.debug("callback уже неактуален")
+        return None

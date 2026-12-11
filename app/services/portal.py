@@ -15,10 +15,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import secrets
+import sqlite3
 import time
 from typing import Any
 
@@ -171,7 +173,13 @@ async def register_account(
             raise PortalError("account_exists", "аккаунт уже зарегистрирован")
     await conn.execute(
         "INSERT INTO portal_accounts(telegram_id, password_hash, created_at) VALUES (?, ?, ?)",
-        (telegram_id, hash_password(password), _now(now)),
+        (
+            telegram_id,
+            # PBKDF2 на 120k итераций — десятки миллисекунд; в event loop
+            # это блокирует обработку всех остальных запросов.
+            await asyncio.to_thread(hash_password, password),
+            _now(now),
+        ),
     )
     await conn.commit()
 
@@ -182,7 +190,7 @@ async def authenticate(conn: aiosqlite.Connection, telegram_id: int, password: s
         "SELECT password_hash FROM portal_accounts WHERE telegram_id = ?", (telegram_id,)
     ) as cur:
         row = await cur.fetchone()
-    if row is None or not verify_password(password, row["password_hash"]):
+    if row is None or not await asyncio.to_thread(verify_password, password, row["password_hash"]):
         raise PortalError("bad_credentials", "неверный id или пароль")
     return telegram_id
 
@@ -215,10 +223,18 @@ async def create_org(
         raise PortalError("org_limit", f"не больше {MAX_ORGS_PER_OWNER} организаций")
     timestamp = _now(now)
     clean_name = (name or "").strip() or f"Организация {count + 1}"
+    # Лимит проверяется в том же INSERT: между SELECT COUNT и INSERT могла
+    # пройти параллельная заявка, и владелец получал одиннадцатую организацию.
     cur = await conn.execute(
-        "INSERT INTO portal_orgs(owner_telegram_id, name, created_at) VALUES (?, ?, ?)",
-        (owner_id, clean_name, timestamp),
+        "INSERT INTO portal_orgs(owner_telegram_id, name, created_at) "
+        "SELECT ?, ?, ? WHERE (SELECT COUNT(*) FROM portal_orgs "
+        "WHERE owner_telegram_id = ?) < ?",
+        (owner_id, clean_name, timestamp, owner_id, MAX_ORGS_PER_OWNER),
     )
+    if cur.rowcount != 1:
+        await cur.close()
+        await conn.rollback()
+        raise PortalError("org_limit", f"не больше {MAX_ORGS_PER_OWNER} организаций")
     org_id = int(cur.lastrowid or 0)
     await cur.close()
     await conn.execute(
@@ -401,21 +417,28 @@ async def _insert_code(
 ) -> dict[str, Any]:
     timestamp = _now(now)
     expires_at = timestamp + ttl
-    code = _new_code()
-    await conn.execute(
-        "INSERT INTO portal_codes(code, org_id, kind, role_key, telegram_id, "
-        "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (code, org_id, kind, role_key, telegram_id, timestamp, expires_at),
-    )
-    await conn.commit()
-    return {
-        "code": code,
-        "org_id": org_id,
-        "kind": kind,
-        "role_key": role_key,
-        "expires_at": expires_at,
-        "ttl": ttl,
-    }
+    # Код короткий (8 hex-символов), совпадение возможно; повторяем, а не
+    # отдаём пользователю ошибку IntegrityError из-за коллизии.
+    for _ in range(5):
+        code = _new_code()
+        try:
+            await conn.execute(
+                "INSERT INTO portal_codes(code, org_id, kind, role_key, telegram_id, "
+                "created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (code, org_id, kind, role_key, telegram_id, timestamp, expires_at),
+            )
+        except sqlite3.IntegrityError:
+            continue
+        await conn.commit()
+        return {
+            "code": code,
+            "org_id": org_id,
+            "kind": kind,
+            "role_key": role_key,
+            "expires_at": expires_at,
+            "ttl": ttl,
+        }
+    raise PortalError("code_collision", "не удалось создать уникальный код")
 
 
 async def create_connect_code(
@@ -458,9 +481,8 @@ async def redeem_code(
     """Погасить код и добавить аккаунт в организацию. Возвращает организацию+роль."""
     telegram_id = int(telegram_id)
     timestamp = _now(now)
-    async with conn.execute(
-        "SELECT * FROM portal_codes WHERE code = ?", ((code or "").strip().upper(),)
-    ) as cur:
+    code_value = (code or "").strip().upper()
+    async with conn.execute("SELECT * FROM portal_codes WHERE code = ?", (code_value,)) as cur:
         row = await cur.fetchone()
     if row is None:
         raise PortalError("code_invalid", "код не найден")
@@ -473,14 +495,33 @@ async def redeem_code(
 
     role_key = str(row["role_key"])
     org_id = int(row["org_id"])
+    # Погашение атомарное: проверка «не использован» и запись — один UPDATE.
+    # Раньше два запроса подряд могли оба пройти проверку, и код срабатывал
+    # дважды (или падал IntegrityError при одновременном вводе).
+    cur = await conn.execute(
+        "UPDATE portal_codes SET used_at = ? WHERE code = ? AND used_at IS NULL "
+        "AND expires_at > ? AND (kind <> 'connect' OR telegram_id IS NULL "
+        "OR telegram_id = ?)",
+        (timestamp, row["code"], timestamp, telegram_id),
+    )
+    if cur.rowcount != 1:
+        await cur.close()
+        await conn.rollback()
+        async with conn.execute(
+            "SELECT used_at, expires_at FROM portal_codes WHERE code = ?", (row["code"],)
+        ) as check:
+            fresh = await check.fetchone()
+        if fresh is not None and fresh["used_at"] is not None:
+            raise PortalError("code_used", "код уже использован")
+        if fresh is not None and int(fresh["expires_at"]) <= timestamp:
+            raise PortalError("code_expired", "срок действия кода истёк")
+        raise PortalError("code_invalid", "код не подходит этому пользователю")
+    await cur.close()
     await conn.execute(
         "INSERT INTO portal_members(org_id, telegram_id, role_key, created_at) "
         "VALUES (?, ?, ?, ?) "
         "ON CONFLICT(org_id, telegram_id) DO UPDATE SET role_key = excluded.role_key",
         (org_id, telegram_id, role_key, timestamp),
-    )
-    await conn.execute(
-        "UPDATE portal_codes SET used_at = ? WHERE code = ?", (timestamp, row["code"])
     )
     await conn.commit()
     org = await get_org(conn, org_id)
@@ -499,6 +540,9 @@ async def create_session(
     now: int | None = None,
 ) -> str:
     timestamp = _now(now)
+    # Заодно чистим просроченные сессии: вход — единственное место, где
+    # наверняка есть read-write соединение.
+    await purge_expired_sessions(conn, now=timestamp)
     token = secrets.token_urlsafe(32)
     await conn.execute(
         "INSERT INTO portal_sessions(token, telegram_id, active_org_id, created_at, expires_at) "
@@ -512,22 +556,33 @@ async def create_session(
 async def resolve_session(
     conn: aiosqlite.Connection, token: str, *, now: int | None = None
 ) -> dict[str, Any] | None:
+    """Прочитать сессию. Только чтение: соединение может быть read-only.
+
+    Просроченная сессия не удаляется здесь — DELETE на ``query_only``
+    соединении давал 503 вместо аккуратного «не авторизован».
+    Чистка — в ``purge_expired_sessions`` на read-write соединении.
+    """
     if not token:
         return None
     timestamp = _now(now)
     async with conn.execute("SELECT * FROM portal_sessions WHERE token = ?", (token,)) as cur:
         row = await cur.fetchone()
-    if row is None:
-        return None
-    if int(row["expires_at"]) <= timestamp:
-        await conn.execute("DELETE FROM portal_sessions WHERE token = ?", (token,))
-        await conn.commit()
+    if row is None or int(row["expires_at"]) <= timestamp:
         return None
     return {
         "token": row["token"],
         "telegram_id": int(row["telegram_id"]),
         "active_org_id": row["active_org_id"],
     }
+
+
+async def purge_expired_sessions(conn: aiosqlite.Connection, *, now: int | None = None) -> int:
+    """Удалить просроченные сессии; возвращает, сколько удалено."""
+    cur = await conn.execute("DELETE FROM portal_sessions WHERE expires_at <= ?", (_now(now),))
+    deleted = int(cur.rowcount or 0)
+    await cur.close()
+    await conn.commit()
+    return deleted
 
 
 async def destroy_session(conn: aiosqlite.Connection, token: str) -> None:

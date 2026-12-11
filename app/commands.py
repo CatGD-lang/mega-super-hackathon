@@ -231,6 +231,33 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="/threshold 30 70",
         scope=G,
     ),
+    CommandSpec(
+        "muteduration",
+        ru=("срокмута",),
+        access=ADM,
+        summary="срок мута по умолчанию",
+        args="[срок/0]",
+        example="/muteduration 2h",
+        scope=G,
+    ),
+    CommandSpec(
+        "banduration",
+        ru=("срокбана",),
+        access=ADM,
+        summary="срок бана по умолчанию",
+        args="[срок/0]",
+        example="/banduration 1d",
+        scope=G,
+    ),
+    CommandSpec(
+        "editpolicy",
+        ru=("правки",),
+        access=ADM,
+        summary="что делать с правкой сообщения",
+        args="[ignore/reanalyze/delete]",
+        example="/editpolicy reanalyze",
+        scope=G,
+    ),
     # --- Запланированные: Фаза 2 и далее, хендлеров пока нет ---------------
     # --- Ручная модерация (app/handlers/manual.py) -------------------------
     CommandSpec(
@@ -379,6 +406,15 @@ COMMANDS: tuple[CommandSpec, ...] = (
         summary="разбанить забаненных ботом за последний срок",
         args="<срок>",
         example="!разбанвсех 1d",
+        scope=G,
+    ),
+    CommandSpec(
+        "rollback",
+        ru=("откат",),
+        access=ADM,
+        summary="снять муты и баны, выданные ботом за последний срок",
+        args="<срок>",
+        example="!откат 1d",
         scope=G,
     ),
     CommandSpec(

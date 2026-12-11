@@ -25,16 +25,45 @@ from app.services.moderation import ModerationRequest, ModerationService
 
 
 def build_router() -> Router:
-    """Роутер модерации: текст и подписи к медиа."""
+    """Роутер модерации: текст, подписи и медиа без подписи."""
     router = Router(name="moderation")
-    router.message.register(on_message, SupportedChatFilter(), F.text | F.caption)
-    router.edited_message.register(on_edited_message, SupportedChatFilter(), F.text | F.caption)
+    # Медиа без текста (фото, стикер, видео, файл) тоже проверяется:
+    # иначе спам картинкой и пересылка из запрещённого канала проходили
+    # мимо фильтра. Служебные сообщения (вступления, пины) не входят.
+    content = (
+        F.text
+        | F.caption
+        | F.photo
+        | F.video
+        | F.document
+        | F.animation
+        | F.audio
+        | F.voice
+        | F.video_note
+        | F.sticker
+        | F.poll
+        | F.venue
+        | F.contact
+        | F.dice
+    )
+    router.message.register(on_message, SupportedChatFilter(), content)
+    router.edited_message.register(on_edited_message, SupportedChatFilter(), content)
     return router
 
 
-async def on_message(message: Message, moderation: ModerationService) -> None:
-    """Обработать новое сообщение."""
-    await moderation.handle(_build_request(message, is_edit=False))
+async def on_message(
+    message: Message,
+    moderation: ModerationService,
+    seen_user_is_new: bool = False,
+) -> None:
+    """Обработать новое сообщение.
+
+    ``seen_user_is_new`` выставляет ``SeenUsersMiddleware``: оно говорит,
+    что автор пишет в этот чат впервые (для политики первого сообщения).
+    """
+    await moderation.handle(
+        _build_request(message, is_edit=False, is_first_message=seen_user_is_new)
+    )
 
 
 async def on_edited_message(message: Message, moderation: ModerationService) -> None:
@@ -42,7 +71,12 @@ async def on_edited_message(message: Message, moderation: ModerationService) -> 
     await moderation.handle(_build_request(message, is_edit=True))
 
 
-def _build_request(message: Message, *, is_edit: bool) -> ModerationRequest:
+def _build_request(
+    message: Message,
+    *,
+    is_edit: bool,
+    is_first_message: bool = False,
+) -> ModerationRequest:
     text = message.text or message.caption or ""
     user = message.from_user
     forwarded = _forwarded(message)
@@ -58,9 +92,7 @@ def _build_request(message: Message, *, is_edit: bool) -> ModerationRequest:
         forward_from=_forward_username(forwarded),
         author_name=user.full_name if user else None,
         username=user.username if user else None,
-        # Политика первого сообщения требует учёта уже виденных авторов;
-        # отметки появятся вместе с отдельной таблицей на следующем шаге.
-        is_first_message=False,
+        is_first_message=is_first_message,
         is_edit=is_edit,
     )
 
@@ -94,7 +126,12 @@ def _entity_dicts(entities: Iterable[MessageEntity]) -> tuple[dict, ...]:
 
 
 def _forwarded(message: Message) -> dict | None:
-    """Источник пересылки в формате, который ждёт ``forwarded``-детектор."""
+    """Источник пересылки в формате, который ждёт ``forwarded``-детектор.
+
+    Используется только ``forward_origin``: поля ``forward_from*`` в Bot API
+    устарели с версии 7.0, aiogram помечает их deprecated, и Telegram их уже
+    не присылает.
+    """
     origin = message.forward_origin
     if isinstance(origin, MessageOriginChannel):
         return _chat_source(origin.chat)
@@ -104,14 +141,6 @@ def _forwarded(message: Message) -> dict | None:
         return {"forward_from": _user_source(origin.sender_user)}
     if isinstance(origin, MessageOriginHiddenUser):
         return {"forward_sender_name": origin.sender_user_name}
-
-    # Старые поля aiogram: нужны для совместимости и офлайн-тестов.
-    if message.forward_from_chat is not None:
-        return _chat_source(message.forward_from_chat)
-    if message.forward_from is not None:
-        return {"forward_from": _user_source(message.forward_from)}
-    if message.forward_sender_name:
-        return {"forward_sender_name": message.forward_sender_name}
     return None
 
 

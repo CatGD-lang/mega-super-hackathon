@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import aiosqlite
 import pytest
 
-from app.db.database import MIGRATIONS_DIR, init_db
+from app.db.database import MIGRATIONS_DIR, connect, init_db
 from app.db.repositories import (
     ChatRepository,
     EventRepository,
@@ -21,6 +23,43 @@ async def test_migrations_are_idempotent(db: aiosqlite.Connection) -> None:
     async with db.execute("SELECT COUNT(*) FROM schema_migrations") as cur:
         row = await cur.fetchone()
     assert row[0] == len(list(MIGRATIONS_DIR.glob("*.sql")))
+
+
+async def test_failed_migration_rolls_back_all_statements(tmp_path) -> None:
+    """Падение на середине не оставляет схему наполовину применённой."""
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    (migrations / "001_bad.sql").write_text(
+        "CREATE TABLE half(a INTEGER);\nCREATE TABLE half(a INTEGER);\n",
+        encoding="utf-8",
+    )
+    conn = await connect(tmp_path / "atomic.db")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            await init_db(conn, migrations)
+        async with conn.execute("SELECT name FROM sqlite_master WHERE name = 'half'") as cur:
+            assert await cur.fetchone() is None
+        async with conn.execute("SELECT version FROM schema_migrations") as cur:
+            assert await cur.fetchall() == []
+    finally:
+        await conn.close()
+
+
+async def test_duplicate_column_migration_is_tolerated(tmp_path) -> None:
+    """БД из копии могла уже иметь колонку: ``ADD COLUMN`` не должен ломать старт."""
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    (migrations / "001_dup.sql").write_text(
+        "CREATE TABLE t(a INTEGER);\nALTER TABLE t ADD COLUMN a INTEGER;\n",
+        encoding="utf-8",
+    )
+    conn = await connect(tmp_path / "dup.db")
+    try:
+        assert await init_db(conn, migrations) == ["001_dup"]
+        async with conn.execute("PRAGMA table_info(t)") as cur:
+            assert len(await cur.fetchall()) == 1
+    finally:
+        await conn.close()
 
 
 async def test_all_tables_exist(db: aiosqlite.Connection) -> None:

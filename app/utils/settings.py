@@ -18,6 +18,7 @@ DEFAULT_LOG_FILE = Path("data/bot.log")
 DEFAULT_DB_PATH = Path("data/bot.db")
 # Через сколько секунд бот удаляет свои служебные сообщения в чате; 0 — не удалять.
 DEFAULT_NOTICE_TTL = 60
+DEFAULT_SITE_URL = "http://127.0.0.1:8090/"
 
 
 class ConfigError(ValueError):
@@ -32,6 +33,8 @@ class Settings:
     log_file: Path = DEFAULT_LOG_FILE
     database_path: Path = DEFAULT_DB_PATH
     notice_ttl: int = DEFAULT_NOTICE_TTL
+    # Адрес панели, который бот присылает в ЛС вместе с кодом подключения.
+    site_url: str = DEFAULT_SITE_URL
 
 
 def _load_config_module() -> ModuleType:
@@ -134,6 +137,11 @@ def _read_notice_ttl(module: ModuleType, env: Mapping[str, str]) -> int:
     return value
 
 
+def _read_site_url(module: ModuleType, env: Mapping[str, str]) -> str:
+    raw = str(getattr(module, "SITE_URL", "") or env.get("SITE_URL", "")).strip()
+    return raw or DEFAULT_SITE_URL
+
+
 def load_settings(
     config_module: ModuleType | None = None,
     env: Mapping[str, str] | None = None,
@@ -148,4 +156,5 @@ def load_settings(
         log_file=_read_log_file(module, values),
         database_path=_read_database_path(module, values),
         notice_ttl=_read_notice_ttl(module, values),
+        site_url=_read_site_url(module, values),
     )

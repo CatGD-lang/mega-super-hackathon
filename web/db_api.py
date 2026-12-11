@@ -327,6 +327,7 @@ async def dashboard_stats(
     timestamp = _now(now)
     days = _clamp(days, 1, 90)
     start = timestamp - days * 86400
+    week_start = timestamp - 7 * 86400
 
     async def one(sql: str, params: tuple[Any, ...] = ()) -> list[aiosqlite.Row]:
         cur = await conn.execute(sql, params)
@@ -338,16 +339,23 @@ async def dashboard_stats(
     chat_ids = [int(chat["chat_id"]) for chat in chats]
     org_clause, org_params = _org_filter("chat_id", org_id, chat_ids)
 
+    # Категории считаются за 7 дней, а KPI и график — за выбранный период.
+    # Окно скана должно покрывать оба диапазона (при days < 7 — семь дней),
+    # иначе пришлось бы читать всю таблицу events.
+    scan_start = min(start, week_start)
     event_rows = await one(
-        f"SELECT verdict, created_at, findings_json FROM events WHERE 1=1{org_clause}",
-        tuple(org_params),
+        f"SELECT verdict, created_at, findings_json FROM events WHERE created_at >= ?{org_clause}",
+        (scan_start, *org_params),
     )
     verdicts: Counter[str] = Counter()
     daily_buckets: dict[int, dict[str, int]] = {}
     for row in event_rows:
+        created_at = int(row["created_at"])
+        if created_at < start:
+            continue
         verdict = str(row["verdict"])
         verdicts[verdict] += 1
-        day = int(row["created_at"]) // 86400
+        day = created_at // 86400
         bucket = daily_buckets.setdefault(day, {"total": 0, "blocks": 0, "reviews": 0})
         bucket["total"] += 1
         if verdict == "block":
@@ -360,7 +368,9 @@ async def dashboard_stats(
     daily = []
     for day in range(first_day, today_day + 1):
         bucket = daily_buckets.get(day, {})
-        date = dt.datetime.fromtimestamp(day * 86400).strftime("%d.%m")
+        # Бакеты — по суткам UTC, поэтому и подпись считается в UTC:
+        # иначе на сервере с отрицательным смещением подпись съезжала на день.
+        date = dt.datetime.fromtimestamp(day * 86400, tz=dt.timezone.utc).strftime("%d.%m")
         daily.append(
             {
                 "day": day,
@@ -371,8 +381,7 @@ async def dashboard_stats(
             }
         )
 
-    # Категории нарушений за 7 дней: считаем по findings_json всех событий окна.
-    week_start = timestamp - 7 * 86400
+    # Категории нарушений за 7 дней: считаем по findings_json событий окна.
     category_counter: Counter[str] = Counter()
     for row in event_rows:
         if int(row["created_at"]) < week_start:

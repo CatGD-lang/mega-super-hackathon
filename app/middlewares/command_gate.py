@@ -30,6 +30,7 @@ from typing import Any
 from aiogram import BaseMiddleware
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.dispatcher.flags import get_flag
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message, TelegramObject
 
 from app.commands import SPEC_FLAG, Access, CommandSpec
@@ -81,7 +82,13 @@ class CommandGate(BaseMiddleware):
         denial = denial_text(spec, access, event.chat.type)
         if denial is not None:
             logger.info("команда /%s отклонена: уровень %s", spec.name, access.name)
-            await event.answer(denial)
+            # Отказ — это удобство, а не часть модерации: если Telegram не дал
+            # ответить (флуд-лимит, бот заблокирован), сообщение участника всё
+            # равно должно уйти дальше в модерацию, а не потеряться здесь.
+            try:
+                await event.answer(denial)
+            except TelegramAPIError as exc:
+                logger.warning("отказ на /%s не доставлен: %s", spec.name, exc)
             result = None
         else:
             data["access"] = access

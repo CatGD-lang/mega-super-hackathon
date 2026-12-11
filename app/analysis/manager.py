@@ -180,15 +180,19 @@ class AnalysisManager:
                 timeout=self.total_timeout,
             )
         except asyncio.TimeoutError:
-            logger.warning(
-                "анализ превысил общий таймаут %.3f c, вердикт ALLOW",
+            logger.error(
+                "анализ превысил общий таймаут %.3f c, сообщение уходит на ручную проверку",
                 self.total_timeout,
             )
+            # Fail-closed, но без наказания: раньше здесь возвращался ALLOW,
+            # и при медленной модели любое сообщение (даже с force_action:
+            # block) проходило как чистое.
             return Verdict(
                 score=0,
-                action=VerdictAction.ALLOW,
+                action=VerdictAction.REVIEW,
                 findings=(),
                 categories=(),
+                degraded=True,
             )
 
         # 4. Сбор всех findings

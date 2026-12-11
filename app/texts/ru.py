@@ -126,6 +126,13 @@ REVIEW_NOTIFY = """<b>На проверку</b>
 Score: <code>%score%</code>
 Правила: <code>%rules%</code>"""
 
+REVIEW_DEGRADED_NOTIFY = """<b>Нужна ручная проверка</b>
+Чат: <code>%chat_id%</code>
+Сообщение: <code>%message_id%</code>
+Пользователь: <code>%user_id%</code>
+Автоматический анализ не успел обработать сообщение, поэтому решение по
+нему не принято. Бот его не удалял и не наказывал — проверьте вручную."""
+
 SELF_HARM_HELP = """<b>Нужна помощь</b>
 Если тебе тяжело, не оставайся один: позвони 8-800-2000-122
 (круглосуточно, бесплатно) или напиши близкому человеку."""
@@ -231,6 +238,40 @@ THRESHOLD_USAGE = "Использование: <code>/threshold review block</co
 
 THRESHOLD_INVALID = """Нужно <code>0 &lt;= review &lt; block &lt;= 100</code>.
 Например: <code>/threshold 30 70</code>"""
+
+DURATION_USAGE = """Не понял срок. Примеры: <code>30m</code>, <code>2h</code>,
+<code>1d</code>, <code>1w</code>. <code>0</code> или <code>off</code> — бессрочно."""
+
+MUTEDURATION_CURRENT = """<b>Мут по умолчанию</b>
+Срок: <code>{duration}</code>
+
+Изменить: <code>/muteduration 2h</code>; <code>0</code> — бессрочно."""
+
+MUTEDURATION_SET = """<b>Мут по умолчанию обновлён</b>
+Срок: <code>{duration}</code>"""
+
+BANDURATION_CURRENT = """<b>Бан по умолчанию</b>
+Срок: <code>{duration}</code>
+
+Изменить: <code>/banduration 1d</code>; <code>0</code> — навсегда."""
+
+BANDURATION_SET = """<b>Бан по умолчанию обновлён</b>
+Срок: <code>{duration}</code>"""
+
+EDITPOLICY_CURRENT = """<b>Политика правок</b>
+Сейчас: <code>{policy}</code>
+
+<code>ignore</code> — правки не проверяются
+<code>reanalyze</code> — правка проверяется как новое сообщение
+<code>delete</code> — правка удаляется без проверки
+
+Изменить: <code>/editpolicy reanalyze</code>"""
+
+EDITPOLICY_SET = """<b>Политика правок обновлена</b>
+Теперь: <code>{policy}</code>"""
+
+EDITPOLICY_INVALID = """Неизвестная политика: <code>{value}</code>.
+Допустимо: <code>ignore</code>, <code>reanalyze</code>, <code>delete</code>."""
 
 LASTLOG_USAGE = "Использование: <code>/lastlog [1-20]</code>"
 
@@ -364,6 +405,7 @@ REVIEW_WHITELIST_DONE = "Автор добавлен в белый список.
 REVIEW_NO_TARGET = "Не хватает данных: у события нет автора или сообщения."
 REVIEW_STALE = "Решение устарело: событие уже обработано или истекло."
 REVIEW_BAD_ACTION = "Неизвестное действие."
+REVIEW_FAILED = "Не удалось применить решение, попробуйте ещё раз."
 
 # --- manual moderation ---
 # Ответы короткие и живут NOTICE_TTL секунд. {who} уже экранирован и оформлен ссылкой.

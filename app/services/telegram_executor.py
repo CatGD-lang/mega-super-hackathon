@@ -16,8 +16,17 @@ import time
 from collections.abc import Awaitable, Callable
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.types import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramRetryAfter,
+)
+from aiogram.types import (
+    ChatPermissions,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyParameters,
+)
 
 from app.db.repositories import PendingDeleteRepository
 from app.services.actions import ActionKind, KeyboardRows, ModerationAction
@@ -26,6 +35,10 @@ from app.utils.settings import DEFAULT_NOTICE_TTL
 Sleep = Callable[[float], Awaitable[object]]
 
 logger = logging.getLogger(__name__)
+
+# Telegram может попросить подождать (flood control). Ждём и повторяем один
+# раз, но не дольше этого предела: иначе обработка апдейтов встанет.
+MAX_RETRY_AFTER = 30.0
 
 # Мут закрывает все способы отправки, а не только текст.
 MUTE_PERMISSIONS = ChatPermissions(
@@ -76,6 +89,32 @@ class TelegramActionExecutor:
         """Выполнить действие, не пробрасывая ошибки Telegram наверх."""
         try:
             await self._execute(action)
+        except TelegramRetryAfter as exc:
+            delay = exc.retry_after.total_seconds()
+            if delay > MAX_RETRY_AFTER:
+                logger.warning(
+                    "действие %s в чате %s отложено Telegram на %.0f c — пропускаем",
+                    action.kind.value,
+                    action.chat_id,
+                    delay,
+                )
+                return
+            logger.warning(
+                "действие %s в чате %s: flood wait %.0f c, повтор",
+                action.kind.value,
+                action.chat_id,
+                delay,
+            )
+            try:
+                await self.sleep(delay)
+                await self._execute(action)
+            except TelegramAPIError as retry_exc:
+                logger.warning(
+                    "повтор действия %s в чате %s не удался: %s",
+                    action.kind.value,
+                    action.chat_id,
+                    retry_exc,
+                )
         except TelegramBadRequest as exc:
             # Частые ожидаемые случаи: сообщение уже удалено, бот не админ.
             logger.info(
@@ -170,8 +209,14 @@ class TelegramActionExecutor:
             return
         kwargs: dict[str, object] = {}
         if action.message_id is not None:
-            kwargs["reply_to_message_id"] = action.message_id
-            kwargs["allow_sending_without_reply"] = True
+            # ReplyParameters — актуальная замена reply_to_message_id/
+            # allow_sending_without_reply (в Bot API они помечены deprecated
+            # с версии 7.0). allow_sending_without_reply=True сохраняет
+            # прежнее поведение: исходное сообщение могло быть уже удалено.
+            kwargs["reply_parameters"] = ReplyParameters(
+                message_id=action.message_id,
+                allow_sending_without_reply=True,
+            )
         sent = await self.bot.send_message(action.chat_id, action.text, **kwargs)
         if self.notice_ttl > 0:
             await self._schedule_delete(action.chat_id, getattr(sent, "message_id", None))

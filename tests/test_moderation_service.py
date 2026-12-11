@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import aiosqlite
 
-from app.analysis.base import VerdictAction
+from app.analysis.base import Verdict, VerdictAction
 from app.analysis.manager import create_manager
 from app.analysis.rules import load_ruleset
 from app.db.repositories import Repositories
@@ -211,6 +211,51 @@ async def test_duplicate_message_is_skipped(db: aiosqlite.Connection) -> None:
 
     assert first.skipped is None
     assert second.skipped == "duplicate"
+
+
+async def test_duplicate_violation_is_deleted_without_a_second_strike(
+    db: aiosqlite.Connection,
+) -> None:
+    """Повтор того же нарушения удаляется, но страйк за него не начисляется."""
+    service, repos = build_service(db)
+    await repos.chats.get_or_create(CHAT_ID)
+    await repos.chats.update(CHAT_ID, mode="auto", review_threshold=10, block_threshold=30)
+
+    first = await service.handle(make_request(REVIEW_TEXT))
+    second = await service.handle(make_request(REVIEW_TEXT))
+
+    assert first.skipped is None
+    assert first.punishment is Punishment.WARN
+    assert second.skipped == "duplicate"
+    assert second.punishment is Punishment.NONE
+    assert [action.kind for action in second.actions] == [ActionKind.DELETE]
+    assert await repos.warnings.count_active(CHAT_ID, USER_ID) == 1
+
+
+class DegradedManager:
+    """Ядро анализа не ответило: вердикт помечен degraded."""
+
+    async def analyze(self, context: object) -> Verdict:
+        return Verdict(score=50, action=VerdictAction.BLOCK, degraded=True)
+
+
+async def test_degraded_analysis_goes_to_review_without_deleting_or_striking(
+    db: aiosqlite.Connection,
+) -> None:
+    service, repos = build_service(db)
+    service.manager = DegradedManager()  # type: ignore[assignment]
+    await repos.chats.get_or_create(CHAT_ID)
+    await repos.chats.update(CHAT_ID, mode="auto")
+
+    outcome = await service.handle(make_request(REVIEW_TEXT))
+
+    assert outcome.verdict is not None
+    assert outcome.verdict.degraded is True
+    assert outcome.verdict.action is VerdictAction.REVIEW
+    assert outcome.review_event_id is not None
+    assert outcome.punishment is Punishment.NONE
+    assert ActionKind.DELETE not in [action.kind for action in outcome.actions]
+    assert await repos.warnings.count_active(CHAT_ID, USER_ID) == 0
 
 
 async def test_edit_policy_ignore_skips(db: aiosqlite.Connection) -> None:

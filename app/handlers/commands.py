@@ -6,6 +6,7 @@ import importlib
 import logging
 import pkgutil
 import time
+from html import escape
 
 import aiosqlite
 from aiogram import Bot, Router
@@ -29,6 +30,8 @@ from app.services.moderation import ModerationService
 from app.services.strikes import format_duration
 from app.services.warn_settings import describe_chat_limit
 from app.texts import ru
+from app.utils.duration import DurationError, parse_duration
+from app.utils.settings import DEFAULT_SITE_URL, Settings
 
 # Модули с @handler(...) подключаются автоматически: достаточно положить файл в app/handlers.
 _NOT_COMMAND_MODULES = frozenset(
@@ -54,6 +57,18 @@ for _module in pkgutil.iter_modules(_handlers_pkg.__path__):
 MODES = frozenset({"off", "review", "auto"})
 LASTLOG_DEFAULT = 5
 LASTLOG_MAX = 20
+# «Нет срока»: 0 секунд в колонке mute_duration/ban_duration значит бессрочно.
+OFF_DURATIONS = frozenset({"0", "off", "нет", "бессрочно", "навсегда"})
+# Синонимы политики правок: латиница как в БД плюс привычные русские слова.
+EDIT_POLICIES = {
+    "ignore": "ignore",
+    "игнор": "ignore",
+    "не проверять": "ignore",
+    "reanalyze": "reanalyze",
+    "проверять": "reanalyze",
+    "delete": "delete",
+    "удалять": "delete",
+}
 
 
 def build_router() -> Router:
@@ -75,13 +90,12 @@ async def _allowed(message: Message, bot: Bot, name: str, access: Access | None)
 
 
 @handler("start")
-async def cmd_start(message: Message) -> None:
+async def cmd_start(message: Message, app_settings: Settings | None = None) -> None:
     if message.chat.type == "private":
         user_id = message.from_user.id if message.from_user else "—"
+        site_url = app_settings.site_url if app_settings is not None else DEFAULT_SITE_URL
         await message.answer(
-            ru.PORTAL_START.format(
-                version=__version__, user_id=user_id, site_url=portal_flow.site_url()
-            ),
+            ru.PORTAL_START.format(version=__version__, user_id=user_id, site_url=site_url),
             reply_markup=portal_flow.start_keyboard(),
         )
         return
@@ -441,6 +455,119 @@ async def cmd_threshold(
         block_threshold=block,
     )
     await message.answer(ru.THRESHOLD_SET.format(review=review, block=block))
+
+
+def _parse_off_duration(raw: str) -> int | None:
+    """Срок в секундах; ``0``/``off`` — бессрочно; ``None`` — не разобрали."""
+    value = raw.strip().lower()
+    if value in OFF_DURATIONS:
+        return 0
+    try:
+        return parse_duration(value)
+    except DurationError:
+        return None
+
+
+async def _set_default_duration(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    repos: Repositories,
+    access: Access | None,
+    *,
+    name: str,
+    field: str,
+    current: str,
+    updated: str,
+) -> None:
+    """Общий сценарий ``/muteduration`` и ``/banduration``: показать или задать срок."""
+    if not await _allowed(message, bot, name, access):
+        return
+
+    chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
+    raw = (command.args or "").strip()
+    if not raw:
+        await message.answer(current.format(duration=format_duration(getattr(chat, field))))
+        return
+
+    seconds = _parse_off_duration(raw)
+    if seconds is None:
+        await message.answer(ru.DURATION_USAGE)
+        return
+
+    changed = await repos.chats.update(chat.chat_id, **{field: seconds}) or chat
+    await message.answer(updated.format(duration=format_duration(getattr(changed, field))))
+
+
+@handler("muteduration")
+async def cmd_muteduration(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    repos: Repositories,
+    access: Access | None = None,
+) -> None:
+    """Показать или изменить срок мута по умолчанию."""
+    await _set_default_duration(
+        message,
+        command,
+        bot,
+        repos,
+        access,
+        name="muteduration",
+        field="mute_duration",
+        current=ru.MUTEDURATION_CURRENT,
+        updated=ru.MUTEDURATION_SET,
+    )
+
+
+@handler("banduration")
+async def cmd_banduration(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    repos: Repositories,
+    access: Access | None = None,
+) -> None:
+    """Показать или изменить срок бана по умолчанию."""
+    await _set_default_duration(
+        message,
+        command,
+        bot,
+        repos,
+        access,
+        name="banduration",
+        field="ban_duration",
+        current=ru.BANDURATION_CURRENT,
+        updated=ru.BANDURATION_SET,
+    )
+
+
+@handler("editpolicy")
+async def cmd_editpolicy(
+    message: Message,
+    command: CommandObject,
+    bot: Bot,
+    repos: Repositories,
+    access: Access | None = None,
+) -> None:
+    """Показать или изменить политику правок: ignore/reanalyze/delete."""
+    if not await _allowed(message, bot, "editpolicy", access):
+        return
+
+    chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
+    raw = (command.args or "").strip().lower()
+    if not raw:
+        await message.answer(ru.EDITPOLICY_CURRENT.format(policy=chat.edit_policy))
+        return
+
+    policy = EDIT_POLICIES.get(raw)
+    if policy is None:
+        await message.answer(ru.EDITPOLICY_INVALID.format(value=escape(raw)))
+        return
+
+    changed = await repos.chats.update(chat.chat_id, edit_policy=policy) or chat
+    await message.answer(ru.EDITPOLICY_SET.format(policy=changed.edit_policy))
 
 
 @handler("lastlog")

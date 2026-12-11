@@ -146,21 +146,20 @@ class ModerationService:
             return ModerationOutcome(skipped="mode_off")
         if request.is_edit and chat.edit_policy == "ignore":
             return ModerationOutcome(skipped="edit_ignored")
-        if request.user_id is not None and await self.repos.whitelist.is_whitelisted(
-            chat.chat_id, request.user_id
-        ):
-            return ModerationOutcome(skipped="whitelisted")
-        # Иммунитет (/un): пока не истёк, автоматическая модерация не трогает автора.
-        if request.user_id is not None and await self.repos.immunities.is_active(
-            chat.chat_id, request.user_id, now=int(self.clock())
-        ):
-            return ModerationOutcome(skipped="immune")
+        # Белый список и иммунитет снимают автобаны, но не отменяют
+        # force_action: block из чёрного списка — это решается после анализа.
+        skip_reason: str | None = None
+        if request.user_id is not None:
+            if await self.repos.whitelist.is_whitelisted(chat.chat_id, request.user_id):
+                skip_reason = "whitelisted"
+            # Иммунитет (/un): пока не истёк, автоматическая модерация не трогает автора.
+            elif await self.repos.immunities.is_active(
+                chat.chat_id, request.user_id, now=int(self.clock())
+            ):
+                skip_reason = "immune"
 
         normalized = request.normalized or normalize_text(request.text)
-        if not request.is_edit and self.dedup.is_duplicate(
-            chat.chat_id, request.user_id, normalized
-        ):
-            return ModerationOutcome(skipped="duplicate")
+        duplicate = self._is_duplicate(chat, request, normalized)
 
         verdict = await self.manager.analyze(
             AnalysisContext(
@@ -174,6 +173,8 @@ class ModerationService:
                 normalized=normalized,
             )
         )
+        # Ядро не смогло отработать (таймаут): решение неизвестно.
+        degraded = verdict.degraded
         chat_findings = await self._chat_findings(chat.chat_id, request.text, normalized)
         # Пороги задаются чатом, а ядро анализа считает по умолчанию.
         verdict = aggregate(
@@ -181,7 +182,12 @@ class ModerationService:
             review_threshold=chat.review_threshold,
             block_threshold=chat.block_threshold,
         )
+        if degraded:
+            verdict = replace(verdict, action=VerdictAction.REVIEW, degraded=True)
         verdict = self._apply_first_message_policy(chat, request, verdict)
+
+        if skip_reason is not None and not verdict.forced:
+            return ModerationOutcome(verdict=verdict, skipped=skip_reason)
 
         policy = StrikePolicy.from_chat(chat, warn_ttl=self.warn_ttl)
         active_warnings = 0
@@ -194,6 +200,13 @@ class ModerationService:
         decision = policy.decide(verdict, active_warnings)
 
         actions: list[ModerationAction] = []
+        if degraded:
+            # Не удаляем и не наказываем: анализ не дал ответа. Но и молча
+            # не пропускаем — отдаём админам на ручную проверку.
+            return await self._review_outcome(
+                chat, request, verdict, actions, ru.REVIEW_DEGRADED_NOTIFY
+            )
+
         if request.is_edit and chat.edit_policy == "delete" and request.message_id is not None:
             self._add_delete(actions, request)
 
@@ -202,32 +215,32 @@ class ModerationService:
 
         if verdict.action is VerdictAction.ALLOW:
             await self._apply(actions)
-            return ModerationOutcome(verdict=verdict, actions=tuple(actions))
+            # Чистый повтор не наказываем и не удаляем, но помечаем: админ
+            # видит в журнале, что решение по нему уже принималось.
+            return ModerationOutcome(
+                verdict=verdict,
+                actions=tuple(actions),
+                skipped="duplicate" if duplicate else None,
+            )
 
         # В ручном режиме бот не наказывает сам, кроме force_action.
         if chat.mode == "review" and not verdict.forced:
-            notify = self._notify(request, chat, self._review_text(request, verdict))
-            if notify is not None:
-                actions.append(notify)
-            event_id = await self._record(chat, request, verdict, actions)
-            self.review.add(
-                event_id,
-                chat_id=chat.chat_id,
-                message_id=request.message_id,
-                user_id=request.user_id,
-                score=verdict.score,
+            return await self._review_outcome(
+                chat, request, verdict, actions, self._review_text(request, verdict)
             )
-            if notify is not None:
-                # Кнопки ссылаются на event_id, поэтому уведомление
-                # дополняется уже после записи события. notify добавлен
-                # последним — после возможного DELETE по edit_policy.
-                actions[-1] = replace(notify, keyboard=review_keys.review_keyboard(event_id))
+
+        if duplicate:
+            # Повтор того же текста: страйк уже был за первое сообщение,
+            # но само сообщение всё равно удаляем — иначе спам остаётся.
+            if request.message_id is not None:
+                self._add_delete(actions, request)
+            event_id = await self._safe_record(chat, request, verdict, actions)
             await self._apply(actions)
             return ModerationOutcome(
                 verdict=verdict,
                 actions=tuple(actions),
                 event_id=event_id,
-                review_event_id=event_id,
+                skipped="duplicate",
             )
 
         if request.message_id is not None:
@@ -236,21 +249,7 @@ class ModerationService:
         if decision.punishment is not Punishment.NONE:
             actions.append(self._strike_action(request, decision))
             if request.user_id is not None:
-                await self.repos.warnings.add(
-                    chat.chat_id,
-                    request.user_id,
-                    rule_id=self._top_rule(verdict),
-                    reason=decision.reason,
-                    ttl_seconds=self.warn_ttl,
-                    now=int(self.clock()),
-                )
-                if decision.reset_warnings:
-                    # Мут/кик на лимите «закрывают» счёт: дальше с нуля.
-                    await self.repos.warnings.revoke_all_active(
-                        chat.chat_id,
-                        request.user_id,
-                        now=int(self.clock()),
-                    )
+                await self._add_warning(chat, request, verdict, decision)
 
         if decision.punishment is Punishment.NONE:
             notify_text = self._review_text(request, verdict)
@@ -260,7 +259,7 @@ class ModerationService:
         if notify is not None:
             actions.append(notify)
 
-        event_id = await self._record(chat, request, verdict, actions)
+        event_id = await self._safe_record(chat, request, verdict, actions)
         if decision.punishment in _RECORDED_PUNISHMENTS and request.user_id is not None:
             await self._record_punishment(
                 chat.chat_id,
@@ -287,11 +286,16 @@ class ModerationService:
         """
         verdict = await self.manager.analyze(AnalysisContext(text=text))
         chat_findings = await self._chat_findings(chat.chat_id, text, normalize_text(text))
-        return aggregate(
+        result = aggregate(
             (*verdict.findings, *chat_findings),
             review_threshold=chat.review_threshold,
             block_threshold=chat.block_threshold,
         )
+        if verdict.degraded:
+            # Parity с боевым путём: если ядро не успело, /check не должен
+            # отвечать «чисто» — иначе проверка расходится с реальным решением.
+            return replace(result, action=VerdictAction.REVIEW, degraded=True)
+        return result
 
     async def _chat_findings(
         self,
@@ -338,7 +342,9 @@ class ModerationService:
         actions: list[ModerationAction] = []
         applied = True
 
-        if action is review_keys.WHITELIST:
+        # Сравнивать нужно через ==: действие приходит из callback_data и
+        # строки там не интернированы, поэтому `is` давал False всегда.
+        if action == review_keys.WHITELIST:
             if user_id is None:
                 applied = False
             else:
@@ -348,7 +354,7 @@ class ModerationService:
                     added_by=moderator_id,
                     reason="review",
                 )
-        elif action is not review_keys.KEEP:
+        elif action != review_keys.KEEP:
             if user_id is None:
                 applied = False
             if message_id is not None:
@@ -360,7 +366,7 @@ class ModerationService:
                         user_id=user_id,
                     )
                 )
-            if action is review_keys.WARN and user_id is not None:
+            if action == review_keys.WARN and user_id is not None:
                 await self.repos.warnings.add(
                     chat.chat_id,
                     user_id,
@@ -444,9 +450,9 @@ class ModerationService:
     @staticmethod
     def _manual_duration(chat: Chat, action: str) -> int:
         """Срок ручной санкции: мут и бан берут настройки чата."""
-        if action is review_keys.MUTE:
+        if action == review_keys.MUTE:
             return chat.mute_duration
-        if action is review_keys.BAN:
+        if action == review_keys.BAN:
             return chat.ban_duration
         return 0
 
@@ -487,7 +493,11 @@ class ModerationService:
                 text=ru.SELF_HARM_HELP,
             )
         )
-        event_id = await self._record(chat, request, verdict, actions)
+        if verdict.forced and request.message_id is not None:
+            # force_action: block (чёрный список) сильнее правила о помощи:
+            # саму ссылку всё равно удаляем, но автора не наказываем.
+            self._add_delete(actions, request)
+        event_id = await self._safe_record(chat, request, verdict, actions)
         await self._apply(actions)
         return ModerationOutcome(
             verdict=verdict,
@@ -510,6 +520,88 @@ class ModerationService:
             return replace(verdict, action=VerdictAction.BLOCK)
         return verdict
 
+    # --- вспомогательные ветки -----------------------------------------
+
+    def _is_duplicate(self, chat: Chat, request: ModerationRequest, normalized: str) -> bool:
+        """Повтор ли это уже обработанного сообщения.
+
+        Для новых сообщений ключ — (чат, автор, текст). Для правок —
+        (чат, сообщение): иначе одна правка с нарушением давала серию
+        страйков при каждом ``reanalyze`` и доводила автора до автобана.
+        """
+        if request.is_edit:
+            if request.message_id is None:
+                return False
+            return self.dedup.is_duplicate(chat.chat_id, None, f"#edit:{request.message_id}")
+        return self.dedup.is_duplicate(chat.chat_id, request.user_id, normalized)
+
+    async def _add_warning(
+        self,
+        chat: Chat,
+        request: ModerationRequest,
+        verdict: Verdict,
+        decision: StrikeDecision,
+    ) -> None:
+        """Записать предупреждение; сбой БД не должен срывать наказание."""
+        if request.user_id is None:
+            return
+        try:
+            await self.repos.warnings.add(
+                chat.chat_id,
+                request.user_id,
+                rule_id=self._top_rule(verdict),
+                reason=decision.reason,
+                ttl_seconds=self.warn_ttl,
+                now=int(self.clock()),
+            )
+            if decision.reset_warnings:
+                # Мут/кик на лимите «закрывают» счёт: дальше с нуля.
+                await self.repos.warnings.revoke_all_active(
+                    chat.chat_id,
+                    request.user_id,
+                    now=int(self.clock()),
+                )
+        except Exception:
+            logger.exception(
+                "не удалось записать предупреждение в чате %s (автор %s)",
+                chat.chat_id,
+                request.user_id,
+            )
+
+    async def _review_outcome(
+        self,
+        chat: Chat,
+        request: ModerationRequest,
+        verdict: Verdict,
+        actions: list[ModerationAction],
+        text: str,
+    ) -> ModerationOutcome:
+        """Отдать сообщение админам: событие, очередь и кнопки решения."""
+        notify = self._notify(request, chat, text)
+        if notify is not None:
+            actions.append(notify)
+        event_id = await self._safe_record(chat, request, verdict, actions)
+        if event_id is not None:
+            self.review.add(
+                event_id,
+                chat_id=chat.chat_id,
+                message_id=request.message_id,
+                user_id=request.user_id,
+                score=verdict.score,
+            )
+            if notify is not None:
+                # Кнопки ссылаются на event_id, поэтому уведомление
+                # дополняется уже после записи события. notify добавлен
+                # последним — после возможного DELETE по edit_policy.
+                actions[-1] = replace(notify, keyboard=review_keys.review_keyboard(event_id))
+        await self._apply(actions)
+        return ModerationOutcome(
+            verdict=verdict,
+            actions=tuple(actions),
+            event_id=event_id,
+            review_event_id=event_id,
+        )
+
     # --- действия ------------------------------------------------------
 
     @staticmethod
@@ -530,7 +622,7 @@ class ModerationService:
     ) -> ModerationAction | None:
         """Уведомление админам; None, если сработал cooldown."""
         if self.notify_cooldown is not None and not self.notify_cooldown.allow(
-            (chat.chat_id, request.user_id)
+            self._notify_key(request)
         ):
             return None
         return ModerationAction(
@@ -541,6 +633,18 @@ class ModerationService:
             text=text,
             log_channel_id=chat.log_channel_id,
         )
+
+    @staticmethod
+    def _notify_key(request: ModerationRequest) -> tuple[object, ...]:
+        """Ключ троттлинга уведомлений.
+
+        Посты от имени канала и анонимные админы приходят без ``user_id``:
+        ключ только по автору склеивал их всех в один и глушил уведомления
+        о разных сообщениях. Поэтому для них ключ — конкретное сообщение.
+        """
+        if request.user_id is None:
+            return (request.chat_id, "message", request.message_id)
+        return (request.chat_id, request.user_id)
 
     @staticmethod
     def _strike_action(request: ModerationRequest, decision: StrikeDecision) -> ModerationAction:
@@ -619,6 +723,29 @@ class ModerationService:
         )
 
     # --- запись --------------------------------------------------------
+
+    async def _safe_record(
+        self,
+        chat: Chat,
+        request: ModerationRequest,
+        verdict: Verdict,
+        actions: list[ModerationAction],
+    ) -> int | None:
+        """Записать событие модерации; сбой БД не должен срывать наказание.
+
+        Раньше исключение из ``events.add`` вылетало из ``handle`` до
+        ``_apply``: сообщение не удалялось, нарушитель не наказывался,
+        а апдейт терялся целиком.
+        """
+        try:
+            return await self._record(chat, request, verdict, actions)
+        except Exception:
+            logger.exception(
+                "не удалось записать событие модерации: чат %s, сообщение %s",
+                chat.chat_id,
+                request.message_id,
+            )
+            return None
 
     async def _record(
         self,
