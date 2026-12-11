@@ -34,18 +34,169 @@
     }
   }
 
+  // --- Ошибки в формате ProblemDetail ----------------------------------
+  //
+  // Бэкенд описывает ошибки моделью ProblemDetail {type,title,status,detail}
+  // (web/schemas.py), но FastAPI для HTTPException отдаёт только {"detail":
+  // "..."} — поэтому недостающие поля клиент добирает сам: title по коду
+  // статуса, type как "about:blank". Наружу ошибка выходит одинаково:
+  // {status, title, detail} + тело ответа в error.data.
+
+  var STATUS_TITLES = {
+    400: "Некорректный запрос",
+    401: "Требуется вход",
+    403: "Нет доступа",
+    404: "Не найдено",
+    409: "Конфликт",
+    422: "Некорректные данные",
+    429: "Слишком много запросов",
+    500: "Ошибка сервера",
+    502: "Сервис недоступен",
+    503: "Сервис недоступен",
+    504: "Превышено время ожидания",
+  };
+
+  // Попытки входа: 401 здесь — это «неверный пароль», а не протухшая сессия.
+  var AUTH_ATTEMPTS = { "/auth/login": true, "/auth/register": true };
+
+  function titleFor(status) {
+    return STATUS_TITLES[status] || "Ошибка запроса";
+  }
+
+  function detailText(detail) {
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      // Валидация FastAPI: [{"loc": [...], "msg": "..."}, ...].
+      var parts = [];
+      detail.forEach(function (item) {
+        if (item && typeof item === "object") {
+          if (item.msg) parts.push(String(item.msg));
+        } else if (item) {
+          parts.push(String(item));
+        }
+      });
+      if (parts.length) return parts.join("; ");
+    }
+    if (detail && typeof detail === "object" && typeof detail.message === "string") {
+      return detail.message;
+    }
+    return null;
+  }
+
+  function failureOf(status, data) {
+    var body = data && typeof data === "object" && !Array.isArray(data) ? data : null;
+    var titled = body && typeof body.title === "string" && body.title ? body.title : null;
+    var detail = detailText(body && body.detail) || titled || titleFor(status);
+    var failure = new Error(detail);
+    failure.name = "ShieldApiError";
+    failure.status = status;
+    failure.title = titled || titleFor(status);
+    failure.detail = detail;
+    failure.type = (body && typeof body.type === "string" && body.type) || "about:blank";
+    failure.problem = {
+      type: failure.type,
+      title: failure.title,
+      status: body && typeof body.status === "number" ? body.status : status,
+      detail: detail,
+    };
+    // Тело действительно в формате ProblemDetail (а не голый {"detail": ...}).
+    failure.isProblem = Boolean(
+      body && (body.title || body.type || typeof body.status === "number")
+    );
+    failure.isAuth = status === 401;
+    failure.isForbidden = status === 403;
+    failure.isServer = status >= 500;
+    failure.data = body;
+    return failure;
+  }
+
+  function errorInfo(error) {
+    error = error || {};
+    var problem = error.problem || {};
+    return {
+      status: error.status || problem.status || null,
+      title: error.title || problem.title || "",
+      detail: error.detail || problem.detail || error.message || "неизвестная ошибка",
+      type: error.type || problem.type || "about:blank",
+    };
+  }
+
+  var handlers = { "session-expired": [] };
+  var sessionExpiredFired = false;
+
+  function on(event, handler) {
+    if (typeof handler !== "function") return function () {};
+    var list = handlers[event] || (handlers[event] = []);
+    list.push(handler);
+    return function () {
+      var index = list.indexOf(handler);
+      if (index !== -1) list.splice(index, 1);
+    };
+  }
+
+  function emit(event, detail) {
+    (handlers[event] || []).forEach(function (handler) {
+      try {
+        handler(detail);
+      } catch (error) {
+        // Подписчик не должен ломать текущий запрос.
+      }
+    });
+    try {
+      document.dispatchEvent(new CustomEvent(event, { detail: detail }));
+    } catch (error) {
+      // Очень старый браузер без CustomEvent — остаются подписчики on().
+    }
+  }
+
+  // 401 от API: сессия протухла. Событие слушает live-core и уводит на вход.
+  function notifySessionExpired(failure) {
+    if (sessionExpiredFired) return;
+    sessionExpiredFired = true;
+    emit("session-expired", { error: failure, at: Date.now() });
+  }
+
+  function merge(options, extra) {
+    var result = {};
+    Object.keys(options || {}).forEach(function (key) {
+      result[key] = options[key];
+    });
+    Object.keys(extra || {}).forEach(function (key) {
+      result[key] = extra[key];
+    });
+    return result;
+  }
+
+  // Кеш ответов с ETag: url -> {etag, data}. Нужен для 304 Not Modified.
+  var etagCache = Object.create(null);
+
   function request(path, options) {
     options = options || {};
+    var method = options.method || "GET";
+    var url = base + path;
+    var cached = method === "GET" && !options.noCache ? etagCache[url] : null;
     var init = {
-      method: options.method || "GET",
+      method: method,
       credentials: "same-origin",
       headers: { Accept: "application/json" },
     };
+    if (cached) init.headers["If-None-Match"] = cached.etag;
     if (options.body !== undefined) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
     }
-    return fetch(base + path, init).then(function (response) {
+    return fetch(url, init).then(function (response) {
+      // 304: тела нет — отдаём закешированный ответ и не затираем данные.
+      if (response.status === 304) {
+        if (cached) return cached.data;
+        return request(path, merge(options, { noCache: true }));
+      }
+      var etag = null;
+      try {
+        etag = response.headers.get("ETag");
+      } catch (error) {
+        etag = null;
+      }
       return response.text().then(function (raw) {
         var data = null;
         try {
@@ -54,14 +205,93 @@
           data = null;
         }
         if (!response.ok) {
-          var detail = data && data.detail;
-          var failure = new Error(detail || "HTTP " + response.status);
-          failure.status = response.status;
-          failure.detail = detail;
+          var failure = failureOf(response.status, data);
+          if (failure.isAuth && !AUTH_ATTEMPTS[String(path).split("?")[0]]) {
+            notifySessionExpired(failure);
+          }
           throw failure;
         }
+        if (method === "GET" && etag) etagCache[url] = { etag: etag, data: data };
         return data;
       });
+    });
+  }
+
+  // --- Постраничная выдача по непрозрачному курсору ---------------------
+  //
+  // Конверт ответа — Page {items, next_cursor, total} (web/schemas.py).
+  // next_cursor — непрозрачная base64url-строка из app/db/cursor.py формата
+  // {"k": [...]}: клиент её НЕ разбирает, а возвращает на бэкенд как есть в
+  // параметре after. next_cursor === null означает конец списка.
+  //
+  // Пока эндпоинт курсор не отдаёт (в ответе нет поля next_cursor), страница
+  // добирает данные старым offset+limit по полю total: так «Показать ещё»
+  // работает и до миграции бэкенда, а после неё сам переключается на курсор.
+
+  function pageSize(params) {
+    var raw = params.limit !== undefined ? params.limit : params.page_size;
+    var size = Number(raw);
+    return size > 0 ? size : 50;
+  }
+
+  function buildQuery(params) {
+    params = params || {};
+    var pairs = [];
+    function add(key, value) {
+      if (value === undefined || value === null || value === "") return;
+      pairs.push(encodeURIComponent(key) + "=" + encodeURIComponent(String(value)));
+    }
+    var cursor = params.after !== undefined ? params.after : params.cursor;
+    if (typeof cursor === "string" && cursor !== "") add("after", cursor);
+    // Реальные имена параметров бэкенда: limit (page_size — только на вход).
+    add("limit", params.limit !== undefined ? params.limit : params.page_size);
+    // offset шлём лишь когда курсора ещё нет — это путь старого бэкенда.
+    if (typeof cursor !== "string" || cursor === "") add("offset", params.offset);
+    var extra = params.query || {};
+    Object.keys(extra).forEach(function (key) {
+      add(key, extra[key]);
+    });
+    return pairs.join("&");
+  }
+
+  function pageOf(data, limit, offset) {
+    var body = data && typeof data === "object" && !Array.isArray(data) ? data : null;
+    var items = Array.isArray(data) ? data : (body && Array.isArray(body.items) ? body.items : []);
+    var hasCursorField = Boolean(
+      body && Object.prototype.hasOwnProperty.call(body, "next_cursor")
+    );
+    var next =
+      hasCursorField && typeof body.next_cursor === "string" && body.next_cursor !== ""
+        ? body.next_cursor
+        : null;
+    var total = body && typeof body.total === "number" ? body.total : null;
+    var legacy = !hasCursorField;
+    var hasMore;
+    if (!legacy) {
+      hasMore = next !== null;
+    } else if (total !== null) {
+      hasMore = offset + items.length < total;
+    } else {
+      hasMore = items.length >= limit;
+    }
+    return {
+      items: items,
+      next_cursor: next,
+      total: total,
+      hasMore: hasMore,
+      legacy: legacy,
+      raw: data,
+    };
+  }
+
+  function fetchPage(path, params) {
+    params = params || {};
+    var limit = pageSize(params);
+    var offset = Number(params.offset) || 0;
+    var query = buildQuery(params);
+    var target = String(path) + (query ? (String(path).indexOf("?") === -1 ? "?" : "&") + query : "");
+    return request(target, { method: "GET" }).then(function (data) {
+      return pageOf(data, limit, offset);
     });
   }
 
@@ -353,6 +583,10 @@
   window.ShieldApi = {
     ready: ready,
     request: request,
+    fetchPage: fetchPage,
+    on: on,
+    emit: emit,
+    errorInfo: errorInfo,
     demoMode: demoMode,
     activeOrg: activeOrg,
     roleLabel: roleLabel,

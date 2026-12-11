@@ -44,7 +44,7 @@
     });
     if (!main) return null;
 
-    var state = { verdict: "", chatId: "", offset: 0, total: 0 };
+    var state = { verdict: "", chatId: "" };
     var chats = {};
 
     var form = el("form", "card filter-card");
@@ -112,15 +112,8 @@
     card.appendChild(wrap);
     main.appendChild(card);
 
-    var moreWrap = el("div", "filter-actions");
-    var moreButton = el("button", "btn btn-secondary btn-sm", "Показать ещё");
-    moreButton.type = "button";
-    moreButton.hidden = true;
-    moreWrap.appendChild(moreButton);
-    main.appendChild(moreWrap);
-
     function emptyRow() {
-      var tr = el("tr");
+      var tr = el("tr", "live-empty-row");
       var td = el("td");
       td.colSpan = 7;
       td.appendChild(
@@ -174,47 +167,58 @@
       return tr;
     }
 
-    function fetchEvents(reset) {
-      var query = ["limit=" + PAGE_SIZE, "offset=" + (reset ? 0 : state.offset)];
-      if (state.verdict) query.push("verdict=" + encodeURIComponent(state.verdict));
-      if (state.chatId) query.push("chat_id=" + encodeURIComponent(state.chatId));
-      return api
-        .request("/events?" + query.join("&"))
-        .then(function (data) {
-          state.total = data.total || 0;
-          if (reset) {
-            tbody.textContent = "";
-            state.offset = 0;
+    // Список грузится постранично по непрозрачному next_cursor: ядро само
+    // хранит курсор, дописывает строки и скрывает «Показать ещё» в конце.
+    var loader = live.section({
+      path: "/events",
+      limit: PAGE_SIZE,
+      key: function (item) {
+        return item && item.id !== undefined && item.id !== null ? "event:" + item.id : null;
+      },
+      query: function () {
+        var extra = {};
+        if (state.verdict) extra.verdict = state.verdict;
+        if (state.chatId) extra.chat_id = state.chatId;
+        return extra;
+      },
+      onPage: function (added, info) {
+        if (info.reset) tbody.textContent = "";
+        var placeholder = tbody.querySelector(".live-empty-row");
+        added.forEach(function (item) {
+          if (placeholder) {
+            placeholder.remove();
+            placeholder = null;
           }
-          if (!state.total) {
-            tbody.appendChild(emptyRow());
-          } else {
-            data.items.forEach(function (item) {
-              tbody.appendChild(fillRow(item));
-            });
-            state.offset += data.items.length;
-          }
-          foundValue.textContent = fmt.number(state.total);
-          moreButton.hidden = state.offset >= state.total || !state.total;
-          return data;
-        })
-        .catch(function (error) {
-          tbody.textContent = "";
-          var tr = el("tr");
-          var td = el("td");
-          td.colSpan = 7;
-          td.appendChild(live.errorCard(error));
-          tr.appendChild(td);
-          tbody.appendChild(tr);
-          return null;
+          tbody.appendChild(fillRow(item));
         });
+        if (!info.state.loaded) tbody.appendChild(emptyRow());
+        foundValue.textContent = fmt.number(
+          info.state.total === null ? info.state.loaded : info.state.total
+        );
+      },
+      onError: function (error) {
+        tbody.textContent = "";
+        var tr = el("tr");
+        var td = el("td");
+        td.colSpan = 7;
+        td.appendChild(live.errorCard(error));
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        foundValue.textContent = "0";
+      },
+    });
+
+    main.appendChild(live.moreBar(loader));
+
+    function reload() {
+      return loader.loadPage({ reset: true });
     }
 
     form.addEventListener("submit", function (event) {
       event.preventDefault();
       state.verdict = verdictSelect.value;
       state.chatId = chatSelect.value;
-      fetchEvents(true);
+      reload();
     });
 
     resetButton.addEventListener("click", function () {
@@ -222,11 +226,7 @@
       chatSelect.value = "";
       state.verdict = "";
       state.chatId = "";
-      fetchEvents(true);
-    });
-
-    moreButton.addEventListener("click", function () {
-      fetchEvents(false);
+      reload();
     });
 
     return api
@@ -241,7 +241,7 @@
       })
       .catch(function () {})
       .then(function () {
-        return fetchEvents(true);
+        return reload();
       });
   };
 })();
