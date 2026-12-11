@@ -1,0 +1,220 @@
+/* Раздел «Обзор»: KPI, поток по дням, вердикты, категории и чаты из API. */
+(function () {
+  "use strict";
+
+  var live = window.ShieldLive;
+  if (!live) return;
+
+  var el = live.el;
+  var ui = live.ui;
+  var fmt = live.fmt;
+
+  function todayLabel() {
+    return fmt.date(Math.floor(Date.now() / 1000));
+  }
+
+  function kpiGrid(data) {
+    var kpis = data.kpis || {};
+    var grid = el("section", "stats-grid");
+    grid.setAttribute("aria-label", "Ключевые показатели");
+    grid.appendChild(
+      live.statCard("Проверено сообщений", kpis.events_total || 0, "За " + (data.days || 14) + " дней", "blue")
+    );
+    grid.appendChild(
+      live.statCard("Fast allow", kpis.allow_total || 0, "Без срабатываний правил", "green")
+    );
+    grid.appendChild(
+      live.statCard("В карантине", kpis.review_total || 0, "Ожидают решения", "amber")
+    );
+    grid.appendChild(
+      live.statCard("Заблокировано", kpis.block_total || 0, "Глобальные баны и удаления", "red")
+    );
+    return grid;
+  }
+
+  function noChatsNote() {
+    var body = el("div", "card-body");
+    body.appendChild(
+      ui.empty(
+        "Ещё не привязано ни одного чата",
+        "Добавьте бота в чат или группу — мы автоматически привяжем её к вашей " +
+          "организации по тому, кто добавил бота. После этого здесь появятся метрики."
+      )
+    );
+    return ui.card({ title: "Подключение чатов", body: body });
+  }
+
+  function chartCard(data) {
+    var daily = data.daily || [];
+    var max = 0;
+    daily.forEach(function (day) {
+      if (day.total > max) max = day.total;
+    });
+    var body = el("div", "card-body");
+
+    if (!max) {
+      body.appendChild(ui.empty("Сообщений за период нет", "Как только бот начнёт проверять сообщения, здесь появится поток по дням."));
+    } else {
+      var cols = el("div", "chart-cols");
+      cols.setAttribute("role", "img");
+      cols.setAttribute("aria-label", "Столбчатый график потока сообщений");
+      daily.forEach(function (day) {
+        var col = el("div", "chart-col");
+        col.title =
+          day.date + ": " + day.total + " сообщений · " + day.blocks +
+          " блокировок · " + day.reviews + " в карантине";
+        var wrap = el("div", "chart-bar-wrap");
+        var bar = el("div", "chart-bar");
+        bar.style.height = Math.max(2, Math.round((day.total * 100) / max)) + "%";
+        wrap.appendChild(bar);
+        col.appendChild(wrap);
+        col.appendChild(el("span", "chart-label", day.date));
+        cols.appendChild(col);
+      });
+      body.appendChild(cols);
+
+      var total = 0;
+      var peak = 0;
+      daily.forEach(function (day) {
+        total += day.total;
+        if (day.total > peak) peak = day.total;
+      });
+      var summary = el("div", "chart-summary");
+      summary.appendChild(html("span", "<strong>" + fmt.number(total) + "</strong> за период"));
+      summary.appendChild(html("span", "Пик: <strong>" + fmt.number(peak) + "</strong>"));
+      summary.appendChild(
+        html("span", "Среднее: <strong>" + fmt.number(Math.round(total / Math.max(1, daily.length))) + "</strong>")
+      );
+      body.appendChild(summary);
+    }
+
+    return ui.card({
+      title: "Поток сообщений по дням",
+      subtitle: "Последние " + daily.length + " дней",
+      body: body,
+    });
+  }
+
+  function html(tag, markup) {
+    var node = el(tag);
+    node.innerHTML = markup;
+    return node;
+  }
+
+  function funnelRow(label, value, total, tone) {
+    var row = el("div", "funnel-row");
+    var meta = el("div", "funnel-meta");
+    var pct = total ? Math.round((value * 100) / total) : 0;
+    meta.appendChild(el("span", "", label));
+    meta.appendChild(el("span", "funnel-value", fmt.number(value) + " · " + pct + "%"));
+    row.appendChild(meta);
+    var track = el("div", "funnel-track");
+    var fill = el("div", "funnel-fill funnel-" + tone);
+    fill.style.width = pct + "%";
+    track.appendChild(fill);
+    row.appendChild(track);
+    return row;
+  }
+
+  function verdictCard(data) {
+    var verdicts = data.verdicts || {};
+    var total = (verdicts.allow || 0) + (verdicts.review || 0) + (verdicts.block || 0);
+    var body = el("div", "card-body");
+    if (!total) {
+      body.appendChild(ui.empty("Вердиктов пока нет", "Здесь появятся разрешённые, отправленные в карантин и заблокированные сообщения."));
+    } else {
+      var funnel = el("div", "funnel");
+      funnel.appendChild(funnelRow("Всего проверено", total, total, "slate"));
+      funnel.appendChild(funnelRow("Разрешено", verdicts.allow || 0, total, "green"));
+      funnel.appendChild(funnelRow("Карантин", verdicts.review || 0, total, "amber"));
+      funnel.appendChild(funnelRow("Заблокировано", verdicts.block || 0, total, "red"));
+      body.appendChild(funnel);
+    }
+    return ui.card({ title: "Вердикты", subtitle: "За выбранный период", body: body });
+  }
+
+  function categoriesCard(data) {
+    var categories = data.categories || [];
+    var body = el("div", "card-body");
+    if (!categories.length) {
+      body.appendChild(ui.empty("Нарушений за 7 дней нет", "Категории появятся, когда правила начнут срабатывать."));
+    } else {
+      var list = el("div", "bar-list");
+      var tones = ["red", "amber", "blue", "amber", "red", "slate"];
+      categories.slice(0, 8).forEach(function (item, index) {
+        var row = el("div", "bar-row");
+        var labelRow = el("div", "bar-label-row");
+        labelRow.appendChild(el("span", "bar-label", item.label || live.categoryLabel(item.code)));
+        labelRow.appendChild(el("span", "bar-value", fmt.number(item.count)));
+        row.appendChild(labelRow);
+        var track = el("div", "bar-track");
+        var fill = el("div", "bar-fill bar-" + tones[index % tones.length]);
+        fill.style.width = Math.max(2, item.pct || 0) + "%";
+        track.appendChild(fill);
+        row.appendChild(track);
+        row.appendChild(el("span", "bar-pct", (item.pct || 0) + "%"));
+        list.appendChild(row);
+      });
+      body.appendChild(list);
+    }
+    return ui.card({ title: "Категории нарушений", subtitle: "За 7 дней", body: body });
+  }
+
+  function chatsCard(data) {
+    var chats = data.chats || [];
+    var body;
+    if (!chats.length) {
+      body = el("div", "card-body");
+      body.appendChild(ui.empty("Чатов нет", "Привяжите чат, добавив бота в группу."));
+    } else {
+      var rows = chats.map(function (chat) {
+        var status = live.ui.badge(chat.enabled ? "Активен" : "Выключен", chat.enabled ? "green" : "slate");
+        return [
+          chat.title || String(chat.chat_id),
+          live.modeLabel(chat.mode),
+          status,
+          fmt.number(chat.events_total || 0),
+          fmt.number(chat.blocks_total || 0),
+          fmt.number(chat.quarantine_open || 0),
+        ];
+      });
+      body = ui.table(
+        ["Чат", "Режим", "Статус", "События", "Блокировки", "Карантин"],
+        rows
+      );
+    }
+    return ui.card({ title: "Чаты организации", subtitle: "Данные из базы бота", body: body, flush: true });
+  }
+
+  live.pages.dashboard = function (me) {
+    var main = live.startPage(me, {
+      permission: "dashboard",
+      eyebrow: function (org) {
+        return "Сводка · " + org.name + " · " + todayLabel();
+      },
+      title: function (org) {
+        return "Обзор организации «" + org.name + "»";
+      },
+      subtitle: "Поток сообщений, вердикты и состояние чатов. Данные читаются из базы бота.",
+      actions: function (org) {
+        var link = live.linkButton("quarantine.html", "Карантин", "secondary");
+        return [link];
+      },
+    });
+    if (!main) return null;
+
+    return live.load(main, "/dashboard?days=14", function (data) {
+      main.appendChild(kpiGrid(data));
+      if ((data.kpis || {}).chats_total === 0) {
+        main.appendChild(noChatsNote());
+      }
+      var grid = el("div", "dashboard-main-grid");
+      grid.appendChild(chartCard(data));
+      grid.appendChild(verdictCard(data));
+      main.appendChild(grid);
+
+      main.appendChild(categoriesCard(data));
+      main.appendChild(chatsCard(data));
+    });
+  };
+})();

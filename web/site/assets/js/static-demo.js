@@ -437,27 +437,18 @@
     });
   }
 
-  var page = currentPage();
-  var session = getSession();
-  var isLogin = page === "index.html";
-
-  if (!isLogin && !session) {
-    window.location.replace("index.html");
-    return;
-  }
-
-  if (!isLogin && session && RESTRICTED_PAGES[page] && !ADMIN_ROLES.includes(session.role)) {
-    window.location.replace("dashboard.html?denied=1");
-    return;
-  }
-
-  document.addEventListener("click", handleLogout, true);
-  document.addEventListener("click", handleServerLink, true);
-  document.addEventListener("submit", handlePostForm, true);
-
-  if (isLogin) {
-    initLogin();
-  } else if (session) {
+  function startDemo() {
+    if (!session) {
+      window.location.replace("index.html");
+      return;
+    }
+    if (RESTRICTED_PAGES[page] && !ADMIN_ROLES.includes(session.role)) {
+      window.location.replace("dashboard.html?denied=1");
+      return;
+    }
+    document.addEventListener("click", handleLogout, true);
+    document.addEventListener("click", handleServerLink, true);
+    document.addEventListener("submit", handlePostForm, true);
     applyIdentity(session);
     if (/[?&]denied=1/.test(window.location.search)) {
       window.setTimeout(function () {
@@ -465,4 +456,40 @@
       }, 300);
     }
   }
+
+  var page = currentPage();
+  var session = getSession();
+  var isLogin = page === "index.html";
+
+  if (isLogin) {
+    initLogin();
+    return;
+  }
+
+  /* Сначала проверяем реальную сессию портала (cookie portal_sid).
+   *
+   * Если человек вошёл через portal.html, демо-гейт молчит: страницу
+   * наполняют shield-api.js и live.js реальными данными из БД бота.
+   * Если реальной сессии нет — работает прежний демо-вход demo123.
+   */
+  fetch("/api/auth/me", {
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  })
+    .then(function (response) {
+      if (!response.ok) {
+        throw new Error("HTTP " + response.status);
+      }
+      return response.json();
+    })
+    .then(function (data) {
+      if (data && data.authenticated) {
+        document.documentElement.setAttribute("data-live", "1");
+        return;
+      }
+      startDemo();
+    })
+    .catch(function () {
+      startDemo();
+    });
 })();

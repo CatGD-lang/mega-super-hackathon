@@ -280,3 +280,34 @@ def test_endpoints_require_session(client) -> None:
     assert client.get("/api/orgs").status_code == 401
     assert client.post("/api/orgs", json={"name": "x"}).status_code == 401
     assert client.post("/api/auth/redeem", json={"code": "AA"}).status_code == 401
+
+
+LIVE_PAGES = (
+    "dashboard",
+    "journal",
+    "quarantine",
+    "rules",
+    "users",
+    "graph",
+    "integrations",
+    "playground",
+)
+
+
+def test_pages_load_live_scripts(client) -> None:
+    """Каждый раздел подключает ядро live-режима и свой рендерер.
+
+    Проверяется только разметка страниц: сам рендер идёт в браузере на
+    реальной сессии портала, а API-формы покрыты тестами разделов.
+    """
+    for page in LIVE_PAGES:
+        html = client.get(f"/{page}.html")
+        assert html.status_code == 200, page
+        body = html.text
+        assert 'data-page="' + page + '"' in body, page
+        assert "assets/js/shield-api.js" in body, page
+        assert "assets/js/live-core.js" in body, page
+        assert f"assets/js/live/{page}.js" in body, page
+        asset = client.get(f"/assets/js/live/{page}.js")
+        assert asset.status_code == 200, page
+        assert "live.pages." + page in asset.text, page
