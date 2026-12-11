@@ -22,7 +22,7 @@
         rules.map(function (rule) {
           var meta = rule.catalog || {};
           return [
-            rule.rule_id,
+            meta.title ? meta.title + " · " + rule.rule_id : rule.rule_id,
             fmt.number(rule.hits),
             meta.category ? live.categoryLabel(meta.category) : "—",
             meta.score === undefined || meta.score === null ? "—" : String(meta.score),

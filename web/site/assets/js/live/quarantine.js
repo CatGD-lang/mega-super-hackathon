@@ -63,14 +63,14 @@
 
     return live.load(main, "/quarantine", function (data) {
       var items = data.items || [];
-      var countBadge = ui.badge(String(items.length) + " ожидают решения", items.length ? "amber" : "slate");
+      var countBadge = ui.badge("Ожидают решения: " + items.length, items.length ? "amber" : "slate");
       countBadge.classList.add("badge-lg");
 
       var card = el("section", "card quarantine-list-card");
       var head = el("div", "card-head");
       var info = el("div");
       info.appendChild(el("h2", "", "Очередь карантина"));
-      info.appendChild(el("p", "card-subtitle", "Новые сверху · всего " + items.length));
+      info.appendChild(el("p", "card-subtitle", "Новые сверху"));
       head.appendChild(info);
       head.appendChild(countBadge);
       card.appendChild(head);

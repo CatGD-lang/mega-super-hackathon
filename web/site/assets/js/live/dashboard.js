@@ -90,7 +90,7 @@
 
     return ui.card({
       title: "Поток сообщений по дням",
-      subtitle: "Последние " + daily.length + " дней",
+      subtitle: "Последние " + (data.days || daily.length) + " дней",
       body: body,
     });
   }
