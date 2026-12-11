@@ -4,110 +4,27 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from typing import Any
 
 import aiosqlite
 
+# DTO живут в контракте (общие для SQLite и PostgreSQL) и реэкспортируются
+# отсюда, чтобы старые импорты `from app.db.repositories import Chat` работали.
+from app.db.contract.models import (  # noqa: F401
+    Chat,
+    ChatFilter,
+    Event,
+    PendingDelete,
+    PunishmentRecord,
+    SeenUser,
+    Warning,
+    WhitelistEntry,
+)
+
 
 def _now(now: int | None) -> int:
     return int(time.time()) if now is None else int(now)
-
-
-@dataclass(frozen=True, slots=True)
-class Chat:
-    chat_id: int
-    title: str | None
-    enabled: bool
-    mode: str
-    review_threshold: int
-    block_threshold: int
-    max_warnings: int
-    mute_duration: int
-    ban_duration: int
-    log_channel_id: int | None
-    first_message_action: str
-    edit_policy: str
-    created_at: int
-    updated_at: int
-    # Миграция 004: действие на лимите варнов (None — по умолчанию: мут, затем бан).
-    limit_action: str | None = None
-    limit_duration: int = 0
-
-    @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> Chat:
-        data = dict(row)
-        data["enabled"] = bool(data["enabled"])
-        # Колонки, добавленные чужими миграциями, этой строке не мешают.
-        known = {field.name for field in fields(cls)}
-        return cls(**{name: value for name, value in data.items() if name in known})
-
-
-@dataclass(frozen=True, slots=True)
-class ChatFilter:
-    chat_id: int
-    detector: str
-    enabled: bool
-    weight: float
-    threshold: int | None
-    options: dict[str, Any]
-
-    @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> ChatFilter:
-        data = dict(row)
-        data["enabled"] = bool(data["enabled"])
-        data["options"] = json.loads(data.pop("options_json"))
-        return cls(**data)
-
-
-@dataclass(frozen=True, slots=True)
-class WhitelistEntry:
-    chat_id: int
-    user_id: int
-    added_by: int | None
-    reason: str
-    created_at: int
-
-    @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> WhitelistEntry:
-        return cls(**dict(row))
-
-
-@dataclass(frozen=True, slots=True)
-class Warning:
-    id: int
-    chat_id: int
-    user_id: int
-    moderator_id: int | None
-    rule_id: str | None
-    reason: str
-    created_at: int
-    expires_at: int | None
-    revoked_at: int | None
-
-    @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> Warning:
-        return cls(**dict(row))
-
-
-@dataclass(frozen=True, slots=True)
-class Event:
-    id: int
-    chat_id: int
-    message_id: int | None
-    user_id: int | None
-    verdict: str
-    score: int
-    findings: list[dict[str, Any]]
-    action: str
-    rule_id: str | None
-    created_at: int
-
-    @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> Event:
-        data = dict(row)
-        data["findings"] = json.loads(data.pop("findings_json"))
-        return cls(**data)
 
 
 class ChatRepository:
@@ -507,21 +424,6 @@ class SettingsRepository:
         return {row["key"]: row["value"] for row in rows}
 
 
-@dataclass(frozen=True, slots=True)
-class PendingDelete:
-    chat_id: int
-    message_id: int
-    delete_at: int
-
-    @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> PendingDelete:
-        return cls(
-            chat_id=row["chat_id"],
-            message_id=row["message_id"],
-            delete_at=row["delete_at"],
-        )
-
-
 class PendingDeleteRepository:
     """Очередь отложенных удалений сообщений бота (переживает перезапуск)."""
 
@@ -680,21 +582,6 @@ class Repositories:
 # --- manual moderation: seen_users, punishments (миграция 003) -----------------
 
 
-@dataclass(frozen=True, slots=True)
-class SeenUser:
-    chat_id: int
-    user_id: int
-    username: str | None
-    full_name: str
-    first_seen: int
-    last_seen: int
-    joined_at: int | None
-
-    @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> SeenUser:
-        return cls(**dict(row))
-
-
 class SeenUsersRepository:
     """Кого бот видел в чате: поиск по @нику и время вступления."""
 
@@ -778,25 +665,6 @@ class SeenUsersRepository:
         ) as cur:
             row = await cur.fetchone()
         return SeenUser.from_row(row) if row else None
-
-
-@dataclass(frozen=True, slots=True)
-class PunishmentRecord:
-    id: int
-    chat_id: int
-    user_id: int
-    kind: str
-    until: int | None
-    source: str
-    moderator_id: int | None
-    reason: str
-    event_id: int | None
-    created_at: int
-    revoked_at: int | None
-
-    @classmethod
-    def from_row(cls, row: aiosqlite.Row) -> PunishmentRecord:
-        return cls(**dict(row))
 
 
 class PunishmentRepository:
