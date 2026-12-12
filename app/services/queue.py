@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import aiosqlite
 
@@ -153,6 +153,132 @@ async def record_incident_text(
         return False
 
 
+# --- узкий порт запросов ------------------------------------------------------
+
+
+@runtime_checkable
+class QueueStore(Protocol):
+    """Backend-neutral запросы ``/queue``, ``/case`` и ``/export``.
+
+    Каждый метод по построению chat-scoped: пользовательская команда видит
+    только переданный ``chat_id``. Текст инцидента отдаётся только если и
+    событие, и строка текста принадлежат этому чату (никакого доступа по
+    одному ``event_id``).
+    """
+
+    async def count_open_cases(self, chat_id: int) -> int: ...
+
+    async def open_cases(self, chat_id: int, *, limit: int, offset: int) -> list[Event]: ...
+
+    async def get_event(self, chat_id: int, event_id: int) -> Event | None: ...
+
+    async def get_incident_text(
+        self, chat_id: int, event_id: int, *, now: int | None = None
+    ) -> str | None: ...
+
+    async def get_author(self, chat_id: int, user_id: int) -> SeenUser | None: ...
+
+    async def list_punishments(
+        self, chat_id: int, user_id: int, *, limit: int
+    ) -> list[PunishmentRecord]: ...
+
+    async def list_warnings(self, chat_id: int, user_id: int, *, limit: int) -> list[Warning]: ...
+
+    async def export_events(self, chat_id: int, *, since: int, limit: int) -> list[Event]: ...
+
+
+class SqliteQueueStore:
+    """SQLite-эталон порта: те же запросы, что были в ``QueueService``.
+
+    ``IncidentTextStore`` остаётся источником текста (срок хранения и чистка
+    просроченных — его забота); здесь добавляется только проверка, что текст
+    и событие принадлежат одному чату. Коммитов нет: порт только читает.
+    """
+
+    #: Условие открытых случаев ровно как в SQLite-эталоне.
+    OPEN_CASES_WHERE = "chat_id = ? AND verdict = 'review' AND action NOT LIKE 'manual:%'"
+
+    def __init__(
+        self,
+        repos: Repositories,
+        *,
+        texts: IncidentTextStore | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.repos = repos
+        self.conn: aiosqlite.Connection = repos.events.conn
+        self.clock = clock
+        self.texts = texts if texts is not None else IncidentTextStore(self.conn, clock=clock)
+
+    async def count_open_cases(self, chat_id: int) -> int:
+        async with self.conn.execute(
+            f"SELECT COUNT(*) FROM events WHERE {self.OPEN_CASES_WHERE}", (chat_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row[0]) if row else 0
+
+    async def open_cases(self, chat_id: int, *, limit: int, offset: int) -> list[Event]:
+        async with self.conn.execute(
+            f"SELECT * FROM events WHERE {self.OPEN_CASES_WHERE} ORDER BY id DESC LIMIT ? OFFSET ?",
+            (chat_id, limit, offset),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [Event.from_row(item) for item in rows]
+
+    async def get_event(self, chat_id: int, event_id: int) -> Event | None:
+        event = await self.repos.events.get(event_id)
+        if event is None or event.chat_id != chat_id:
+            return None
+        return event
+
+    async def get_incident_text(
+        self, chat_id: int, event_id: int, *, now: int | None = None
+    ) -> str | None:
+        # Событие и текст обязаны принадлежать одному чату: чужой текст по
+        # event_id не отдаём, даже если строка текста помечена этим чатом.
+        async with self.conn.execute(
+            """
+            SELECT 1 FROM incident_texts t
+            JOIN events e ON e.id = t.event_id AND e.chat_id = t.chat_id
+            WHERE t.event_id = ? AND t.chat_id = ?
+            """,
+            (event_id, chat_id),
+        ) as cur:
+            if await cur.fetchone() is None:
+                return None
+        return await self.texts.get(event_id, now=now)
+
+    async def get_author(self, chat_id: int, user_id: int) -> SeenUser | None:
+        return await self.repos.seen_users.get(chat_id, user_id)
+
+    async def list_punishments(
+        self, chat_id: int, user_id: int, *, limit: int
+    ) -> list[PunishmentRecord]:
+        return await self.repos.punishments.list_for_user(chat_id, user_id, limit=limit)
+
+    async def list_warnings(self, chat_id: int, user_id: int, *, limit: int) -> list[Warning]:
+        async with self.conn.execute(
+            """
+            SELECT * FROM warnings WHERE chat_id = ? AND user_id = ?
+            ORDER BY created_at DESC, id DESC LIMIT ?
+            """,
+            (chat_id, user_id, limit),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [Warning.from_row(item) for item in rows]
+
+    async def export_events(self, chat_id: int, *, since: int, limit: int) -> list[Event]:
+        async with self.conn.execute(
+            """
+            SELECT * FROM events WHERE chat_id = ? AND created_at >= ?
+            ORDER BY created_at DESC, id DESC LIMIT ?
+            """,
+            (chat_id, since, limit),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [Event.from_row(item) for item in rows]
+
+
 # --- очередь и карточка -------------------------------------------------------
 
 
@@ -218,62 +344,61 @@ class ExportResult:
 
 
 class QueueService:
-    """Очередь проверки, карточки случаев и экспорт журнала одного чата."""
+    """Очередь проверки, карточки случаев и экспорт журнала одного чата.
+
+    По умолчанию работает через SQLite-эталон порта :class:`SqliteQueueStore`
+    (как раньше — из ``repos``). PG-рантайм инъектирует готовый
+    :class:`QueueStore` (``app.db.pg.bot_queue.PgBotQueueStore``) через ``store``,
+    не меняя обработчики: они по-прежнему вызывают ``QueueService(repos)``.
+    """
 
     def __init__(
         self,
-        repos: Repositories,
+        repos: Repositories | None = None,
         *,
+        store: QueueStore | None = None,
         texts: IncidentTextStore | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.repos = repos
-        self.conn: aiosqlite.Connection = repos.events.conn
         self.clock = clock
-        self.texts = texts if texts is not None else IncidentTextStore(self.conn, clock=clock)
+        self.conn = getattr(getattr(repos, "events", None), "conn", None)
+        if store is None:
+            if repos is None:
+                raise TypeError("QueueService: нужен repos или store")
+            store = SqliteQueueStore(repos, texts=texts, clock=clock)
+        self.store = store
+        # Совместимость: текст по-прежнему доступен как ``service.texts``.
+        self.texts = texts if texts is not None else getattr(store, "texts", None)
 
     async def open_cases(self, chat_id: int, *, page: int = 1) -> QueuePage:
         """Открытые случаи ручной проверки, новые сверху, по ``PAGE_SIZE``."""
-        where = "chat_id = ? AND verdict = 'review' AND action NOT LIKE 'manual:%'"
-        async with self.conn.execute(
-            f"SELECT COUNT(*) FROM events WHERE {where}", (chat_id,)
-        ) as cur:
-            row = await cur.fetchone()
-        total = int(row[0]) if row else 0
+        total = await self.store.count_open_cases(chat_id)
         pages = max(1, -(-total // PAGE_SIZE))
         page = max(1, min(page, pages))
-        async with self.conn.execute(
-            f"SELECT * FROM events WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",
-            (chat_id, PAGE_SIZE, (page - 1) * PAGE_SIZE),
-        ) as cur:
-            rows = await cur.fetchall()
-        events = tuple(Event.from_row(item) for item in rows)
+        events = tuple(
+            await self.store.open_cases(chat_id, limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE)
+        )
         return QueuePage(events=events, total=total, page=page, pages=pages)
 
     async def case(self, chat_id: int, event_id: int) -> CaseCard | None:
         """Карточка события этого чата; None — нет такого или оно из другого чата."""
-        event = await self.repos.events.get(event_id)
-        if event is None or event.chat_id != chat_id:
+        event = await self.store.get_event(chat_id, event_id)
+        if event is None:
             return None
-        text = await self.texts.get(event_id, now=int(self.clock()))
+        now = int(self.clock())
+        text = await self.store.get_incident_text(chat_id, event_id, now=now)
         author = None
         punishments: tuple[PunishmentRecord, ...] = ()
         warnings: tuple[Warning, ...] = ()
         if event.user_id is not None:
-            author = await self.repos.seen_users.get(chat_id, event.user_id)
+            author = await self.store.get_author(chat_id, event.user_id)
             punishments = tuple(
-                await self.repos.punishments.list_for_user(
-                    chat_id, event.user_id, limit=HISTORY_LIMIT
-                )
+                await self.store.list_punishments(chat_id, event.user_id, limit=HISTORY_LIMIT)
             )
-            async with self.conn.execute(
-                """
-                SELECT * FROM warnings WHERE chat_id = ? AND user_id = ?
-                ORDER BY created_at DESC, id DESC LIMIT ?
-                """,
-                (chat_id, event.user_id, HISTORY_LIMIT),
-            ) as cur:
-                warnings = tuple(Warning.from_row(item) for item in await cur.fetchall())
+            warnings = tuple(
+                await self.store.list_warnings(chat_id, event.user_id, limit=HISTORY_LIMIT)
+            )
         return CaseCard(
             event=event,
             author=author,
@@ -286,16 +411,9 @@ class QueueService:
     async def export(self, chat_id: int, *, period: int) -> ExportResult:
         """Строки CSV за период (старые сверху), не больше ``EXPORT_ROW_LIMIT``."""
         since = int(self.clock()) - period
-        async with self.conn.execute(
-            """
-            SELECT * FROM events WHERE chat_id = ? AND created_at >= ?
-            ORDER BY created_at DESC, id DESC LIMIT ?
-            """,
-            (chat_id, since, EXPORT_ROW_LIMIT + 1),
-        ) as cur:
-            rows = await cur.fetchall()
+        rows = await self.store.export_events(chat_id, since=since, limit=EXPORT_ROW_LIMIT + 1)
         truncated = len(rows) > EXPORT_ROW_LIMIT
-        events = [Event.from_row(item) for item in rows[:EXPORT_ROW_LIMIT]]
+        events = list(rows[:EXPORT_ROW_LIMIT])
         events.reverse()
         return ExportResult(rows=tuple(export_row(event) for event in events), truncated=truncated)
 
