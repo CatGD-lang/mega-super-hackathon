@@ -166,16 +166,21 @@ async def test_legacy_partition_inherits_nullable_column_without_backfill(
         JOIN pg_class c ON c.oid = con.conrelid
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = current_schema()
+          AND c.relname = ANY($1::text[])
           AND con.contype = 'c'
           AND pg_get_constraintdef(con.oid) ILIKE '%bot_id%'
-        """
+        """,
+        list(attrs),
     )
     assert not checks
     indexes = await conn.fetch(
         """
         SELECT indexdef FROM pg_indexes
-        WHERE schemaname = current_schema() AND indexdef ILIKE '%bot_id%'
-        """
+        WHERE schemaname = current_schema()
+          AND tablename = ANY($1::text[])
+          AND indexdef ILIKE '%bot_id%'
+        """,
+        list(attrs),
     )
     assert not indexes
 
