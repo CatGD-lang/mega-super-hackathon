@@ -38,6 +38,7 @@ from app.services import portal
 from web import db_api
 from web.runtime import LegacyProbe
 from web.runtime import install as install_runtime
+from web.security import clear_session_cookie, set_session_cookie
 
 logger = logging.getLogger(__name__)
 
@@ -312,12 +313,11 @@ def create_app(
             except portal.PortalError as exc:
                 status = 409 if exc.code == "account_exists" else 400
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
-        response.set_cookie(
-            SESSION_COOKIE,
+        set_session_cookie(
+            response,
             token,
+            secure=app.state.secure_cookies,
             max_age=portal.SESSION_TTL,
-            httponly=True,
-            samesite="lax",
         )
         return {"authenticated": True, "telegram_id": body.telegram_id}
 
@@ -338,12 +338,11 @@ def create_app(
             session = await portal.resolve_session(conn, token)
             assert session is not None
             payload = await _me_payload(conn, session)
-        response.set_cookie(
-            SESSION_COOKIE,
+        set_session_cookie(
+            response,
             token,
+            secure=app.state.secure_cookies,
             max_age=portal.SESSION_TTL,
-            httponly=True,
-            samesite="lax",
         )
         return payload
 
@@ -353,7 +352,7 @@ def create_app(
         if token:
             async with db_api.open_db_rw(resolved) as conn:
                 await portal.destroy_session(conn, token)
-        response.delete_cookie(SESSION_COOKIE)
+        clear_session_cookie(response)
         return {"authenticated": False}
 
     @app.get("/api/auth/me")

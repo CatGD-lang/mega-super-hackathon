@@ -362,19 +362,20 @@ async def portal_client(db) -> TestClient:
     await portal.register_account(db, TELEGRAM_ID, PORTAL_PASSWORD)
     cur = await db.execute("PRAGMA database_list")
     path = (await cur.fetchall())[0]["file"]
-    return TestClient(create_app(path))
+    # Прод-режим: cookie сессии обязана быть Secure (флаг SHIELD_COOKIE_SECURE).
+    return TestClient(create_app(path, secure_cookies=True))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="H1: web/app.py ставит cookie сессии без Secure — токен уйдёт по HTTP",
-)
 def test_app_login_cookie_carries_secure(portal_client: TestClient) -> None:
     response = portal_client.post(
         "/api/auth/login", json={"telegram_id": TELEGRAM_ID, "password": PORTAL_PASSWORD}
     )
     assert response.status_code == 200
-    assert "secure" in response.headers["set-cookie"].lower()
+    cookie = response.headers["set-cookie"].lower()
+    assert "secure" in cookie
+    assert "httponly" in cookie
+    assert "samesite=lax" in cookie
+    assert "path=/" in cookie
 
 
 # --- Sec E: Origin ------------------------------------------------------------
@@ -611,10 +612,6 @@ def test_slow_query_logger_writes_hash_not_sql(caplog: pytest.LogCaptureFixture)
     assert "pbkdf2_sha256" not in caplog.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="H2: JsonFormatter не маскирует секреты в тексте сообщения (record.getMessage)",
-)
 def test_json_formatter_masks_secrets_inside_message() -> None:
     raw = JsonFormatter().format(
         make_record("вход password=%s token=%s", (PORTAL_PASSWORD, "opaque-token-value"))
@@ -623,10 +620,6 @@ def test_json_formatter_masks_secrets_inside_message() -> None:
     assert "opaque-token-value" not in raw
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="M1: EXTRA_ALLOWLIST содержит path — query-строка с токеном уходит в лог",
-)
 def test_json_formatter_masks_query_string_in_path() -> None:
     raw = JsonFormatter().format(
         make_record("request", extra={"path": "/api/auth/me?token=SECRETVALUE"})
