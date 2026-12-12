@@ -36,6 +36,10 @@ class DedupStore(Protocol):
         """True — апдейт новый (и атомарно помечен), False — уже видели."""
         ...
 
+    async def unmark(self, bot_id: int, update_id: int) -> None:
+        """Снять отметку: апдейт не удалось поставить в очередь (backpressure)."""
+        ...
+
 
 class MemoryDedup:
     """Дедупликация в оперативной памяти: пара -> момент истечения.
@@ -120,11 +124,19 @@ class SqlDedup:
         placeholder: str = "?",
         *,
         clock: Callable[[], float] = time.time,
+        commit_every: int = 1,
     ) -> None:
         self.conn = conn
         self.placeholder = placeholder
         self.clock = clock
         self._sqlite = placeholder == "?"
+        # Батч-коммит: на каждый апдейт COMMIT — это fsync, дорого на потоке
+        # в тысячи rps. ``commit_every=N`` копит отметки и фиксирует пачкой;
+        # окно потери при жёстком падении — до N отметок (Telegram их повторит,
+        # обработка идемпотентна). Для SQLite оставляем 1: открытая запись
+        # держит блокировку базы. ``unmark`` и ``flush`` фиксируют всегда.
+        self.commit_every = max(1, commit_every)
+        self._pending = 0
 
     def _q(self, index: int) -> str:
         """Плейсхолдер для ``index``-го параметра (1-based)."""
@@ -172,8 +184,21 @@ class SqlDedup:
             )
             is_new = await cur.fetchone() is not None
 
-        await self.conn.commit()
+        await self._maybe_commit()
         return is_new
+
+    async def _maybe_commit(self, *, force: bool = False) -> None:
+        """Зафиксировать транзакцию: сразу (force) или раз в ``commit_every``."""
+        self._pending += 1
+        if force or self._pending >= self.commit_every:
+            await self.conn.commit()
+            self._pending = 0
+
+    async def flush(self) -> None:
+        """Дописать накопленные отметки (вызывать на остановке сервиса)."""
+        if self._pending:
+            await self.conn.commit()
+            self._pending = 0
 
     async def unmark(self, bot_id: int, update_id: int) -> None:
         """Снять отметку (откат, если апдейт не удалось поставить в очередь)."""
@@ -181,4 +206,4 @@ class SqlDedup:
             f"DELETE FROM update_dedup WHERE bot_id = {self._q(1)} AND update_id = {self._q(2)}",
             (bot_id, update_id),
         )
-        await self.conn.commit()
+        await self._maybe_commit(force=True)

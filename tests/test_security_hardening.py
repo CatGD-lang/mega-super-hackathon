@@ -496,7 +496,13 @@ def test_verify_secret_requires_header() -> None:
     assert verify_secret(None, SECRET) is False
 
 
-def test_verify_secret_dev_mode_allows_but_warns(caplog: pytest.LogCaptureFixture) -> None:
+def test_verify_secret_dev_mode_allows_but_warns(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Warning пишется один раз на процесс — сбрасываем флаг перед тестом.
+    from app.transport import webhook as webhook_module
+
+    monkeypatch.setattr(webhook_module, "_warned_no_secret", False)
     with caplog.at_level(logging.WARNING, logger="app.transport.webhook"):
         assert verify_secret(None, None) is True
         assert verify_secret("any", None) is True

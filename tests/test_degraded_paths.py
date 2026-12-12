@@ -564,7 +564,7 @@ async def test_sql_dedup_rollback_on_shard_overflow() -> None:
 
 
 class DedupWithoutUnmark:
-    """Дедуп без ``unmark``: отметка не откатывается (как у старого стора)."""
+    """Дедуп без ``unmark``: старый стор, который терял отклонённые апдейты."""
 
     def __init__(self) -> None:
         self.seen: set[tuple[int, int]] = set()
@@ -579,24 +579,19 @@ class DedupWithoutUnmark:
         return True
 
 
-async def test_shard_overflow_without_unmark_loses_redelivery() -> None:
-    """ИЗВЕСТНЫЙ FAIL-OPEN: дедуп без ``unmark`` теряет отклонённый апдейт.
+def test_shard_overflow_requires_unmark() -> None:
+    """Стор без ``unmark`` отвергается на сборке, а не теряет апдейты молча.
 
-    ``WebhookReceiver`` откатывает отметку через ``getattr(dedup, "unmark")``
-    (``webhook.py:182-184``). Если у стора такого метода нет, отметка остаётся,
-    и повторная доставка от Telegram получает ``duplicate`` — сообщение так и
-    не попадает в модерацию. Тест фиксирует это поведение и останется зелёным,
-    когда откат станет обязательным (ошибка в логе вместо тишины).
+    Раньше ``WebhookReceiver`` вызывал откат через ``getattr``: при сторе без
+    ``unmark`` отклонённый перегрузкой апдейт оставался помеченным, повтор
+    получал ``duplicate`` и сообщение не попадало в модерацию (fail-open).
+    Теперь ``unmark`` — часть протокола ``DedupStore``, и такой стор сразу
+    получает ``TypeError``.
     """
+
     router = ShardRouter(1, queue_size=1)
-    receiver = WebhookReceiver(router, DedupWithoutUnmark(), secret=None)
-
-    assert (await receiver.handle(BOT, _update(20, 8), None)).status == ACCEPTED
-    assert (await receiver.handle(BOT, _update(21, 8), None)).status == REJECTED
-
-    # Место освободилось, но апдейт уже помечен как обработанный.
-    router._queues[0].get_nowait()
-    assert (await receiver.handle(BOT, _update(21, 8), None)).status == DUPLICATE
+    with pytest.raises(TypeError):
+        WebhookReceiver(router, DedupWithoutUnmark(), secret=None)
 
 
 # --- 5. Очередь действий: ретраи с backoff, DLQ, лимитер ---------------------

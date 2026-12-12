@@ -371,6 +371,34 @@ class ActionQueue:
         """Копия списка «мёртвых» действий (DLQ) для ручного разбора."""
         return list(self._dead)
 
+    def requeue_dead(self, key: str | None = None, *, reset_attempts: bool = True) -> int:
+        """Вернуть действия из DLQ в очередь: все или только с ключом ``key``.
+
+        Telegram мог быть недоступен дольше, чем ``max_attempts`` с backoff, и
+        действие ушло в DLQ, хотя повторить его безопасно (ключ идемпотентен).
+        Возвращает число возвращённых; живой дубль с тем же ключом в очередь
+        повторно не ставится.
+        """
+        returned = 0
+        remaining: list[Action] = []
+        for action in self._dead:
+            if key is not None and action.key != key:
+                remaining.append(action)
+                continue
+            if action.key is not None and action.key in self._active:
+                remaining.append(action)
+                continue
+            if reset_attempts:
+                action.attempts = 0
+            action.status = "pending"
+            action.not_before = 0.0
+            self._pending.append(action)
+            if action.key is not None:
+                self._active[action.key] = action
+            returned += 1
+        self._dead = remaining
+        return returned
+
     def last_error(self, key: str) -> str | None:
         """Последняя ошибка обработки действия с ключом ``key`` (если была)."""
         return self._last_error.get(key)

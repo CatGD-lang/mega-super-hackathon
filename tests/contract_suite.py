@@ -296,8 +296,8 @@ async def check_immunities(store: Any) -> None:
 
 
 async def check_portal_core(portal: Any) -> None:
-    await portal.register_account(USER, "password1", now=NOW)
-    assert await portal.authenticate(USER, "password1") == USER
+    await portal.register_account(USER, "Secret123", now=NOW)
+    assert await portal.authenticate(USER, "Secret123") == USER
     org = await portal.create_org(USER, name="Org A", now=NOW)
     assert org["name"] == "Org A"
     assert [row["id"] for row in await portal.list_orgs(USER)] == [org["id"]]

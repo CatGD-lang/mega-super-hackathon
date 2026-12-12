@@ -54,7 +54,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_DETECTOR_TIMEOUT = 0.5  # секунды
-DEFAULT_TOTAL_TIMEOUT = 1.5  # секунды
+# Общий бюджет анализа. 2.5 с — с запасом для Python-детекторов на медленном
+# диске (прошлый 1.5 с ловил ложные таймауты при холодном импорте) и при этом
+# заметно ниже лимита «сообщение не должно висеть» в 5 с.
+DEFAULT_TOTAL_TIMEOUT = 2.5  # секунды
 
 # Детектор, которым помечаются находки LLM-эскалации.
 LLM_DETECTOR = "llm"
@@ -157,8 +160,16 @@ class AnalysisManager:
             logger.exception("модель завершилась ошибкой, гибрид отключён")
         return None
 
-    async def _run_detector(self, detector: Detector, content: AnalysisInput) -> Sequence[Finding]:
-        """Запустить один детектор с таймаутом."""
+    async def _run_detector(
+        self, detector: Detector, content: AnalysisInput
+    ) -> Sequence[Finding] | None:
+        """Запустить один детектор с таймаутом.
+
+        ``None`` означает «ответа нет» (таймаут или исключение) — это отличается
+        от пустого кортежа «проверил, нарушений нет», и анализ помечается
+        ``degraded`` (fail-closed), иначе сообщение, которое ловит упавший
+        детектор, прошло бы как чистое.
+        """
         try:
             return await asyncio.wait_for(
                 asyncio.to_thread(detector.detect, content),
@@ -170,11 +181,12 @@ class AnalysisManager:
                 detector.name,
                 self.detector_timeout,
             )
-            return ()
+            return None
         except Exception:
-            # Ошибка одного детектора не должна ронять весь конвейер.
+            # Ошибка одного детектора не должна ронять весь конвейер,
+            # но и не должна выглядеть как «нарушений нет».
             logger.exception("детектор %s завершился ошибкой", detector.name)
-            return ()
+            return None
 
     async def analyze(self, context: AnalysisContext) -> Verdict:
         """Полный цикл: нормализация -> извлечение -> детекторы -> агрегация -> LLM.
@@ -239,9 +251,16 @@ class AnalysisManager:
             )
 
         # 4. Сбор всех findings
+        # ``None`` от детектора/модели — отказ, а не «чисто»: такой вердикт
+        # уходит в degraded (review), чтобы не притворяться проверенным.
+        failed = any(findings is None for findings in results)
+        if model is not None and assessment is None:
+            failed = True
+
         all_findings: list[Finding] = []
         for findings in results:
-            all_findings.extend(findings)
+            if findings:
+                all_findings.extend(findings)
 
         # 4a. Гибридный скор: только если модель ответила, иначе чистый regex.
         if model is not None:
@@ -265,6 +284,12 @@ class AnalysisManager:
 
         # 6. Эскалация в LLM, если правила сомневаются.
         verdict = await self._escalate(prepared, verdict, deadline)
+
+        if failed:
+            # Часть проверки не отработала: даже если найденного мало,
+            # вердикт не может быть «чисто» — только review без наказания.
+            logger.warning("часть детекторов не ответила, вердикт degraded (fail-closed)")
+            verdict = _degraded(verdict, "detector failure")
 
         elapsed = time.monotonic() - start
         logger.debug(

@@ -95,18 +95,53 @@ class ShardRouter:
             finally:
                 queue.task_done()
 
-    async def stop(self) -> None:
-        """Мягко остановить воркеры: сначала добирают очередь, затем выходят."""
+    async def stop(self, *, timeout: float = 5.0) -> None:
+        """Мягко остановить воркеры: добирают очередь, но не дольше ``timeout``.
+
+        Очередь может быть полна, а обработчик — зависнуть (сеть, БД). Раньше
+        ``stop`` блокировался на ``queue.put(_STOP)`` и на ``gather`` воркеров,
+        то есть выключение сервиса висело бесконечно. Теперь:
+        сентинелы кладём с ограничением по времени, затем ждём воркеров не
+        дольше ``timeout`` и отменяем оставшиеся (их апдейты Telegram повторит).
+        """
         if not self._started:
             return
         self._started = False
-        # По сентинелу на каждого воркера; встают в хвост и доходят после апдейтов.
+        deadline = asyncio.get_running_loop().time() + timeout
         for index in range(self.shard_count):
             for _ in range(self._workers_per_shard):
-                await self._queues[index].put(_STOP)
-        if self._workers:
+                await self._put_stop(self._queues[index], deadline)
+        if not self._workers:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*self._workers, return_exceptions=True), timeout=timeout
+            )
+        except TimeoutError:
+            stuck = sum(1 for task in self._workers if not task.done())
+            logger.warning(
+                "воркеры шардов не остановились за %.1f c, отменяю %d (апдейты будут повторены)",
+                timeout,
+                stuck,
+            )
+            for task in self._workers:
+                task.cancel()
             await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
+
+    @staticmethod
+    async def _put_stop(queue: asyncio.Queue[Any], deadline: float) -> None:
+        """Положить сентинел в очередь, не зависая на переполненной очереди."""
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                queue.put_nowait(_STOP)
+                return
+            except asyncio.QueueFull:
+                if loop.time() >= deadline:
+                    logger.warning("очередь шарда полна, сентинел остановки не поставлен")
+                    return
+                await asyncio.sleep(0.01)
 
     def stats(self) -> dict[str, Any]:
         """Размеры очередей и счётчики обработки/ошибок по шардам."""

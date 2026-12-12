@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import hmac
 import logging
+import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -119,14 +120,42 @@ def parse_update(bot_id: int, payload: dict[str, Any]) -> UpdateEnvelope:
     )
 
 
-def verify_secret(header_value: str | None, expected: str | None) -> bool:
+def env_is_prod(env: Mapping[str, str] | None = None) -> bool:
+    """Запущены ли мы в проде (``SHIELD_ENV=prod|production``)."""
+    source = os.environ if env is None else env
+    raw = (source.get("SHIELD_ENV") or "").strip().lower()
+    return raw in {"prod", "production"}
+
+
+# Предупреждение «секрет не задан» пишем один раз на процесс, а не на каждый
+# апдейт: иначе лог превращается в шум при тысячах запросов в секунду.
+_warned_no_secret = False
+
+
+def verify_secret(
+    header_value: str | None,
+    expected: str | None,
+    *,
+    require: bool = False,
+    warn: bool = True,
+) -> bool:
     """Сверить заголовок с ожидаемым секретом за постоянное время.
 
-    ``expected is None`` — dev-режим: проверка отключена, но пишем warning,
-    чтобы забытый секрет не проскочил в прод незамеченным.
+    ``expected is None`` — dev-режим: проверка отключена, но пишем warning
+    (один раз на процесс; ``warn=False`` — вызывающий уже предупредил).
+    С ``require=True`` (прод) отсутствие секрета — ошибка конфигурации, и
+    такой webhook отклоняется: fail-closed, а не «принимаем всех, раз забыли».
     """
+    global _warned_no_secret
     if expected is None:
-        logger.warning("webhook secret не задан — проверка отключена (dev-режим)")
+        if require:
+            if not _warned_no_secret:
+                _warned_no_secret = True
+                logger.error("SHIELD_ENV=prod, но webhook secret не задан — запросы отклоняются")
+            return False
+        if warn and not _warned_no_secret:
+            _warned_no_secret = True
+            logger.warning("webhook secret не задан — проверка отключена (dev-режим)")
         return True
     if header_value is None:
         return False
@@ -144,12 +173,26 @@ class WebhookReceiver:
         *,
         dedup_ttl: float = DEFAULT_DEDUP_TTL,
         clock: Callable[[], float] = time.time,
+        require_secret: bool | None = None,
     ) -> None:
+        # Откат отметки обязателен: без ``unmark`` отклонённый перегрузкой
+        # апдейт навсегда остаётся «дубликатом» и теряется. Лучше упасть на
+        # старте, чем молча терять сообщения.
+        if not isinstance(dedup, DedupStore):
+            raise TypeError("dedup должен реализовать DedupStore (check_and_mark + unmark)")
         self.shards = shards
         self.dedup = dedup
         self.secret = secret
         self.dedup_ttl = dedup_ttl
         self.clock = clock
+        # None — решаем по окружению: в проде отсутствие секрета запрещено.
+        self.require_secret = env_is_prod() if require_secret is None else require_secret
+        if secret is None:
+            # Один warning на сборку сервиса, а не на каждый из тысяч апдейтов.
+            if self.require_secret:
+                logger.error("SHIELD_ENV=prod, но webhook secret не задан — запросы отклоняются")
+            else:
+                logger.warning("webhook secret не задан — проверка отключена (dev-режим)")
 
     async def handle(
         self,
@@ -158,7 +201,9 @@ class WebhookReceiver:
         secret_header: str | None,
     ) -> HandleResult:
         """Обработать входящий апдейт и вернуть результат маршрутизации."""
-        if not verify_secret(secret_header, self.secret):
+        if not verify_secret(
+            secret_header, self.secret, require=self.require_secret, warn=False
+        ):
             return HandleResult(UNAUTHORIZED)
 
         try:
@@ -178,10 +223,9 @@ class WebhookReceiver:
 
         shard = self.shards.shard_index(envelope)
         if not await self.shards.submit(envelope):
-            # Очередь переполнена: откатываем отметку, чтобы повтор не потерялся.
-            unmark = getattr(self.dedup, "unmark", None)
-            if unmark is not None:
-                await unmark(bot_id, envelope.update_id)
+            # Очередь переполнена: откатываем отметку, чтобы повтор не потерялся
+            # (протокол ``DedupStore`` гарантирует ``unmark``).
+            await self.dedup.unmark(bot_id, envelope.update_id)
             logger.warning(
                 "очередь шарда %s переполнена, апдейт %s отклонён", shard, envelope.update_id
             )

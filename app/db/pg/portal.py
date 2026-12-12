@@ -89,7 +89,7 @@ class PgPortalStore:
     ) -> None:
         telegram_id = domain.normalize_telegram_id(telegram_id)
         domain.check_password_strength(password)
-        # PBKDF2 на 120k итераций — десятки миллисекунд; считаем в потоке,
+        # Argon2id — десятки миллисекунд; считаем в потоке,
         # чтобы не блокировать event loop.
         password_hash = await asyncio.to_thread(domain.hash_password, password)
         async with self.pool.acquire() as conn:
@@ -117,6 +117,17 @@ class PgPortalStore:
         ok = await asyncio.to_thread(domain.verify_password, password, stored)
         if not ok:
             raise PortalError("bad_credentials", "неверный id или пароль")
+        # Легаси-хэш (PBKDF2) перехэшируем на Argon2id при первом входе —
+        # так же, как SQLite-реализация: иначе аккаунты, перенесённые миграцией,
+        # навсегда остаются на старом формате.
+        if await asyncio.to_thread(domain.password_needs_rehash, stored):
+            fresh = await asyncio.to_thread(domain.hash_password, password)
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE portal_accounts SET password_hash = $1 WHERE telegram_id = $2",
+                    fresh,
+                    telegram_id,
+                )
         return telegram_id
 
     # -- организации -------------------------------------------------------
