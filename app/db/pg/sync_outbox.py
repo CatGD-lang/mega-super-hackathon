@@ -132,7 +132,7 @@ _COMPLETE_SQL = f"""
 UPDATE sync_outbox
 SET status = 'done', result = $3, lease_id = NULL, lease_expires_at = NULL,
     last_error_code = NULL, finished_at = {_NOW}, updated_at = {_NOW}
-WHERE id = $1 AND lease_id = $2 AND status = 'running'
+WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
   AND lease_expires_at > {_NOW}
 RETURNING {COLUMNS}
 """
@@ -143,7 +143,7 @@ SET status = CASE WHEN attempts >= $3 THEN 'dead' ELSE 'pending' END,
     lease_id = NULL, lease_expires_at = NULL, last_error_code = $5,
     finished_at = CASE WHEN attempts >= $3 THEN {_NOW} ELSE NULL END,
     updated_at = {_NOW}
-WHERE id = $1 AND lease_id = $2 AND status = 'running'
+WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
   AND lease_expires_at > {_NOW}
 RETURNING {COLUMNS}
 """
@@ -151,7 +151,7 @@ _FAIL_SQL = f"""
 UPDATE sync_outbox
 SET status = 'dead', lease_id = NULL, lease_expires_at = NULL,
     last_error_code = $3, finished_at = {_NOW}, updated_at = {_NOW}
-WHERE id = $1 AND lease_id = $2 AND status = 'running'
+WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
   AND lease_expires_at > {_NOW}
 RETURNING {COLUMNS}
 """
@@ -160,7 +160,7 @@ UPDATE sync_outbox
 SET status = 'pending', attempts = GREATEST(attempts - 1, 0),
     next_attempt_at = {_NOW} + $3, lease_id = NULL, lease_expires_at = NULL,
     updated_at = {_NOW}
-WHERE id = $1 AND lease_id = $2 AND status = 'running'
+WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
   AND lease_expires_at > {_NOW}
 RETURNING {COLUMNS}
 """

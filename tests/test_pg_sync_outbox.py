@@ -284,7 +284,7 @@ async def test_complete_is_fenced_by_lease_and_pg_clock() -> None:
 
     assert action is not None and action.status == "done"
     _, sql, params = conn.calls[0]
-    assert "lease_id = $2 AND status = 'running'" in sql
+    assert "lease_id = $2::uuid AND status = 'running'" in sql
     assert "lease_expires_at > (extract(epoch FROM clock_timestamp()))::bigint" in sql
     assert params == (7, "lease-1", "already_absent")
     assert conn.audits[0][5:8] == ("succeeded", "running", "done")
