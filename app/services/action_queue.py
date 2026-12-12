@@ -13,6 +13,12 @@
   экспоненциальным backoff, DLQ после исчерпания попыток и гарантией
   «ровно один успешный запуск на ключ».
 
+По умолчанию очередь целиком в памяти. Опциональный ``store``
+(:class:`OutboxStore`, в проде — ``app.db.pg.outbox.PgOutboxStore``) переносит
+состояния в PostgreSQL: тогда «ровно один раз по ключу» и ``pending``
+переживают рестарт бота, а ``claim`` атомарно делит работу между воркерами.
+Без ``store`` поведение прежнее, без единого сетевого/DB-вызова.
+
 Время нигде не берётся из ``sleep``: все методы принимают ``now``, что делает
 тесты детерминированными. Модуль не знает про Telegram — handler
 инъектируется, поэтому очередь проверяется на фейках.
@@ -25,7 +31,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +202,58 @@ class Action:
     attempts: int = 0
     not_before: float = 0.0
     status: str = "pending"
+    #: Идентификатор строки в ``action_outbox``; выставляют ``save``/``claim``.
+    #: По умолчанию ``None`` — очередь в памяти о нём не знает.
+    store_id: int | None = None
+
+
+@runtime_checkable
+class OutboxStore(Protocol):
+    """Персистентная опора очереди (реализация — ``PgOutboxStore``).
+
+    Контракт повторяет ``app.db.pg.outbox.PgOutboxStore``; все методы
+    асинхронные, а время приходит явным ``now`` в unix-секундах. Очередь
+    вызывает ``save`` при постановке, ``claim`` при обработке и
+    ``mark_done``/``reschedule``/``mark_dead`` по результату handler'а.
+    """
+
+    async def save(self, action: Action, *, now: float) -> bool:
+        """Сохранить действие; False — строка с таким ключом уже есть."""
+        ...
+
+    async def claim(self, *, now: float, limit: int | None = None) -> list[Action]:
+        """Забрать готовые действия, атомарно переведя их в ``running``."""
+        ...
+
+    async def mark_done(self, action: Action, *, now: float) -> None:
+        """Отметить действие выполненным."""
+        ...
+
+    async def reschedule(self, action: Action, *, now: float, error: str | None = None) -> None:
+        """Вернуть действие в ``pending`` с новым ``not_before``."""
+        ...
+
+    async def mark_dead(self, action: Action, *, now: float) -> None:
+        """Терминально отправить действие в DLQ."""
+        ...
+
+    async def recover_running(self, *, now: float) -> int:
+        """Вернуть застрявшие ``running`` в ``pending`` (при старте бота)."""
+        ...
+
+    async def stats(self) -> dict[str, int]:
+        """Счётчики очереди по статусам."""
+        ...
+
+    async def dead_letters(self) -> list[Action]:
+        """Копия DLQ из хранилища."""
+        ...
+
+    async def requeue_dead(
+        self, key: str | None = None, *, now: float, reset_attempts: bool = True
+    ) -> int:
+        """Вернуть действия из DLQ в ``pending``: все или только с ключом."""
+        ...
 
 
 class ActionQueue:
@@ -206,6 +264,12 @@ class ActionQueue:
     повторный ``enqueue`` вернёт False. Успешно выполненный ключ запоминается
     навсегда: «ровно один раз» важнее, чем возможность случайного повтора
     удаления/бана.
+
+    ``store`` — опциональное персистентное хранилище (:class:`OutboxStore`).
+    С ним состояния живут в БД, а не в памяти: ``enqueue`` пишет через
+    ``store.save`` (дубль по ключу -> False), ``drain`` забирает готовые через
+    ``store.claim`` и отмечает результат в БД. ``store=None`` — прежняя
+    очередь в памяти, без сетевых вызовов.
     """
 
     def __init__(
@@ -215,7 +279,8 @@ class ActionQueue:
         max_attempts: int = 5,
         base_backoff: float = 1.0,
         max_backoff: float = 300.0,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] | None = None,
+        store: OutboxStore | None = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts должен быть >= 1")
@@ -225,7 +290,15 @@ class ActionQueue:
         self.max_attempts = max_attempts
         self.base_backoff = base_backoff
         self.max_backoff = max_backoff
-        self.clock = clock
+        # В памяти — монотонные часы (защита от скачков системного времени),
+        # с ``store`` — wall-clock: в БД пишутся unix-секунды.
+        if clock is not None:
+            self.clock = clock
+        elif store is not None:
+            self.clock = time.time
+        else:
+            self.clock = time.monotonic
+        self.store = store
         # Публичный обработчик: выставляет worker_loop или тест перед drain.
         self.handler: Handler | None = None
         self._pending: list[Action] = []
@@ -242,7 +315,11 @@ class ActionQueue:
 
         Дублем считается ключ, который уже ``pending``/``running`` или был
         успешно выполнен раньше. Действия без ключа не дедуплицируются.
+        С ``store`` решение о дубле принимает БД (уникальный
+        ``idempotency_key``), поэтому память очереди не трогаем.
         """
+        if self.store is not None:
+            return await self.store.save(action, now=self.clock())
         key = action.key
         if key is not None and (key in self._active or key in self._done_keys):
             return False
@@ -265,12 +342,16 @@ class ActionQueue:
 
         Возвращает число действий, которые были обработаны (успех или
         провал). Не готовые по ``not_before`` и не пропущенные лимитером
-        остаются в очереди до следующего прохода.
+        остаются в очереди до следующего прохода. С ``store`` готовые
+        забирает ``store.claim`` (атомарно), а непущенные лимитером
+        возвращаются в ``pending`` с задержкой из ``Admission``.
         """
         runner = handler or self.handler
         if runner is None:
             raise RuntimeError("не задан handler для ActionQueue.drain")
         moment = self.clock() if now is None else now
+        if self.store is not None:
+            return await self._drain_store(runner, moment)
 
         handled = 0
         # Копия: список мутируется в процессе (успех/ретрай/очередь).
@@ -285,6 +366,25 @@ class ActionQueue:
             await self._run(runner, action, moment)
         return handled
 
+    async def _drain_store(self, runner: Handler, moment: float) -> int:
+        """Проход по БД: ``claim`` -> лимит -> handler -> отметка результата."""
+        store = self.store
+        if store is None:  # pragma: no cover - зовётся только при store!=None
+            return 0
+        claimed = await store.claim(now=moment)
+        handled = 0
+        for action in claimed:
+            admission = await self.policy.admit(action.chat_id, now=moment)
+            if not admission.allowed:
+                # Токенов нет: попытку не тратим, просто откладываем на срок
+                # из лимитера (тот же ``not_before``, что дал бы и in-memory).
+                action.not_before = moment + max(0.0, admission.retry_after)
+                await store.reschedule(action, now=moment)
+                continue
+            handled += 1
+            await self._run(runner, action, moment)
+        return handled
+
     def _drop_pending(self, target: Action) -> None:
         """Убрать ровно этот объект (идемпотентность важнее равенства полей)."""
         for index, item in enumerate(self._pending):
@@ -293,6 +393,7 @@ class ActionQueue:
                 return
 
     async def _run(self, runner: Handler, action: Action, moment: float) -> None:
+        """Выполнить действие: успех -> ``done``, ошибка -> ретрай или DLQ."""
         action.status = "running"
         try:
             await runner(action)
@@ -305,13 +406,18 @@ class ActionQueue:
                 self._done_keys.add(action.key)
                 self._active.pop(action.key, None)
             self._last_error.pop(action.key or "", None)
+            if self.store is not None:
+                await self.store.mark_done(action, now=moment)
 
     async def _retry_or_die(self, action: Action, exc: Exception, moment: float) -> None:
         action.attempts += 1
         self._last_error[action.key or ""] = f"{type(exc).__name__}: {exc}"
         if action.attempts >= self.max_attempts:
             action.status = "dead"
-            self._dead.append(action)
+            if self.store is not None:
+                await self.store.mark_dead(action, now=moment)
+            else:
+                self._dead.append(action)
             if action.key is not None:
                 self._active.pop(action.key, None)
             logger.warning(
@@ -324,7 +430,10 @@ class ActionQueue:
         delay = min(self.max_backoff, self.base_backoff * (2**action.attempts))
         action.not_before = moment + delay
         action.status = "pending"
-        self._pending.append(action)
+        if self.store is not None:
+            await self.store.reschedule(action, now=moment, error=f"{type(exc).__name__}: {exc}")
+        else:
+            self._pending.append(action)
         logger.info(
             "действие %s в чате %s повторим через %.1f c (попытка %d)",
             action.kind,
@@ -359,6 +468,8 @@ class ActionQueue:
 
     async def stats(self) -> dict[str, int]:
         """Счётчики очереди: сколько ждёт, выполнено, умерло и размер DLQ."""
+        if self.store is not None:
+            return await self.store.stats()
         pending = sum(1 for action in self._pending if action.status == "pending")
         return {
             "pending": pending,
@@ -367,18 +478,29 @@ class ActionQueue:
             "dlq": len(self._dead),
         }
 
-    def dead_letters(self) -> list[Action]:
-        """Копия списка «мёртвых» действий (DLQ) для ручного разбора."""
+    def dead_letters(self) -> list[Action] | Awaitable[list[Action]]:
+        """Копия списка «мёртвых» действий (DLQ) для ручного разбора.
+
+        В памяти список отдаётся сразу. В режиме ``store`` DLQ живёт в БД,
+        поэтому возвращается корутина: ``await queue.dead_letters()``.
+        """
+        if self.store is not None:
+            return self.store.dead_letters()
         return list(self._dead)
 
-    def requeue_dead(self, key: str | None = None, *, reset_attempts: bool = True) -> int:
+    def requeue_dead(
+        self, key: str | None = None, *, reset_attempts: bool = True
+    ) -> int | Awaitable[int]:
         """Вернуть действия из DLQ в очередь: все или только с ключом ``key``.
 
         Telegram мог быть недоступен дольше, чем ``max_attempts`` с backoff, и
         действие ушло в DLQ, хотя повторить его безопасно (ключ идемпотентен).
         Возвращает число возвращённых; живой дубль с тем же ключом в очередь
-        повторно не ставится.
+        повторно не ставится. В режиме ``store`` вернётся корутина —
+        ``await queue.requeue_dead(...)``.
         """
+        if self.store is not None:
+            return self.store.requeue_dead(key, now=self.clock(), reset_attempts=reset_attempts)
         returned = 0
         remaining: list[Action] = []
         for action in self._dead:
