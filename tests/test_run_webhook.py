@@ -275,9 +275,7 @@ def test_dedup_backend_reads_process_env(monkeypatch: pytest.MonkeyPatch):
 # --- CLI: ConfigError — код 2 и сообщение, без traceback ----------------------
 
 
-def test_main_reports_store_config_error_without_traceback(
-    monkeypatch: pytest.MonkeyPatch, capsys
-):
+def test_main_reports_store_config_error_without_traceback(monkeypatch: pytest.MonkeyPatch, capsys):
     monkeypatch.setenv(run_webhook.ENV_STORE, "mysql")
     monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
     code = run_webhook.main(["--bots", "1:secret", "--dry-run"])  # не бросает
@@ -297,9 +295,7 @@ def test_main_pg_without_dsn_still_exits_2(monkeypatch: pytest.MonkeyPatch, caps
     assert run_webhook.ENV_DSN in capsys.readouterr().err
 
 
-def test_main_blank_store_env_runs_on_memory_dedup(
-    monkeypatch: pytest.MonkeyPatch, capsys
-):
+def test_main_blank_store_env_runs_on_memory_dedup(monkeypatch: pytest.MonkeyPatch, capsys):
     monkeypatch.setenv(run_webhook.ENV_STORE, "   ")
     monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
     code = run_webhook.main(["--bots", "1:secret", "--dry-run"])
@@ -315,9 +311,7 @@ def test_explicit_dedup_override_ignores_store_env(monkeypatch: pytest.MonkeyPat
     """``dedup="memory"`` работает даже при ``SHIELD_STORE=pg`` без DSN."""
     monkeypatch.setenv(run_webhook.ENV_STORE, "pg")
     monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
-    app = run_webhook.build_app(
-        {1: "s"}, shards=1, queue_size=1, secure=False, dedup="memory"
-    )
+    app = run_webhook.build_app({1: "s"}, shards=1, queue_size=1, secure=False, dedup="memory")
     assert app.state.dedup_backend == "memory"
 
 
@@ -326,9 +320,7 @@ def test_explicit_dedup_override_does_not_parse_store_env(
 ):
     """Сломанный storage env не мешает явному override (его нормализует build_app)."""
     monkeypatch.setenv(run_webhook.ENV_STORE, "nonsense")
-    app = run_webhook.build_app(
-        {1: "s"}, shards=1, queue_size=1, secure=False, dedup=" MEMORY "
-    )
+    app = run_webhook.build_app({1: "s"}, shards=1, queue_size=1, secure=False, dedup=" MEMORY ")
     assert app.state.dedup_backend == "memory"
 
 
@@ -339,7 +331,5 @@ def test_explicit_dedup_override_rejects_storage_backends(
     monkeypatch.delenv(run_webhook.ENV_STORE, raising=False)
     monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
     with pytest.raises(ValueError) as err:
-        run_webhook.build_app(
-            {1: "s"}, shards=1, queue_size=1, secure=False, dedup=mode
-        )
+        run_webhook.build_app({1: "s"}, shards=1, queue_size=1, secure=False, dedup=mode)
     assert mode in str(err.value)
