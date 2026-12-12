@@ -21,7 +21,7 @@ import pytest_asyncio
 
 from app.db.contract.protocol import PortalStore
 from app.db.pg.portal import PgPortalStore
-from app.services.portal import MAX_ORGS_PER_OWNER, PortalError
+from app.services.portal import MAX_ORGS_PER_OWNER, SESSION_TTL, PortalError
 from tests.pg_support import PG_DSN, available
 
 NOW = 1_700_000_000
@@ -99,7 +99,7 @@ async def portal(pool: asyncpg.Pool) -> PgPortalStore:
 
 @pytest_asyncio.fixture
 async def owner(portal: PgPortalStore) -> int:
-    await portal.register_account(OWNER, "password1", now=NOW)
+    await portal.register_account(OWNER, "Str0ng-Pass!42", now=NOW)
     return OWNER
 
 
@@ -123,18 +123,18 @@ async def test_implements_portal_store_protocol(pool: asyncpg.Pool) -> None:
 async def test_register_and_authenticate(
     portal: PgPortalStore, owner: int, pool: asyncpg.Pool
 ) -> None:
-    assert await portal.authenticate(OWNER, "password1") == OWNER
+    assert await portal.authenticate(OWNER, "Str0ng-Pass!42") == OWNER
 
     with pytest.raises(PortalError) as wrong_password:
-        await portal.authenticate(OWNER, "password2")
+        await portal.authenticate(OWNER, "Wr0ng-Pass!99")
     assert _error(wrong_password) == "bad_credentials"
 
     with pytest.raises(PortalError) as unknown:
-        await portal.authenticate(GUEST, "password1")
+        await portal.authenticate(GUEST, "Str0ng-Pass!42")
     assert _error(unknown) == "bad_credentials"
 
     with pytest.raises(PortalError) as duplicate:
-        await portal.register_account(OWNER, "password1", now=NOW)
+        await portal.register_account(OWNER, "Str0ng-Pass!42", now=NOW)
     assert _error(duplicate) == "account_exists"
 
     with pytest.raises(PortalError) as weak:
@@ -142,7 +142,7 @@ async def test_register_and_authenticate(
     assert _error(weak) == "weak_password"
 
     with pytest.raises(PortalError) as bad_id:
-        await portal.register_account(0, "password1", now=NOW)
+        await portal.register_account(0, "Str0ng-Pass!42", now=NOW)
     assert _error(bad_id) == "bad_telegram_id"
 
     async with pool.acquire() as conn:
@@ -153,7 +153,7 @@ async def test_register_and_authenticate(
             "SELECT created_at FROM portal_accounts WHERE telegram_id = $1", OWNER
         )
     assert stored.startswith("$argon2id$")
-    assert "password1" not in stored
+    assert "Str0ng-Pass!42" not in stored
     assert created_at == NOW
 
 
@@ -203,7 +203,7 @@ async def test_org_limit_survives_concurrent_creation(portal: PgPortalStore, own
 
 
 async def test_org_limit_with_many_parallel_requests(portal: PgPortalStore) -> None:
-    await portal.register_account(OWNER, "password1", now=NOW)
+    await portal.register_account(OWNER, "Str0ng-Pass!42", now=NOW)
     results = await asyncio.gather(
         *[portal.create_org(OWNER, now=NOW + i) for i in range(MAX_ORGS_PER_OWNER + 2)],
         return_exceptions=True,
@@ -341,7 +341,7 @@ async def test_session_lifecycle(portal: PgPortalStore, owner: int, pool: asyncp
         )
     assert stored == hashlib.sha256(token.encode("utf-8")).hexdigest()
     assert stored != token
-    assert expires_at == NOW + 30 * 24 * 60 * 60
+    assert expires_at == NOW + SESSION_TTL
 
     # Просроченная сессия не резолвится (и не удаляется здесь — только в purge).
     assert await portal.resolve_session(token, now=NOW + 10**9) is None
