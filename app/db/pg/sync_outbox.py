@@ -11,9 +11,10 @@ fencing по часам PostgreSQL и журнал ``sync_action_audit``.
   через ``FOR SHARE`` (изменение ``org_id``
   не проскочит между проверкой и вставкой) и только затем ставит действие.
   Аргументы ``bot_id``/``chat_id``/``message_id`` снаружи не принимаются.
-* :meth:`claim` выбирает только строки своего ``bot_id``; просроченные аренды
-  повторно захватываются, а строки с исчерпанными попытками ограниченно
-  переводятся в ``dead`` с записью в журнал.
+* :meth:`begin_execution` выдаёт одноразовое разрешение только после проверки
+  аренды и организации чата; смена владельца запрещена, пока есть hold.
+* :meth:`claim` выбирает только строки своего ``bot_id``; просроченное действие
+  с hold или исчерпанными попытками переводится в ``dead`` с записью в журнал.
 * :meth:`complete`, :meth:`retry`, :meth:`fail`, :meth:`defer` меняют строку
   только при совпадении ``lease_id`` и неистёкшего срока; иначе возвращают
   ``None`` и ничего не пишут в журнал.
@@ -46,12 +47,14 @@ ERROR_CODES = frozenset(
         "flood_wait",
         "forbidden",
         "no_rights",
+        "rejected",
         "chat_moved",
         "unconfirmed",
         "internal",
     }
 )
 AUDIT_REASONS = ERROR_CODES | {"rate_limited"}
+_CONFIRMED_REJECTIONS = frozenset({"flood_wait", "forbidden", "no_rights", "rejected"})
 PUBLIC_STATUS = {
     "pending": "queued",
     "running": "running",
@@ -74,6 +77,23 @@ FROM events
 WHERE id = $1 AND created_at = $2 AND org_id = $3
 """
 _CHAT_SQL = "SELECT org_id FROM chats WHERE chat_id = $1 FOR SHARE"
+# Одной блокировки строки мало: перенос со старым снимком не увидит hold.
+# Новая версия строки не даст такому переносу закоммититься.
+_EXECUTION_CHAT_SQL = """
+UPDATE chats SET org_id = org_id WHERE chat_id = $1 AND org_id = $2 RETURNING chat_id
+"""
+_EXECUTION_LEASE_SQL = f"""
+SELECT org_id, chat_id FROM sync_outbox
+WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
+  AND lease_expires_at > {_NOW} AND execution_lease_id IS NULL
+FOR UPDATE
+"""
+_BEGIN_EXECUTION_SQL = f"""
+UPDATE sync_outbox SET execution_lease_id = lease_id, updated_at = {_NOW}
+WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
+  AND lease_expires_at > {_NOW} AND execution_lease_id IS NULL
+RETURNING id
+"""
 _INSERT_SQL = f"""
 INSERT INTO sync_outbox(
     bot_id, org_id, chat_id, message_id, event_id, event_created_at, kind,
@@ -101,7 +121,7 @@ SET status = 'dead', lease_id = NULL, lease_expires_at = NULL,
 WHERE id IN (
     SELECT id FROM sync_outbox
     WHERE bot_id = $1 AND status = 'running'
-      AND lease_expires_at <= {_NOW} AND attempts >= $2
+      AND lease_expires_at <= {_NOW} AND (attempts >= $2 OR execution_lease_id IS NOT NULL)
     ORDER BY lease_expires_at, id
     LIMIT $3
     FOR UPDATE SKIP LOCKED
@@ -117,7 +137,7 @@ SET status = 'running',
     updated_at = {_NOW}
 WHERE id IN (
     SELECT id FROM sync_outbox
-    WHERE bot_id = $1
+    WHERE bot_id = $1 AND execution_lease_id IS NULL
       AND (
           (status = 'pending' AND next_attempt_at <= {_NOW})
           OR (status = 'running' AND lease_expires_at <= {_NOW} AND attempts < $2)
@@ -128,31 +148,35 @@ WHERE id IN (
 )
 RETURNING {COLUMNS}
 """
+_LOCK_ACTION_SQL = "SELECT id FROM sync_outbox WHERE id = $1 FOR UPDATE"
 _COMPLETE_SQL = f"""
 UPDATE sync_outbox
 SET status = 'done', result = $3, lease_id = NULL, lease_expires_at = NULL,
-    last_error_code = NULL, finished_at = {_NOW}, updated_at = {_NOW}
+    execution_lease_id = NULL, last_error_code = NULL, finished_at = {_NOW}, updated_at = {_NOW}
 WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
-  AND lease_expires_at > {_NOW}
+  AND lease_expires_at > {_NOW} AND execution_lease_id = $2::uuid
 RETURNING {COLUMNS}
 """
+_RETRY_DEAD = "attempts >= $3 OR (execution_lease_id IS NOT NULL AND NOT $6::boolean)"
 _RETRY_SQL = f"""
 UPDATE sync_outbox
-SET status = CASE WHEN attempts >= $3 THEN 'dead' ELSE 'pending' END,
-    next_attempt_at = CASE WHEN attempts >= $3 THEN next_attempt_at ELSE {_NOW} + $4 END,
+SET status = CASE WHEN {_RETRY_DEAD} THEN 'dead' ELSE 'pending' END,
+    next_attempt_at = CASE WHEN {_RETRY_DEAD} THEN next_attempt_at ELSE {_NOW} + $4 END,
     lease_id = NULL, lease_expires_at = NULL, last_error_code = $5,
-    finished_at = CASE WHEN attempts >= $3 THEN {_NOW} ELSE NULL END,
+    execution_lease_id = CASE WHEN $6 THEN NULL ELSE execution_lease_id END,
+    finished_at = CASE WHEN {_RETRY_DEAD} THEN {_NOW} ELSE NULL END,
     updated_at = {_NOW}
 WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
-  AND lease_expires_at > {_NOW}
+  AND lease_expires_at > {_NOW} AND (NOT $6 OR execution_lease_id = $2::uuid)
 RETURNING {COLUMNS}
 """
 _FAIL_SQL = f"""
 UPDATE sync_outbox
 SET status = 'dead', lease_id = NULL, lease_expires_at = NULL,
+    execution_lease_id = CASE WHEN $4::boolean THEN NULL ELSE execution_lease_id END,
     last_error_code = $3, finished_at = {_NOW}, updated_at = {_NOW}
 WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
-  AND lease_expires_at > {_NOW}
+  AND lease_expires_at > {_NOW} AND (NOT $4 OR execution_lease_id = $2::uuid)
 RETURNING {COLUMNS}
 """
 _DEFER_SQL = f"""
@@ -161,7 +185,7 @@ SET status = 'pending', attempts = GREATEST(attempts - 1, 0),
     next_attempt_at = {_NOW} + $3, lease_id = NULL, lease_expires_at = NULL,
     updated_at = {_NOW}
 WHERE id = $1 AND lease_id = $2::uuid AND status = 'running'
-  AND lease_expires_at > {_NOW}
+  AND lease_expires_at > {_NOW} AND execution_lease_id IS NULL
 RETURNING {COLUMNS}
 """
 _REQUEUE_SQL = f"""
@@ -169,7 +193,7 @@ UPDATE sync_outbox
 SET status = 'pending', attempts = 0, next_attempt_at = {_NOW},
     lease_id = NULL, lease_expires_at = NULL, last_error_code = NULL,
     result = NULL, finished_at = NULL, updated_at = {_NOW}
-WHERE id = $1 AND org_id = $2 AND status = 'dead'
+WHERE id = $1 AND org_id = $2 AND status = 'dead' AND execution_lease_id IS NULL
 RETURNING {COLUMNS}
 """
 _GET_SQL = f"SELECT {COLUMNS} FROM sync_outbox WHERE id = $1 AND org_id = $2"
@@ -266,6 +290,12 @@ def _reason(code: str) -> str:
     if code not in ERROR_CODES:
         raise ValueError(f"код ошибки вне allowlist: {code!r}")
     return code
+
+
+def _failure_reason(code: str, release_hold: bool) -> str:
+    if release_hold and code not in _CONFIRMED_REJECTIONS:
+        raise ValueError("release_hold требует подтверждённого отказа Telegram")
+    return _reason(code)
 
 
 class PgSyncDeleteStore:
@@ -416,6 +446,68 @@ class PgSyncDeleteStore:
         except Exception as exc:  # noqa: BLE001
             raise _wrap("захватить действия", exc) from exc
 
+    async def begin_execution(self, action_id: int, lease_id: str) -> bool:
+        """Выдать один durable permit; Telegram можно вызвать только после True."""
+        try:
+            async with self._connection() as conn:
+                if conn.is_in_transaction():
+                    raise ValueError("begin_execution требует собственной транзакции")
+                async with conn.transaction(isolation="read_committed"):
+                    params = (int(action_id), lease_id)
+                    target = await conn.fetchrow(_EXECUTION_LEASE_SQL, *params)
+                    if target is None:
+                        return False
+
+                    chat = await conn.fetchval(
+                        _EXECUTION_CHAT_SQL, target["chat_id"], target["org_id"]
+                    )
+                    if chat is None:
+                        await self._transition_locked(
+                            conn,
+                            _FAIL_SQL,
+                            (*params, "chat_moved", False),
+                            phase="failed",
+                            reason_code="chat_moved",
+                        )
+                        return False
+
+                    # Ожидание блокировки чата могло занять остаток срока аренды.
+                    await conn.execute("SET LOCAL synchronous_commit = on")
+                    return await conn.fetchval(_BEGIN_EXECUTION_SQL, *params) is not None
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise _wrap("начать выполнение", exc) from exc
+
+    async def _transition_locked(
+        self,
+        conn: Any,
+        sql: str,
+        params: tuple[Any, ...],
+        *,
+        phase: str,
+        reason_code: str | None,
+        phase_when_dead: str | None = None,
+    ) -> SyncAction | None:
+        row = await conn.fetchrow(sql, *params)
+        if row is None:
+            return None
+        action = _row(row)
+        actual = (phase_when_dead or phase) if action.status == "dead" else phase
+        await self._audit(
+            conn,
+            action_id=action.id,
+            org_id=action.org_id,
+            event_id=action.event_id,
+            event_created_at=action.event_created_at,
+            phase=actual,
+            from_status="running",
+            to_status=action.status,
+            reason_code=reason_code,
+            attempt=action.attempts,
+        )
+        return action
+
     async def _transition(
         self,
         sql: str,
@@ -428,31 +520,24 @@ class PgSyncDeleteStore:
     ) -> SyncAction | None:
         try:
             async with self._connection() as conn, conn.transaction():
-                row = await conn.fetchrow(sql, *params)
-                if row is None:
+                # Проверяем часы отдельным запросом после ожидания блокировки.
+                if await conn.fetchval(_LOCK_ACTION_SQL, params[0]) is None:
                     return None
-                action = _row(row)
-                actual = (phase_when_dead or phase) if action.status == "dead" else phase
-                await self._audit(
+                return await self._transition_locked(
                     conn,
-                    action_id=action.id,
-                    org_id=action.org_id,
-                    event_id=action.event_id,
-                    event_created_at=action.event_created_at,
-                    phase=actual,
-                    from_status="running",
-                    to_status=action.status,
+                    sql,
+                    params,
+                    phase=phase,
                     reason_code=reason_code,
-                    attempt=action.attempts,
+                    phase_when_dead=phase_when_dead,
                 )
-                return action
         except ValueError:
             raise
         except Exception as exc:  # noqa: BLE001
             raise _wrap(what, exc) from exc
 
     async def complete(self, action_id: int, lease_id: str, result: str) -> SyncAction | None:
-        """``deleted``/``already_absent`` -> ``done``; потеря lease -> None."""
+        """``deleted``/``already_absent`` -> ``done`` и снять hold своего lease."""
         if result not in RESULT_CODES:
             raise ValueError(f"недопустимый результат удаления: {result!r}")
         return await self._transition(
@@ -469,24 +554,28 @@ class PgSyncDeleteStore:
         lease_id: str,
         reason_code: str,
         retry_after: float,
+        *,
+        release_hold: bool = False,
     ) -> SyncAction | None:
-        """Временная ошибка: backoff или ``dead`` после исчерпания попыток."""
-        code = _reason(reason_code)
+        """Backoff; после начала исполнения без явного отказа — ``dead`` с hold."""
+        code = _failure_reason(reason_code, release_hold)
         return await self._transition(
             _RETRY_SQL,
-            (int(action_id), lease_id, self.max_attempts, _delay(retry_after), code),
+            (int(action_id), lease_id, self.max_attempts, _delay(retry_after), code, release_hold),
             phase="deferred",
             reason_code=code,
             what="отложить действие",
             phase_when_dead="failed",
         )
 
-    async def fail(self, action_id: int, lease_id: str, reason_code: str) -> SyncAction | None:
-        """Постоянная ошибка: терминальный ``dead`` с allowlist-кодом."""
-        code = _reason(reason_code)
+    async def fail(
+        self, action_id: int, lease_id: str, reason_code: str, *, release_hold: bool = False
+    ) -> SyncAction | None:
+        """Терминальный ``dead``; снимать hold только при явном отказе Telegram."""
+        code = _failure_reason(reason_code, release_hold)
         return await self._transition(
             _FAIL_SQL,
-            (int(action_id), lease_id, code),
+            (int(action_id), lease_id, code, release_hold),
             phase="failed",
             reason_code=code,
             what="провалить действие",
@@ -510,7 +599,7 @@ class PgSyncDeleteStore:
         actor_id: int | None = None,
         request_id: str | None = None,
     ) -> SyncAction | None:
-        """Явно вернуть ``dead`` в очередь; право проверяет вызывающий код."""
+        """Явно вернуть ``dead`` без hold; право проверяет вызывающий код."""
         try:
             async with self._connection() as conn, conn.transaction():
                 row = await conn.fetchrow(_REQUEUE_SQL, int(action_id), int(org_id))

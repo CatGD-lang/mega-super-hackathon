@@ -1,4 +1,4 @@
-"""Тесты ``sync_outbox``: миграция ``002`` и хранилище ``PgSyncDeleteStore``.
+"""Тесты миграций и хранилища ``PgSyncDeleteStore``.
 
 Живой PostgreSQL по брифу не поднимается: хранилище проверяется на
 соединении-фейке, который фиксирует SQL/параметры и отдаёт заготовленные
@@ -55,15 +55,28 @@ class FakeConn:
         *,
         fetchrows: tuple[Any, ...] = (),
         fetches: tuple[list[dict[str, Any]], ...] = (),
+        fetchvals: tuple[Any, ...] = (1,),
+        in_transaction: bool = False,
     ) -> None:
         self._fetchrows = list(fetchrows)
         self._fetches = list(fetches)
+        self._fetchvals = list(fetchvals)
+        self._in_transaction = in_transaction
         self.calls: list[tuple[str, str, tuple[Any, ...]]] = []
         self.audits: list[tuple[Any, ...]] = []
         self.transaction_obj = FakeTransaction()
 
-    def transaction(self) -> FakeTransaction:
+    def transaction(self, *, isolation: str | None = None) -> FakeTransaction:
+        self.isolation = isolation
         return self.transaction_obj
+
+    def is_in_transaction(self) -> bool:
+        return self._in_transaction
+
+    async def fetchval(self, sql: str, *params: Any) -> Any:
+        self.calls.append(("fetchval", sql, params))
+        assert self._fetchvals, "неожиданный fetchval"
+        return self._fetchvals.pop(0)
 
     async def fetchrow(self, sql: str, *params: Any) -> Any:
         self.calls.append(("fetchrow", sql, params))
@@ -79,6 +92,8 @@ class FakeConn:
 
     async def execute(self, sql: str, *params: Any) -> str:
         self.calls.append(("execute", sql, params))
+        if sql == "SET LOCAL synchronous_commit = on":
+            return "SET"
         assert "sync_action_audit" in sql
         self.audits.append(params)
         return "INSERT 0 1"
@@ -157,6 +172,11 @@ def test_migration_002_is_registered_and_transactional() -> None:
     assert "sync_action_audit (org_id, created_at desc)" in code
     for forbidden in ("begin", "commit", "concurrently", "vacuum"):
         assert forbidden not in code
+
+
+def test_execution_hold_migration_is_registered_after_queue() -> None:
+    versions = load_migrations(MIGRATIONS_DIR).versions
+    assert versions.index("003_sync_execution_hold") == versions.index(VERSION) + 1
 
 
 # --------------------------------------------------------------- enqueue --
@@ -262,8 +282,10 @@ async def test_claim_is_per_bot_and_boundedly_dead_letters_expired() -> None:
     reap_call, claim_call = [call for call in conn.calls if call[0] == "fetch"]
     assert reap_call[0] == "fetch" and claim_call[0] == "fetch"
     assert "attempts >= $2" in reap_call[1] and "LIMIT $3" in reap_call[1]
+    assert "OR execution_lease_id IS NOT NULL" in reap_call[1]
     assert reap_call[2] == (BOT, 5, 2)
     assert "bot_id = $1" in claim_call[1]
+    assert "execution_lease_id IS NULL" in claim_call[1]
     assert "lease_expires_at <=" in claim_call[1]
     assert "attempts < $2" in claim_call[1]
     assert "FOR UPDATE SKIP LOCKED" in claim_call[1]
@@ -278,14 +300,49 @@ async def test_claim_is_per_bot_and_boundedly_dead_letters_expired() -> None:
 # ------------------------------------------------------------ переходы --
 
 
+async def test_begin_execution_checks_chat_and_locks_then_rechecks_lease() -> None:
+    conn = FakeConn(fetchrows=(action_row(),), fetchvals=(CHAT, 7))
+    assert await PgSyncDeleteStore(conn).begin_execution(7, "lease-1") is True
+    lease, chat, durable, hold = conn.calls
+    assert "execution_lease_id IS NULL" in lease[1] and "FOR UPDATE" in lease[1]
+    assert lease[2] == hold[2] == (7, "lease-1")
+    assert "UPDATE chats SET org_id = org_id" in chat[1] and chat[2] == (CHAT, ORG)
+    assert durable[1] == "SET LOCAL synchronous_commit = on"
+    assert "execution_lease_id = lease_id" in hold[1] and "lease_expires_at >" in hold[1]
+    assert conn.isolation == "read_committed"
+    assert conn.transaction_obj.entered == conn.transaction_obj.exited == 1
+
+
+async def test_begin_execution_denials() -> None:
+    stale = FakeConn(fetchrows=(None,))
+    assert not await PgSyncDeleteStore(stale).begin_execution(7, "lease-1")
+    assert len(stale.calls) == 1
+
+    moved = FakeConn(fetchrows=(action_row(), action_row(status="dead")), fetchvals=(None,))
+    assert not await PgSyncDeleteStore(moved).begin_execution(7, "lease-1")
+    assert moved.audits[0][5:9] == ("failed", "running", "dead", "chat_moved")
+
+    expired = FakeConn(fetchrows=(action_row(),), fetchvals=(CHAT, None))
+    assert not await PgSyncDeleteStore(expired).begin_execution(7, "lease-1")
+    assert expired.audits == []
+
+    nested = FakeConn(in_transaction=True)
+    with pytest.raises(ValueError, match="begin_execution"):
+        await PgSyncDeleteStore(nested).begin_execution(7, "lease-1")
+    assert nested.calls == []
+
+
 async def test_complete_is_fenced_by_lease_and_pg_clock() -> None:
     conn = FakeConn(fetchrows=(action_row(status="done", attempts=1, result="already_absent"),))
     action = await PgSyncDeleteStore(conn).complete(7, "lease-1", "already_absent")
 
     assert action is not None and action.status == "done"
-    _, sql, params = conn.calls[0]
+    assert "FOR UPDATE" in conn.calls[0][1]
+    _, sql, params = conn.calls[1]
     assert "lease_id = $2::uuid AND status = 'running'" in sql
     assert "lease_expires_at > (extract(epoch FROM clock_timestamp()))::bigint" in sql
+    assert "execution_lease_id = $2::uuid" in sql
+    assert "execution_lease_id = NULL" in sql
     assert params == (7, "lease-1", "already_absent")
     assert conn.audits[0][5:8] == ("succeeded", "running", "done")
 
@@ -304,9 +361,9 @@ async def test_retry_audits_deferred_or_failed_at_limit() -> None:
     conn = FakeConn(fetchrows=(action_row(status="pending", attempts=2),))
     action = await PgSyncDeleteStore(conn, max_attempts=5).retry(7, "lease-1", "network", 30)
     assert action is not None and action.status == "pending"
-    _, sql, params = conn.calls[0]
-    assert "status = CASE WHEN attempts >= $3 THEN 'dead' ELSE 'pending' END" in sql
-    assert params == (7, "lease-1", 5, 30, "network")
+    _, sql, params = conn.calls[1]
+    assert "attempts >= $3 OR (execution_lease_id IS NOT NULL AND NOT $6::boolean)" in sql
+    assert params == (7, "lease-1", 5, 30, "network", False)
     assert conn.audits[0][5:9] == ("deferred", "running", "pending", "network")
 
     dead_conn = FakeConn(fetchrows=(action_row(status="dead", attempts=5),))
@@ -326,8 +383,9 @@ async def test_fail_and_defer_use_allowlist_codes() -> None:
     defer_conn = FakeConn(fetchrows=(action_row(attempts=2),))
     action = await PgSyncDeleteStore(defer_conn).defer(7, "lease-1", 15)
     assert action is not None and action.status == "pending"
-    _, sql, params = defer_conn.calls[0]
+    _, sql, params = defer_conn.calls[1]
     assert "GREATEST(attempts - 1, 0)" in sql
+    assert "execution_lease_id IS NULL" in sql
     assert params == (7, "lease-1", 15)
     assert defer_conn.audits[0][5:9] == (
         "deferred",
@@ -335,6 +393,20 @@ async def test_fail_and_defer_use_allowlist_codes() -> None:
         "pending",
         "rate_limited",
     )
+
+
+async def test_release_hold_requires_confirmed_rejection() -> None:
+    store = PgSyncDeleteStore(FakeConn())
+    for reason in ("timeout", "network", "internal", "unconfirmed", "chat_moved"):
+        with pytest.raises(ValueError, match="release_hold"):
+            await store.retry(7, "lease-1", reason, 30, release_hold=True)
+        with pytest.raises(ValueError, match="release_hold"):
+            await store.fail(7, "lease-1", reason, release_hold=True)
+
+    conn = FakeConn(fetchrows=(action_row(status="dead"),))
+    assert await PgSyncDeleteStore(conn).fail(7, "lease-1", "rejected", release_hold=True)
+    assert conn.calls[1][2] == (7, "lease-1", "rejected", True)
+    assert conn.audits[0][5:9] == ("failed", "running", "dead", "rejected")
 
 
 # ------------------------------------------------------- чтение и requeue --
@@ -360,5 +432,6 @@ async def test_get_list_and_requeue_are_org_scoped() -> None:
     assert requeued is not None and requeued.status == "pending"
     _, sql, params = requeue_conn.calls[0]
     assert "id = $1 AND org_id = $2 AND status = 'dead'" in sql
+    assert "execution_lease_id IS NULL" in sql
     assert params == (7, ORG)
     assert requeue_conn.audits[0][5:9] == ("requeued", "dead", "pending", None)
