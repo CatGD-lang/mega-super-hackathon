@@ -356,8 +356,9 @@ class WarningFacet(_Facet):
             warning_id = await conn.fetchval(
                 """
                 INSERT INTO warnings(chat_id, user_id, moderator_id, rule_id, reason,
-                                     created_at, expires_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                                     org_id, created_at, expires_at)
+                VALUES ($1, $2, $3, $4, $5,
+                        (SELECT org_id FROM chats WHERE chat_id = $1), $6, $7)
                 RETURNING id
                 """,
                 chat_id,
@@ -478,8 +479,9 @@ class EventFacet(_Facet):
             event_id = await conn.fetchval(
                 """
                 INSERT INTO events(chat_id, message_id, user_id, verdict, score,
-                                   findings, action, rule_id, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
+                                   findings, action, rule_id, org_id, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8,
+                        (SELECT org_id FROM chats WHERE chat_id = $1), $9)
                 RETURNING id
                 """,
                 chat_id,
@@ -722,8 +724,9 @@ class PunishmentFacet(_Facet):
             punishment_id = await conn.fetchval(
                 """
                 INSERT INTO punishments(chat_id, user_id, kind, until, source, moderator_id,
-                                        reason, event_id, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                        reason, event_id, org_id, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
+                        (SELECT org_id FROM chats WHERE chat_id = $1), $9)
                 RETURNING id
                 """,
                 chat_id,

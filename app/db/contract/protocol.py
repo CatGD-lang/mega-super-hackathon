@@ -386,9 +386,17 @@ class PortalStore(Protocol):
 class AnalyticsStore(Protocol):
     """Read models for the dashboard.
 
-    Every method is org scoped: ``org_id=None`` means "no organisation in the
-    session" and must return an empty payload (never global data) so a logged-in
-    user cannot read another tenant's numbers.
+    Every method is org scoped:
+
+    * ``org_id=<id>`` -- only that organisation's rows (tenant isolation);
+    * ``org_id=None`` -- the demo guest view: a global, unfiltered overview
+      (the public showcase has no tenant to scope to);
+    * ``org_id=0`` -- "session has no organisation yet": an empty payload.
+
+    The three cases are pinned by ``tests/contract_suite.py`` so both backends
+    answer identically; ``None`` must never be treated as "match nothing"
+    (a silent empty dashboard) nor as a filter that a signed-in user can use
+    to peek at another tenant -- scoping there always comes from the session.
 
     ``list_*`` returns ``{"items": [...], "next_cursor": str | None}``; the
     optional ``total`` is best effort (may be ``None`` for cheap pages) and

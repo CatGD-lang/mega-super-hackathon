@@ -71,7 +71,7 @@ async def test_portal_check(bundle: Any, name: str) -> None:
 @pytest.mark.parametrize("name", [name for name, _ in contract_suite.ANALYTICS_CHECKS])
 async def test_analytics_check(bundle: Any, name: str) -> None:
     checks = dict(contract_suite.ANALYTICS_CHECKS)
-    await checks[name](bundle.store, bundle.analytics)
+    await checks[name](bundle.store, bundle.analytics, bundle.portal)
 
 
 async def test_backend_is_declared(bundle: Any) -> None:

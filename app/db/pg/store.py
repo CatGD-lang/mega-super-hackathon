@@ -90,7 +90,17 @@ async def open_pg_bundle(
 
     try:
         if run_migrations:
-            await migrate(pool=pool)
+            try:
+                await migrate(pool=pool)
+            except Unavailable:
+                raise
+            except Exception as exc:  # noqa: BLE001 - DDL может упасть чем угодно
+                # Таймаут DDL (``command_timeout``), гонка двух миграторов,
+                # битая схема — всё это «база сейчас не готова», а не баг кода:
+                # наружу отдаём ``Unavailable``, чтобы фабрика ушла в degraded.
+                raise Unavailable(
+                    f"миграции PostgreSQL не применились ({type(exc).__name__}): {exc}"
+                ) from exc
         store = PgStore(pool)
         portal = PgPortalStore(pool)
         analytics = PgAnalyticsStore(pool)

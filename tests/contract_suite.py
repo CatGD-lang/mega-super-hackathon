@@ -313,11 +313,33 @@ async def check_portal_core(portal: Any) -> None:
     assert await portal.resolve_session(token, now=NOW) is None
 
 
-async def check_analytics_scope(store: Any, analytics: Any) -> None:
-    """``org_id=None`` must never leak another tenant's rows."""
-    empty = await analytics.list_chats(org_id=None, limit=10)
-    assert empty["items"] == []
-    assert empty["next_cursor"] is None
+async def check_analytics_scope(store: Any, analytics: Any, portal: Any) -> None:
+    """Изоляция организаций и гостевой обзор — одинаково на обоих бэкендах.
+
+    ``org_id=<id>`` — только строки этой организации; ``org_id=None`` —
+    глобальный обзор (гость демо-витрины), а не «пусто»; ``org_id=0`` — пусто
+    (сессия без выбранной организации). Раньше проверялось лишь «гость видит
+    пусто» на пустой БД, то есть изоляция фактически не тестировалась.
+    """
+    await store.chats.get_or_create(CHAT, title="Org A chat", now=NOW)
+    await store.chats.get_or_create(CHAT + 1, title="Org B chat", now=NOW)
+    await portal.register_account(USER, "Secret123", now=NOW)
+    await portal.register_account(OTHER, "Secret123", now=NOW)
+    org_a = await portal.create_org(USER, name="Org A", now=NOW)
+    org_b = await portal.create_org(OTHER, name="Org B", now=NOW)
+    assert await portal.link_chat(CHAT, USER, now=NOW) == org_a["id"]
+    assert await portal.link_chat(CHAT + 1, OTHER, now=NOW) == org_b["id"]
+
+    def ids(payload: dict[str, Any]) -> list[int]:
+        return [row["chat_id"] for row in payload["items"]]
+
+    assert ids(await analytics.list_chats(org_id=org_a["id"], limit=10)) == [CHAT]
+    assert ids(await analytics.list_chats(org_id=org_b["id"], limit=10)) == [CHAT + 1]
+    assert ids(await analytics.list_chats(org_id=0, limit=10)) == []
+
+    guest = await analytics.list_chats(org_id=None, limit=10)
+    assert sorted(ids(guest)) == sorted([CHAT, CHAT + 1])
+    assert guest["total"] == 2
 
 
 CHECKS: list[tuple[str, Callable[..., Awaitable[None]]]] = [

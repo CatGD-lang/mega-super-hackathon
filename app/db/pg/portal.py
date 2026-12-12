@@ -140,7 +140,7 @@ class PgPortalStore:
             # Advisory-замок на владельца: параллельные заявки одного человека
             # выстраиваются в очередь, поэтому подсчёт ниже не устаревает.
             await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1 || $2::text, 0))",
+                "SELECT pg_advisory_xact_lock(hashtextextended($1 || $2::bigint::text, 0))",
                 _ORG_LOCK_NAMESPACE,
                 owner_id,
             )
@@ -183,6 +183,17 @@ class PgPortalStore:
                 org_id,
                 owner_id,
             )
+            # ``org_id`` денормализован в events/warnings/punishments: у чатов,
+            # писавших до создания организации, он NULL, и орг-скоуплённый
+            # журнал/карантин/наказания были бы пусты. Заполняем историю.
+            for table in ("events", "warnings", "punishments"):
+                await conn.execute(
+                    f"UPDATE {table} SET org_id = $1 "
+                    "WHERE chat_id IN ("
+                    "SELECT chat_id FROM chats WHERE added_by = $2 AND org_id = $1)",
+                    org_id,
+                    owner_id,
+                )
             row = await conn.fetchrow(
                 "SELECT id, owner_telegram_id, name, created_at FROM portal_orgs WHERE id = $1",
                 org_id,
