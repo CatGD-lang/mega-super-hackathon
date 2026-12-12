@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS chats (
 CREATE INDEX IF NOT EXISTS idx_chats_enabled ON chats (enabled) WHERE enabled;
 CREATE INDEX IF NOT EXISTS idx_chats_org ON chats (org_id) WHERE org_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_chats_added_by ON chats (added_by) WHERE added_by IS NOT NULL;
+-- Org-scoped страница чатов и count(*) по организации (R5, bench/LOAD-PG.md).
+CREATE INDEX IF NOT EXISTS idx_chats_org_chat ON chats (org_id, chat_id);
 
 -- ------------------------------------------------------------- filters -----
 
@@ -145,6 +147,19 @@ CREATE INDEX IF NOT EXISTS idx_events_block
     ON events (chat_id, created_at DESC) WHERE verdict = 'block';
 CREATE INDEX IF NOT EXISTS idx_events_org_created
     ON events (org_id, created_at DESC) WHERE org_id IS NOT NULL;
+-- Keyset-пагинация журнала: (org_id, created_at DESC, id DESC) снимает
+-- Incremental Sort по id (R5, bench/LOAD-PG.md). Для гостевого обзора
+-- (org_id IS NULL) остаётся BRIN по created_at.
+CREATE INDEX IF NOT EXISTS idx_events_org_created_id
+    ON events (org_id, created_at DESC, id DESC);
+-- Очередь ручной проверки организации читает только открытые инциденты:
+-- частичный индекс вместо «индекс организации + фильтр» (R3, bench/PG-PERF.md).
+CREATE INDEX IF NOT EXISTS idx_events_org_review_open
+    ON events (org_id, created_at DESC, id DESC)
+    WHERE verdict = 'review' AND action NOT LIKE 'manual:%';
+-- Топ правил: GROUP BY rule_id без чтения всех событий организации (R3).
+CREATE INDEX IF NOT EXISTS idx_events_org_rule
+    ON events (org_id, rule_id) WHERE rule_id IS NOT NULL;
 
 -- -------------------------------------------------------------- settings -----
 
@@ -183,6 +198,11 @@ CREATE TABLE IF NOT EXISTS seen_users (
 -- Case-insensitive lookup by @username (queries use lower(username) = lower($1)).
 CREATE INDEX IF NOT EXISTS idx_seen_users_username
     ON seen_users (chat_id, lower(username)) WHERE username IS NOT NULL;
+
+-- Страница участников: ORDER BY last_seen DESC, chat_id DESC, user_id DESC —
+-- без этого индекса планировщик делает Seq Scan + Sort по всей таблице (R3).
+CREATE INDEX IF NOT EXISTS idx_seen_users_last_seen
+    ON seen_users (last_seen DESC, chat_id DESC, user_id DESC);
 
 -- ----------------------------------------------------------- punishments -----
 
