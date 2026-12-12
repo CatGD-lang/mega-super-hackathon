@@ -306,9 +306,7 @@ class Store(Protocol):
 class ChatLinker(Protocol):
     """Record who added the bot and link the chat to their organisation, if any."""
 
-    async def link_chat(
-        self, chat_id: int, added_by: int, *, now: int | None = None
-    ) -> int | None:
+    async def link_chat(self, chat_id: int, added_by: int, *, now: int | None = None) -> int | None:
         """Return the adder's latest org ID, or None; raise Unavailable on DB failure."""
         ...
 

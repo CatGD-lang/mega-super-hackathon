@@ -21,6 +21,7 @@ from aiogram.filters import CommandObject
 from aiogram.types import BufferedInputFile, Message
 
 from app.commands import Access, get_spec, handler
+from app.db.contract.protocol import Store
 from app.db.repositories import Repositories
 from app.filters.roles import ensure_allowed, resolve_access
 from app.services.queue import (
@@ -29,6 +30,7 @@ from app.services.queue import (
     QueueService,
     build_csv,
     parse_period,
+    queue_store_for,
     render_case,
     render_queue,
 )
@@ -58,19 +60,21 @@ def _first_arg(command: CommandObject | None) -> str:
 async def cmd_queue(
     message: Message,
     bot: Bot,
-    repos: Repositories,
+    repos: Repositories | Store,
     command: CommandObject | None = None,
     access: Access | None = None,
 ) -> None:
     """``queue [страница]``: открытые случаи, новые сверху."""
-    if not await ensure_allowed(message, bot, get_spec("queue"), access):
+    if not await ensure_allowed(
+        message, bot, get_spec("queue"), access, getattr(repos, "staff", None)
+    ):
         return
     raw = _first_arg(command)
     if raw and not raw.isdigit():
         await message.answer(tx.QUEUE_BAD_PAGE)
         return
     page = int(raw[:6]) if raw else 1
-    result = await QueueService(repos).open_cases(message.chat.id, page=page)
+    result = await QueueService(store=queue_store_for(repos)).open_cases(message.chat.id, page=page)
     await message.answer(render_queue(result))
 
 
@@ -78,21 +82,21 @@ async def cmd_queue(
 async def cmd_case(
     message: Message,
     bot: Bot,
-    repos: Repositories,
+    repos: Repositories | Store,
     command: CommandObject | None = None,
     access: Access | None = None,
     db: Any = None,
 ) -> None:
     """``case <id>``: карточка события; текст — только в личку вызвавшему."""
     if access is None:
-        access = await resolve_access(bot, message, db)
+        access = await resolve_access(bot, message, getattr(repos, "staff", db))
     if not await ensure_allowed(message, bot, get_spec("case"), access):
         return
     raw = _first_arg(command).lstrip("#")
     if not raw.isdigit() or len(raw) > 18:
         await message.answer(tx.CASE_USAGE)
         return
-    service = QueueService(repos)
+    service = QueueService(store=queue_store_for(repos))
     card = await service.case(message.chat.id, int(raw))
     if card is None:
         await message.answer(tx.CASE_NOT_FOUND.format(id=int(raw)))
@@ -116,12 +120,14 @@ async def cmd_case(
 async def cmd_export(
     message: Message,
     bot: Bot,
-    repos: Repositories,
+    repos: Repositories | Store,
     command: CommandObject | None = None,
     access: Access | None = None,
 ) -> None:
     """``export [период]``: CSV журнала событий в личку вызвавшему."""
-    if not await ensure_allowed(message, bot, get_spec("export"), access):
+    if not await ensure_allowed(
+        message, bot, get_spec("export"), access, getattr(repos, "staff", None)
+    ):
         return
     try:
         period = parse_period(command.args if command is not None else None)
@@ -132,7 +138,7 @@ async def cmd_export(
     if caller is None:
         await message.answer(tx.EXPORT_NO_USER)
         return
-    result = await QueueService(repos).export(message.chat.id, period=period)
+    result = await QueueService(store=queue_store_for(repos)).export(message.chat.id, period=period)
     if not result.rows:
         await message.answer(tx.EXPORT_EMPTY)
         return

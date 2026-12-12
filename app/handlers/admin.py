@@ -23,6 +23,7 @@ from app.keyboards import admin as review_keys
 from app.keyboards.admin import parse_review_callback
 from app.middlewares.throttle import CallbackThrottleMiddleware
 from app.services.moderation import ModerationService
+from app.services.queue import queue_store_for
 from app.services.staff import staff_for
 from app.texts import ru
 
@@ -66,13 +67,18 @@ async def on_review_callback(
 
     # Чат берём из события: уведомление могло уйти в лог-канал, а права
     # админа нужно проверять именно в том чате, где было сообщение.
-    event = await repos.events.get(event_id)
-    if event is None:
+    try:
+        chat_id = await queue_store_for(repos).get_review_chat(event_id)
+    except Exception:
+        logger.exception("не удалось определить исходный чат события %s", event_id)
+        await _answer(callback, ru.REVIEW_FAILED, alert=True)
+        return
+    if chat_id is None:
         await _answer(callback, ru.REVIEW_STALE, alert=True)
         await _drop_keyboard(callback)
         return
     # Кнопки нажимают админы Telegram и сотрудники с ролью moderator; auditor только читает.
-    if await user_access(bot, event.chat_id, user.id, staff_for(repos, db)) < Access.MODERATOR:
+    if await user_access(bot, chat_id, user.id, staff_for(repos, db)) < Access.MODERATOR:
         await _answer(callback, ru.ADMIN_ONLY, alert=True)
         return
 

@@ -6,13 +6,17 @@ import csv
 import io
 import shutil
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
+from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramForbiddenError
+from aiogram.types import Chat, Message, Update, User
 
 from app.analysis.base import (
     ActionHint,
@@ -26,6 +30,7 @@ from app.analysis.base import (
 from app.analysis.manager import AnalysisContext
 from app.commands import Access, get_spec
 from app.db.database import MIGRATIONS_DIR, connect, init_db
+from app.db.pg.moderation import PgStore
 from app.db.repositories import (
     ChatRepository,
     EventRepository,
@@ -37,7 +42,10 @@ from app.db.repositories import (
     WarningRepository,
     WhitelistRepository,
 )
+from app.db.sqlite_store import SqliteStore
+from app.handlers import commands
 from app.handlers.queue import cmd_case, cmd_export, cmd_queue
+from app.middlewares.context import ContextMiddleware
 from app.services import queue as queue_service
 from app.services.moderation import ModerationRequest, ModerationService
 from app.services.queue import (
@@ -53,6 +61,7 @@ from app.services.queue import (
 )
 from app.texts import queue as tx
 from app.texts import ru
+from app.utils.settings import Settings
 
 CHAT_ID = -1001
 OTHER_CHAT = -1002
@@ -310,6 +319,113 @@ async def test_queue_handler_and_rights(db: aiosqlite.Connection) -> None:
     empty = FakeMessage(chat_id=OTHER_CHAT)
     await cmd_queue(empty, bot, repos, command(), access=Access.MODERATOR)  # type: ignore[arg-type]
     assert empty.answers == [tx.QUEUE_EMPTY]
+
+
+async def test_queue_handler_with_sqlite_store_context(db: aiosqlite.Connection) -> None:
+    store = SqliteStore(db)
+    event_id = await add_event(store)
+    message = FakeMessage()
+    await cmd_queue(message, FakeBot(), store, command(), access=Access.AUDITOR)
+    assert f"#{event_id}" in message.answers[-1]
+
+
+class FakePgConnection:
+    """Заглушка asyncpg: нет SQLite-соединения, присланные запросы проверяются."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.event = {
+            "id": 71,
+            "chat_id": CHAT_ID,
+            "message_id": 10,
+            "user_id": None,
+            "verdict": "review",
+            "score": 40,
+            "findings_json": "[]",
+            "action": "notify_admins",
+            "rule_id": None,
+            "created_at": int(time.time()),
+        }
+
+    async def fetchval(self, query: str, *args: Any) -> int | None:
+        self.calls.append((query, args))
+        if "FROM settings" in query:
+            return None
+        assert "FROM events WHERE chat_id = $1 AND verdict" in query
+        return int(args == (CHAT_ID,))
+
+    async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        self.calls.append((query, args))
+        if "WHERE id = $1 AND chat_id = $2" in query:
+            return [self.event] if args == (self.event["id"], CHAT_ID) else []
+        assert "WHERE chat_id = $1" in query
+        return [self.event] if args[0] == CHAT_ID else []
+
+    async def fetchrow(self, query: str, *args: Any) -> dict[str, str]:
+        self.calls.append((query, args))
+        assert "FROM incident_texts" in query
+        assert args[:2] == (self.event["id"], CHAT_ID)
+        return {"text": "<спам>"}
+
+
+async def test_pg_queue_commands_use_same_backend_and_only_dm_sensitive_data() -> None:
+    conn = FakePgConnection()
+    repos = PgStore(conn)
+    bot = FakeBot()
+    denied = FakeMessage()
+    await cmd_queue(denied, bot, repos, command(), access=Access.ALL)
+    await cmd_case(denied, bot, repos, command("71"), access=Access.ALL)
+    await cmd_export(denied, bot, repos, command(), access=Access.AUDITOR)
+    assert denied.answers == [ru.ADMIN_ONLY] * 3
+    assert not conn.calls
+
+    message = FakeMessage()
+    await cmd_queue(message, bot, repos, command("2"), access=Access.AUDITOR)
+    await cmd_case(message, bot, repos, command("#71"), access=Access.AUDITOR)
+    await cmd_export(message, bot, repos, command(), access=Access.ADMIN)
+    assert "#71" in message.answers[0]
+    assert "<спам>" not in message.answers[1]
+    assert tx.CASE_READ_ONLY in message.answers[1]
+    assert tx.CASE_TEXT_IN_DM in message.answers[1]
+    assert bot.sent[0][0] == CALLER and "&lt;спам&gt;" in bot.sent[0][1]
+    assert message.answers[2] == tx.EXPORT_SENT
+    chat_id, document, _ = bot.documents[0]
+    assert chat_id == CALLER
+    rows = list(csv.reader(io.StringIO(document.data.decode("utf-8-sig"))))
+    assert rows[1][1] == "71"
+
+    foreign = FakeMessage(chat_id=OTHER_CHAT)
+    await cmd_case(foreign, bot, repos, command("71"), access=Access.ADMIN)
+    assert foreign.answers == [tx.CASE_NOT_FOUND.format(id=71)]
+    assert len(bot.sent) == 1
+
+
+async def test_dispatcher_routes_pg_queue_without_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(bot_token="123456789:" + "A" * 35, allowed_chat_ids=())
+    conn = FakePgConnection()
+    dispatcher = Dispatcher()
+    dispatcher.update.outer_middleware(ContextMiddleware(settings=settings, store=PgStore(conn)))
+    dispatcher.include_router(commands.build_router())
+    answer = AsyncMock()
+    monkeypatch.setattr(Message, "answer", answer)
+    monkeypatch.setattr(
+        Bot, "get_chat_member", AsyncMock(return_value=SimpleNamespace(status="administrator"))
+    )
+    update = Update(
+        update_id=1,
+        message=Message(
+            message_id=1,
+            date=datetime.now(UTC),
+            chat=Chat(id=CHAT_ID, type="supergroup"),
+            from_user=User(id=CALLER, is_bot=False, first_name="Тест"),
+            text="/queue",
+        ),
+    )
+    async with Bot(settings.bot_token).context() as bot:
+        await dispatcher.feed_update(bot, update)
+    assert answer.await_count == 1
+    assert "#71" in answer.await_args.args[0]
+    assert [args for _, args in conn.calls] == [(CHAT_ID,), (CHAT_ID, 10, 0)]
 
 
 # --- карточка ----------------------------------------------------------------------

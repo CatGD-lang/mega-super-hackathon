@@ -49,6 +49,7 @@ from app.db.contract.models import (
     now_ts,
 )
 from app.db.event_provenance import DeleteTarget, positive_bot_id
+from app.db.pg.bot_queue import PgBotQueueStore
 from app.db.pg.staff import PgStaffStore
 from app.db.schema import CHAT_FILTERS_CRUD, IMMUNITIES_CRUD, PG, Crud, quote
 
@@ -985,6 +986,10 @@ class PgStore:
         self.punishments = PunishmentFacet(self)
         self.immunities = ImmunityFacet(self)
         self.staff = PgStaffStore(pool)
+
+    @property
+    def queue_store(self) -> PgBotQueueStore:
+        return PgBotQueueStore(self.pool)
 
     @asynccontextmanager
     async def connection(self) -> AsyncIterator[Any]:

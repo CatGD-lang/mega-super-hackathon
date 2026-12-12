@@ -27,6 +27,7 @@ from typing import Any, Protocol, runtime_checkable
 import aiosqlite
 
 from app.analysis.base import Verdict, VerdictAction
+from app.db.contract.protocol import Store
 from app.db.repositories import Event, PunishmentRecord, Repositories, SeenUser, Warning
 from app.texts import queue as tx
 from app.utils.duration import DurationError, parse_duration
@@ -160,7 +161,7 @@ async def record_incident_text(
 class QueueStore(Protocol):
     """Backend-neutral запросы ``/queue``, ``/case`` и ``/export``.
 
-    Каждый метод по построению chat-scoped: пользовательская команда видит
+    Запросы команд по построению chat-scoped: пользовательская команда видит
     только переданный ``chat_id``. Текст инцидента отдаётся только если и
     событие, и строка текста принадлежат этому чату (никакого доступа по
     одному ``event_id``).
@@ -171,6 +172,14 @@ class QueueStore(Protocol):
     async def open_cases(self, chat_id: int, *, limit: int, offset: int) -> list[Event]: ...
 
     async def get_event(self, chat_id: int, event_id: int) -> Event | None: ...
+
+    async def get_review_chat(self, event_id: int) -> int | None:
+        """Исходный чат кнопки проверки, в том числе отправленной в лог-канал.
+
+        Это только маршрутизация проверки прав, не чтение карточки или текста.
+        Отсутствующий или неоднозначный ID не разрешается.
+        """
+        ...
 
     async def get_incident_text(
         self, chat_id: int, event_id: int, *, now: int | None = None
@@ -231,6 +240,11 @@ class SqliteQueueStore:
             return None
         return event
 
+    async def get_review_chat(self, event_id: int) -> int | None:
+        async with self.conn.execute("SELECT chat_id FROM events WHERE id = ?", (event_id,)) as cur:
+            row = await cur.fetchone()
+        return int(row[0]) if row is not None else None
+
     async def get_incident_text(
         self, chat_id: int, event_id: int, *, now: int | None = None
     ) -> str | None:
@@ -277,6 +291,16 @@ class SqliteQueueStore:
         ) as cur:
             rows = await cur.fetchall()
         return [Event.from_row(item) for item in rows]
+
+
+def queue_store_for(repos: Repositories | Store) -> QueueStore:
+    """Взять порт выбранного бэкенда; legacy SQLite передаёт репозитории."""
+    store = getattr(repos, "queue_store", None)
+    if store is not None:
+        return store
+    if isinstance(getattr(repos.events, "conn", None), aiosqlite.Connection):
+        return SqliteQueueStore(repos)
+    raise TypeError("QueueStore не настроен для выбранного бэкенда")
 
 
 # --- очередь и карточка -------------------------------------------------------
@@ -349,7 +373,7 @@ class QueueService:
     По умолчанию работает через SQLite-эталон порта :class:`SqliteQueueStore`
     (как раньше — из ``repos``). PG-рантайм инъектирует готовый
     :class:`QueueStore` (``app.db.pg.bot_queue.PgBotQueueStore``) через ``store``.
-    Существующие SQLite-обработчики по-прежнему вызывают ``QueueService(repos)``.
+    Обработчики выбирают порт через :func:`queue_store_for`.
     """
 
     def __init__(

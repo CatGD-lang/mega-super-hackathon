@@ -10,6 +10,7 @@ import pytest
 
 from app.analysis.manager import create_manager
 from app.analysis.rules import load_ruleset
+from app.db.pg.moderation import PgStore
 from app.db.repositories import Repositories
 from app.handlers.admin import on_review_callback
 from app.keyboards.admin import parse_review_callback, review_keyboard
@@ -79,6 +80,8 @@ def test_parse_review_callback() -> None:
     assert parse_review_callback("review:whitelist:7") == ("whitelist", 7)
     assert parse_review_callback("review:unknown:42") is None
     assert parse_review_callback("review:ban:not-a-number") is None
+    assert parse_review_callback("review:ban:9223372036854775808") is None
+    assert parse_review_callback("review:ban:²") is None
     assert parse_review_callback("plain") is None
     assert parse_review_callback("") is None
 
@@ -280,7 +283,7 @@ async def test_callback_uses_staff_facet_without_db(role: str) -> None:
     )
     repos = SimpleNamespace(
         staff=staff,
-        events=SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(chat_id=CHAT_ID))),
+        queue_store=SimpleNamespace(get_review_chat=AsyncMock(return_value=CHAT_ID)),
     )
     service = SimpleNamespace(resolve_review=AsyncMock(return_value=None))
 
@@ -302,3 +305,45 @@ async def test_callback_for_stale_event(db: aiosqlite.Connection) -> None:
 
     assert callback.answers[-1] == (ru.REVIEW_STALE, True)
     assert callback.message.markups == [None]
+
+
+@pytest.mark.parametrize("status", ["member", "administrator"])
+async def test_pg_review_callback_checks_origin_chat_from_store(status: str) -> None:
+    conn = SimpleNamespace(
+        fetch=AsyncMock(return_value=[{"chat_id": CHAT_ID}]), fetchval=AsyncMock(return_value=None)
+    )
+    repos = PgStore(conn)
+    moderation = SimpleNamespace(
+        resolve_review=AsyncMock(return_value=SimpleNamespace(applied=True, event_id=42))
+    )
+    bot = SimpleNamespace(get_chat_member=AsyncMock(return_value=SimpleNamespace(status=status)))
+    callback = FakeCallback("review:keep:42")
+    callback.message.chat = SimpleNamespace(id=-100777)
+
+    await on_review_callback(callback, bot, moderation, repos)
+
+    conn.fetch.assert_awaited_once_with("SELECT chat_id FROM events WHERE id = $1 LIMIT 2", 42)
+    bot.get_chat_member.assert_awaited_once_with(CHAT_ID, ADMIN_ID)
+    if status == "administrator":
+        conn.fetchval.assert_not_awaited()
+        moderation.resolve_review.assert_awaited_once_with(42, "keep", moderator_id=ADMIN_ID)
+        assert callback.answers == [(ru.REVIEW_KEEP_DONE, False)]
+    else:
+        conn.fetchval.assert_awaited_once_with(
+            "SELECT role FROM staff WHERE chat_id = $1 AND user_id = $2", CHAT_ID, ADMIN_ID
+        )
+        moderation.resolve_review.assert_not_awaited()
+        assert callback.answers == [(ru.ADMIN_ONLY, True)]
+
+
+async def test_pg_review_callback_rejects_ambiguous_event_id() -> None:
+    conn = SimpleNamespace(fetch=AsyncMock(return_value=[{"chat_id": CHAT_ID}] * 2))
+    bot = SimpleNamespace(get_chat_member=AsyncMock())
+    moderation = SimpleNamespace(resolve_review=AsyncMock())
+    callback = FakeCallback("review:keep:42")
+
+    await on_review_callback(callback, bot, moderation, PgStore(conn))
+
+    bot.get_chat_member.assert_not_awaited()
+    moderation.resolve_review.assert_not_awaited()
+    assert callback.answers == [(ru.REVIEW_STALE, True)]

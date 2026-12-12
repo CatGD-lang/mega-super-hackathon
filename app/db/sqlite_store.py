@@ -23,6 +23,7 @@ from app.db import repositories as repos
 from app.db.contract.errors import Unavailable
 from app.db.contract.models import Chat, ChatFilter, Event, Page  # noqa: F401  (re-exported for typing)
 from app.services import portal
+from app.services.queue import SqliteQueueStore
 from app.services.staff import StaffRepository
 
 
@@ -104,6 +105,10 @@ class SqliteStore:
     @property
     def staff(self) -> StaffRepository:
         return self._repos.staff
+
+    @property
+    def queue_store(self) -> SqliteQueueStore:
+        return SqliteQueueStore(self._repos)
 
     # -- lifecycle ---------------------------------------------------------
     async def ping(self) -> bool:

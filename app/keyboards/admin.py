@@ -53,6 +53,8 @@ def parse_review_callback(data: str) -> tuple[str, int] | None:
         return None
 
     action, raw_event_id = parts[1], parts[2]
-    if action not in REVIEW_ACTIONS or not raw_event_id.isdigit():
+    if action not in REVIEW_ACTIONS or not raw_event_id.isdecimal():
         return None
-    return action, int(raw_event_id)
+    if len(raw_event_id) > 19 or (event_id := int(raw_event_id)) > 2**63 - 1:
+        return None
+    return action, event_id

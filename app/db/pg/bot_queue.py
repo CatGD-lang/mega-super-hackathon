@@ -19,6 +19,7 @@
 здесь стоит ``NOT ILIKE 'manual:%'``, а не ``LIKE`` (иначе ``MANUAL:ban`` попал бы
 в очередь). Все запросы chat-scoped: пользовательская команда видит только свой
 чат, а текст отдаётся лишь когда и событие, и строка текста принадлежат ему.
+Исключение — определение исходного чата кнопки ручной проверки для проверки прав.
 
 Владелец пула — оркестратор, поэтому ``close`` не нужен; для тестов и скриптов
 допускается передать одиночное соединение ``asyncpg``.
@@ -111,6 +112,11 @@ class PgBotQueueStore:
                 int(chat_id),
             )
         return _event(rows[0]) if len(rows) == 1 else None
+
+    async def get_review_chat(self, event_id: int) -> int | None:
+        async with self.connection() as conn:
+            rows = await conn.fetch("SELECT chat_id FROM events WHERE id = $1 LIMIT 2", event_id)
+        return int(rows[0]["chat_id"]) if len(rows) == 1 else None
 
     async def get_incident_text(
         self, chat_id: int, event_id: int, *, now: int | None = None
