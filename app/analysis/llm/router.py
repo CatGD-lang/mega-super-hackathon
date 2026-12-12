@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass, field, replace
 
@@ -29,6 +30,8 @@ from app.analysis.llm.cache import VerdictCache, cache_key
 from app.analysis.llm.client import OpenAIChatClient
 from app.analysis.llm.config import LLMConfig
 from app.analysis.llm.prompt import build_messages
+
+logger = logging.getLogger(__name__)
 
 MAX_SCORE = 100
 _TOKENS_PER_CHAR = 4  # грубая оценка токенов для бюджета
@@ -196,7 +199,18 @@ def make_router(
         resolved.base_url, resolved.api_key, default_timeout=resolved.timeout_s
     )
     resolved_cache = cache or _default_cache()
-    resolved_budget = budget or Budget(resolved.max_calls_per_day, resolved.max_tokens_per_call)
+    resolved_budget = budget or Budget(
+        resolved.max_calls_per_day,
+        resolved.max_tokens_per_call,
+        budget_usd=resolved.budget_usd,
+        price_per_mtok=resolved.price_per_mtok,
+    )
+    if resolved.enabled and resolved.budget_usd > 0 and resolved.price_per_mtok <= 0:
+        logger.warning(
+            "AI_BUDGET_USD=%.2f, но AI_PRICE_PER_MTOK не задан: денежный лимит "
+            "не действует (считаются только вызовы и токены)",
+            resolved.budget_usd,
+        )
     return LLMRouter(resolved, resolved_client, resolved_cache, resolved_budget)
 
 

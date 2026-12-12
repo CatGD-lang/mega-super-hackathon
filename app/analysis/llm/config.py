@@ -24,6 +24,8 @@ ENV_MAX_CALLS = "AI_MAX_CALLS_PER_DAY"
 ENV_MAX_TOKENS = "AI_MAX_TOKENS_PER_CALL"
 ENV_CACHE_TTL = "AI_CACHE_TTL_S"
 ENV_ESCALATE = "AI_ESCALATE_BELOW"
+ENV_BUDGET_USD = "AI_BUDGET_USD"
+ENV_PRICE_PER_MTOK = "AI_PRICE_PER_MTOK"
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on", "да"})
 
@@ -74,6 +76,8 @@ class LLMConfig(BaseModel):
     max_tokens_per_call: int = 400
     cache_ttl_s: int = 86400
     escalate_below: float = 0.55
+    budget_usd: float = 0.0
+    price_per_mtok: float = 0.0
 
     @model_validator(mode="after")
     def _check_required_when_enabled(self) -> LLMConfig:
@@ -101,4 +105,6 @@ class LLMConfig(BaseModel):
             max_tokens_per_call=_env_int(source, ENV_MAX_TOKENS, 400),
             cache_ttl_s=_env_int(source, ENV_CACHE_TTL, 86400),
             escalate_below=_env_float(source, ENV_ESCALATE, 0.55),
+            budget_usd=_env_float(source, ENV_BUDGET_USD, 0.0),
+            price_per_mtok=_env_float(source, ENV_PRICE_PER_MTOK, 0.0),
         )
