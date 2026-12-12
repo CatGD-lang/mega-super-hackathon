@@ -35,7 +35,15 @@ import json
 import os
 import sys
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -355,10 +363,22 @@ def sqlite_select(spec: TableSpec, plan: Sequence[ColumnMap], collate: str = "BI
     return f"SELECT {cols} FROM {_quote(spec.name)} {{where}} ORDER BY {order} LIMIT ?"
 
 
-def pg_select(spec: TableSpec, plan: Sequence[ColumnMap], limit_index: int = 1) -> str:
-    """SELECT чанка из PG: порядок по PK с коллацией C (побайтово, как BINARY в SQLite)."""
+def pg_select(
+    spec: TableSpec,
+    plan: Sequence[ColumnMap],
+    limit_index: int = 1,
+    collatable: Collection[str] = frozenset(),
+) -> str:
+    """SELECT чанка из PG: порядок по PK с коллацией C (побайтово, как BINARY в SQLite).
+
+    ``COLLATE`` применим только к текстовым колонкам: на BIGINT/INTEGER PG
+    отвечает ``collations are not supported by type bigint``, поэтому коллацию
+    получают лишь ключи из ``collatable`` (числовые ключи сравниваются штатно).
+    """
     cols = ", ".join(_quote(col.target) for col in plan)
-    order = ", ".join(f'{_quote(pk)} COLLATE "C"' for pk in spec.pk)
+    order = ", ".join(
+        f'{_quote(pk)} COLLATE "C"' if pk in collatable else _quote(pk) for pk in spec.pk
+    )
     return f"SELECT {cols} FROM {_quote(spec.name)} {{where}} ORDER BY {order} LIMIT ${limit_index}"
 
 
@@ -376,6 +396,10 @@ async def _sqlite_columns(conn: aiosqlite.Connection, table: str) -> list[str]:
     return [row["name"] for row in rows]
 
 
+#: Типы PG, для которых допустима коллация (``COLLATE`` применим только к ним).
+COLLATABLE_TYPES = frozenset({"text", "character varying", "character", "citext"})
+
+
 async def _pg_columns(pool: Any, table: str) -> list[str]:
     """Список колонок таблицы PG (пусто, если таблицы нет)."""
     async with pool.acquire() as conn:
@@ -388,6 +412,21 @@ async def _pg_columns(pool: Any, table: str) -> list[str]:
             table,
         )
     return [row["column_name"] for row in rows]
+
+
+async def _pg_text_columns(pool: Any, table: str) -> frozenset[str]:
+    """Текстовые (collatable) колонки таблицы PG — только им задаётся ``COLLATE``."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT column_name FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = $1
+              AND data_type = ANY($2::text[])
+            """,
+            table,
+            sorted(COLLATABLE_TYPES),
+        )
+    return frozenset(row["column_name"] for row in rows)
 
 
 async def _iter_source(
@@ -423,6 +462,7 @@ async def _iter_target(
     plan: Sequence[ColumnMap],
     *,
     batch: int,
+    collatable: Collection[str] = frozenset(),
 ) -> AsyncIterator[list[tuple[Any, ...]]]:
     """Итератор чанков приёмника (нужен для дайджеста ``--verify``)."""
     where = "WHERE " + keyset_where(spec.pk, lambda i: f"${i}")
@@ -431,7 +471,9 @@ async def _iter_target(
     async with pool.acquire() as conn:
         while True:
             limit_index = len(spec.pk) + 1 if last is not None else 1
-            sql = pg_select(spec, plan, limit_index).format(where="" if last is None else where)
+            sql = pg_select(spec, plan, limit_index, collatable).format(
+                where="" if last is None else where
+            )
             args: list[Any] = [] if last is None else list(last)
             args.append(batch)
             rows = await conn.fetch(sql, *args)
@@ -579,11 +621,12 @@ async def verify_checksums(
             result[spec.name] = (0, "", 0, "нет таблицы в PG")
             continue
         plan = plan_columns(spec, source_columns, target_columns)
+        collatable = await _pg_text_columns(dst_pool, spec.name)
         src_rows, src_hash = await table_digest(
             _iter_source(src_conn, spec, plan, batch=batch), plan
         )
         dst_rows, dst_hash = await table_digest(
-            _iter_target(dst_pool, spec, plan, batch=batch), plan
+            _iter_target(dst_pool, spec, plan, batch=batch, collatable=collatable), plan
         )
         result[spec.name] = (src_rows, src_hash, dst_rows, dst_hash)
     return result
