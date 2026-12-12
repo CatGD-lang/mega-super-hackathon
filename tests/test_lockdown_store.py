@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -333,9 +334,11 @@ async def test_pg_command_without_db_uses_pg_event_facet(
     journal_fails: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     conn = SimpleNamespace(
-        fetchrow=AsyncMock(return_value=None),
+        fetchrow=AsyncMock(
+            side_effect=[None, PostgresError() if journal_fails else {"id": 1, "org_id": None}, {}]
+        ),
         execute=AsyncMock(),
-        fetchval=AsyncMock(return_value=1, side_effect=PostgresError() if journal_fails else None),
+        transaction=nullcontext,
     )
     repos = PgStore(conn)
     token = "123456789:" + "A" * 35
@@ -362,10 +365,12 @@ async def test_pg_command_without_db_uses_pg_event_facet(
 
     sql, *params = conn.execute.await_args.args
     assert "INSERT INTO lockdowns" in sql and params[1] == RAID
-    sql, *params = conn.fetchval.await_args.args
+    sql, *params = conn.fetchrow.await_args_list[1].args
     assert "INSERT INTO events" in sql
     assert params[2] == 7 and params[6] == "lockdown:raid"
     assert json.loads(params[5])[0]["category"] == "LOCKDOWN"
+    if not journal_fails:
+        assert "INSERT INTO chat_counters" in conn.fetchrow.await_args_list[2].args[0]
     bot.send_message.assert_awaited_once()
     assert ("не удалось записать событие" in caplog.text) is journal_fails
 
@@ -374,18 +379,19 @@ async def test_pg_startup_finds_context_store() -> None:
     row = dict(zip(Lockdown.__dataclass_fields__, (CHAT, RAID, 50, None, 2, 7, 10), strict=True))
     conn = SimpleNamespace(
         fetch=AsyncMock(return_value=[row]),
-        fetchrow=AsyncMock(return_value=row),
-        fetchval=AsyncMock(return_value=1),
+        fetchrow=AsyncMock(side_effect=[row, {"id": 1, "org_id": None}, {}]),
+        transaction=nullcontext,
     )
     dispatcher = SimpleNamespace(
         update=SimpleNamespace(outer_middleware=[SimpleNamespace(store=PgStore(conn))])
     )
     bot = SimpleNamespace(send_message=AsyncMock())
     await on_startup(bot, dispatcher)
-    sql, *params = conn.fetchrow.await_args.args
+    sql, *params = conn.fetchrow.await_args_list[0].args
     assert "AND created_at = $3 AND until = $4 AND until <= $5" in sql
     assert params[:4] == [CHAT, RAID, 10, 50]
-    assert conn.fetchval.await_args.args[7] == "lockdown:raidoff"
+    assert conn.fetchrow.await_args_list[1].args[7] == "lockdown:raidoff"
+    assert "INSERT INTO chat_counters" in conn.fetchrow.await_args_list[2].args[0]
     bot.send_message.assert_awaited_once_with(
         CHAT, texts.RAID_EXPIRED.format(kicked=2), disable_notification=True
     )
