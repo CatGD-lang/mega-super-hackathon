@@ -28,6 +28,7 @@ from dataclasses import dataclass, replace
 from app.analysis.base import AnalysisInput, Finding, Verdict, VerdictAction, aggregate
 from app.analysis.manager import AnalysisContext, AnalysisManager
 from app.analysis.normalize import normalize_text
+from app.db.incident_text_store import IncidentTextFacet, store_incident_text
 from app.db.repositories import Chat, Repositories
 from app.keyboards import admin as review_keys
 from app.services.actions import (
@@ -118,6 +119,7 @@ class ModerationService:
         notify_cooldown: Cooldown | None = None,
         warn_ttl: int = DEFAULT_WARN_TTL,
         clock: Callable[[], float] = time.time,
+        incident_texts: IncidentTextFacet | None = None,
     ) -> None:
         self.manager = manager
         self.repos = repos
@@ -127,6 +129,9 @@ class ModerationService:
         self.notify_cooldown = notify_cooldown
         self.warn_ttl = warn_ttl
         self.clock = clock
+        #: Явный узкий порт ``incident_texts`` (SQLite или PostgreSQL).
+        #: ``None`` — старый путь через ``app.services.queue`` (совместимость).
+        self.incident_texts = incident_texts
         # Стоп-слова чата читаются из chat_filters и подмешиваются к находкам ядра.
         self.stopwords = StopwordService(repos.filters)
 
@@ -757,13 +762,38 @@ class ModerationService:
         actions: list[ModerationAction],
     ) -> int:
         event_id = await self._record_event(chat, request, verdict, actions)
-        # Текст храним только у флаговых инцидентов (см. app.services.queue).
+        await self._store_incident_text(event_id, chat.chat_id, request.text, verdict)
+        return event_id
+
+    async def _store_incident_text(
+        self,
+        event_id: int,
+        chat_id: int,
+        text: str,
+        verdict: Verdict,
+    ) -> None:
+        """Сохранить текст флагового инцидента, не срывая модерацию.
+
+        При явном порте ``incident_texts`` работаем только через него: так
+        PG-сборка не ищет SQLite-соединение в ``repos``. Без порта остаётся
+        прежний путь через ``app.services.queue`` — для сервисов, которые
+        по-старому конструируются на SQLite.
+
+        Условия хранения (``should_store_text``) и срок хранения задаёт порт:
+        чистые сообщения, ``review_no_punish`` и просроченные тексты не
+        попадают в БД. Сбой записи логируется без текста сообщения — санкция
+        и удаление всё равно применяются.
+        """
+        timestamp = int(self.clock())
+        if self.incident_texts is not None:
+            await store_incident_text(
+                self.incident_texts, event_id, chat_id, text, verdict, now=timestamp
+            )
+            return
+        # Совместимость со старыми SQLite-конструкциями без порта.
         from app.services.queue import record_incident_text
 
-        await record_incident_text(
-            self.repos, event_id, chat.chat_id, request.text, verdict, now=int(self.clock())
-        )
-        return event_id
+        await record_incident_text(self.repos, event_id, chat_id, text, verdict, now=timestamp)
 
     async def _record_event(
         self,
