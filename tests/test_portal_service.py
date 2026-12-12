@@ -17,12 +17,13 @@ MEMBER = 202
 
 async def test_password_hash_and_strength() -> None:
     stored = portal.hash_password("secret123")
-    assert stored.startswith("pbkdf2_sha256$")
+    assert stored.startswith("$argon2id$")
     assert portal.verify_password("secret123", stored)
     assert not portal.verify_password("secret124", stored)
     assert not portal.verify_password("secret123", "broken")
 
-    for weak in ("short1", "onlyletters", "12345678"):
+    # "12345678" — не «короткий», а из списка утечек: ловит auth.password_strength.
+    for weak in ("short1", "12345678", "password"):
         with pytest.raises(portal.PortalError) as error:
             portal.check_password_strength(weak)
         assert error.value.code == "weak_password"

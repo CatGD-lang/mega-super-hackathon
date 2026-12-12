@@ -124,7 +124,7 @@ async def test_register_and_authenticate(
         created_at = await conn.fetchval(
             "SELECT created_at FROM portal_accounts WHERE telegram_id = $1", OWNER
         )
-    assert stored.startswith("pbkdf2_sha256$")
+    assert stored.startswith("$argon2id$")
     assert "password1" not in stored
     assert created_at == NOW
 
