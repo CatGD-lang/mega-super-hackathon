@@ -5,12 +5,7 @@ from __future__ import annotations
 import aiosqlite
 import pytest
 
-from app.services.chat_rules import (
-    RULES_MAX_LENGTH,
-    RulesRepository,
-    SqliteRulesStore,
-    normalize_text,
-)
+from app.services.chat_rules import RULES_MAX_LENGTH, RulesRepository, normalize_text
 from tests import pg_support
 
 CHAT_ID = -1001
@@ -49,7 +44,7 @@ async def test_sqlite_get_set_clear_and_repository_compat(db: aiosqlite.Connecti
 
 
 async def test_sqlite_validation_leaves_no_row(db: aiosqlite.Connection) -> None:
-    store = SqliteRulesStore(db)
+    store = RulesRepository(db)
     for bad in ("   ", "x" * (RULES_MAX_LENGTH + 1)):
         with pytest.raises(ValueError):
             await store.set(CHAT_ID, bad)
@@ -69,7 +64,7 @@ async def test_pg_parity_with_sqlite(db: aiosqlite.Connection) -> None:
     conn = await asyncpg.connect(pg_support.PG_DSN)
     try:
         await conn.execute("TRUNCATE chat_rules RESTART IDENTITY CASCADE")
-        stores = (SqliteRulesStore(db), PgChatRulesStore(conn))
+        stores = (RulesRepository(db), PgChatRulesStore(conn))
         for store in stores:
             assert await store.get(CHAT_ID) is None
             await store.set(CHAT_ID, "  a \n b  ", updated_by=7, now=NOW)
@@ -96,6 +91,6 @@ async def test_pg_parity_with_sqlite(db: aiosqlite.Connection) -> None:
             9,
             NOW,
         )
-        assert await RulesRepository(pg).get(CHAT_ID) == "pg"
+        assert await pg.get(CHAT_ID) == "pg"
     finally:
         await conn.close()

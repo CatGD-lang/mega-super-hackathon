@@ -1,51 +1,23 @@
 """PostgreSQL-хранилище правил чата (``chat_rules``).
 
-Поведение совпадает с SQLite-эталоном ``app.services.chat_rules``: та же
-валидация текста (:func:`normalize_text`), тот же явно переданный ``now``
+Поведение совпадает с SQLite-эталоном ``app.services.chat_rules.RulesRepository``:
+та же валидация текста (:func:`normalize_text`), тот же явно переданный ``now``
 (unix-секунды), те же результаты ``get``/``set``/``clear``. Схема — существующая
 таблица ``chat_rules`` из ``db/pg/schema.sql`` (новых колонок не добавляем).
 
-Строки типизируются через :class:`ChatRuleRow`: драйвер отдаёт ``asyncpg.Record``
-с ``int``/``str``/``None`` в BIGINT-колонках, наружу сервис видит только
-``str | None``. Владелец пула — оркестратор, поэтому ``close`` не нужен; для
-тестов и скриптов допускается передать одиночное соединение ``asyncpg``.
+Владелец пула — оркестратор, поэтому ``close`` не нужен; для тестов и скриптов
+допускается передать одиночное соединение ``asyncpg``.
 """
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, NamedTuple
-
-import asyncpg
+from typing import Any
 
 from app.services.chat_rules import normalize_text, timestamp
 
-__all__ = ["ChatRuleRow", "PgChatRulesStore"]
-
-RULES_COLUMNS = "chat_id, text, updated_by, updated_at"
-
-
-class ChatRuleRow(NamedTuple):
-    """Типизированная строка ``chat_rules``."""
-
-    chat_id: int
-    text: str
-    updated_by: int | None
-    updated_at: int
-
-
-def _row(record: asyncpg.Record | None) -> ChatRuleRow | None:
-    """``asyncpg.Record`` -> :class:`ChatRuleRow` (``None`` остаётся ``None``)."""
-    if record is None:
-        return None
-    updated_by = record["updated_by"]
-    return ChatRuleRow(
-        chat_id=int(record["chat_id"]),
-        text=str(record["text"]),
-        updated_by=None if updated_by is None else int(updated_by),
-        updated_at=int(record["updated_at"]),
-    )
+__all__ = ["PgChatRulesStore"]
 
 
 class PgChatRulesStore:
@@ -66,12 +38,10 @@ class PgChatRulesStore:
 
     async def get(self, chat_id: int) -> str | None:
         async with self.connection() as conn:
-            row = await conn.fetchrow(
-                f"SELECT {RULES_COLUMNS} FROM chat_rules WHERE chat_id = $1",
-                int(chat_id),
+            text = await conn.fetchval(
+                "SELECT text FROM chat_rules WHERE chat_id = $1", int(chat_id)
             )
-        rule = _row(row)
-        return rule.text if rule is not None else None
+        return None if text is None else str(text)
 
     async def set(
         self,
