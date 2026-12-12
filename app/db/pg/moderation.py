@@ -48,6 +48,7 @@ from app.db.contract.models import (
     WhitelistEntry,
     now_ts,
 )
+from app.db.event_provenance import DeleteTarget, positive_bot_id
 from app.db.schema import IMMUNITIES_CRUD, PG, Crud
 
 #: Колонки строк «как в SQLite» (row-конвенция контракта: те же имена, что у
@@ -469,22 +470,28 @@ class EventFacet(_Facet):
         findings: list[dict[str, Any]] | None = None,
         action: str = "none",
         rule_id: str | None = None,
+        bot_id: int | None = None,
         now: int | None = None,
     ) -> int:
         if verdict not in EVENT_VERDICTS:
             raise ValueError(f"неизвестный вердикт: {verdict}")
         if not 0 <= score <= 100:
             raise ValueError("score должен быть в диапазоне 0..100")
+        if bot_id is not None and positive_bot_id(bot_id) is None:
+            raise ValueError("bot_id должен быть положительным целым")
         payload = json.dumps(findings or [], ensure_ascii=False)
-        async with self._store.connection() as conn:
-            event_id = await conn.fetchval(
-                """
+        timestamp = now_ts(now)
+        # bot_id пишется только когда он есть: baseline-схема без миграции
+        # 001_event_bot_id остаётся рабочей (старые тесты/партиции).
+        if bot_id is None:
+            query = """
                 INSERT INTO events(chat_id, message_id, user_id, verdict, score,
                                    findings, action, rule_id, org_id, created_at)
                 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8,
                         (SELECT org_id FROM chats WHERE chat_id = $1), $9)
                 RETURNING id
-                """,
+            """
+            params: tuple[Any, ...] = (
                 chat_id,
                 message_id,
                 user_id,
@@ -493,10 +500,72 @@ class EventFacet(_Facet):
                 payload,
                 action,
                 rule_id,
-                now_ts(now),
+                timestamp,
             )
+        else:
+            query = """
+                INSERT INTO events(chat_id, message_id, user_id, verdict, score,
+                                   findings, action, rule_id, bot_id, org_id, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9,
+                        (SELECT org_id FROM chats WHERE chat_id = $1), $10)
+                RETURNING id
+            """
+            params = (
+                chat_id,
+                message_id,
+                user_id,
+                verdict,
+                score,
+                payload,
+                action,
+                rule_id,
+                int(bot_id),
+                timestamp,
+            )
+        async with self._store.connection() as conn:
+            event_id = await conn.fetchval(query, *params)
         assert event_id is not None
         return int(event_id)
+
+    async def delete_target(
+        self, *, created_at: int, event_id: int, org_id: int
+    ) -> DeleteTarget | None:
+        """Точная цель удаления события в рамках организации.
+
+        Ключ ``(created_at, id)`` — первичный ключ партиционированного
+        ``events``; ``org_id`` отсекает чужой тенант. Строки без
+        ``bot_id``/``message_id`` не являются целью удаления (исторические
+        события и служебные записи), поэтому возвращается ``None``:
+        удалять «каким-нибудь» ботом нельзя.
+        """
+        if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id <= 0:
+            raise ValueError("event_id должен быть положительным целым")
+        if isinstance(org_id, bool) or not isinstance(org_id, int) or org_id <= 0:
+            raise ValueError("org_id должен быть положительным целым")
+        if isinstance(created_at, bool) or not isinstance(created_at, int) or created_at < 0:
+            raise ValueError("created_at должен быть неотрицательным целым")
+        async with self._store.connection() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT id, created_at, org_id, chat_id, message_id, bot_id
+                FROM events
+                WHERE created_at = $1 AND id = $2 AND org_id = $3
+                  AND message_id IS NOT NULL AND bot_id IS NOT NULL
+                """,
+                created_at,
+                event_id,
+                org_id,
+            )
+        if row is None:
+            return None
+        return DeleteTarget(
+            event_id=int(row["id"]),
+            created_at=int(row["created_at"]),
+            org_id=int(row["org_id"]),
+            chat_id=int(row["chat_id"]),
+            message_id=int(row["message_id"]),
+            bot_id=int(row["bot_id"]),
+        )
 
     async def get(self, event_id: int) -> Event | None:
         async with self._store.connection() as conn:

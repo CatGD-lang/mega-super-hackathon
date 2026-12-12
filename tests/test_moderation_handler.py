@@ -153,6 +153,24 @@ async def test_plain_message_has_no_forward_source() -> None:
     assert service.requests[0].forward_from is None
 
 
+async def test_trusted_bot_id_comes_from_bot_not_payload() -> None:
+    """``bot_id`` — идентификатор доверенного ``Bot``, а не поле апдейта."""
+    service = FakeModeration()
+    message = make_message(via_bot=SimpleNamespace(id=111, username="spammer_bot"))
+
+    await on_message(message, service, bot=SimpleNamespace(id=777))  # type: ignore[arg-type]
+
+    assert service.requests[0].bot_id == 777
+
+
+async def test_trusted_bot_id_defaults_to_none() -> None:
+    service = FakeModeration()
+
+    await on_message(make_message(), service)  # type: ignore[arg-type]
+
+    assert service.requests[0].bot_id is None
+
+
 async def test_forward_origin_user_is_mapped() -> None:
     service = FakeModeration()
     origin = MessageOriginUser(

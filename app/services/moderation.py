@@ -28,6 +28,7 @@ from dataclasses import dataclass, replace
 from app.analysis.base import AnalysisInput, Finding, Verdict, VerdictAction, aggregate
 from app.analysis.manager import AnalysisContext, AnalysisManager
 from app.analysis.normalize import normalize_text
+from app.db.event_provenance import positive_bot_id, record_event
 from app.db.incident_text_store import IncidentTextFacet, store_incident_text
 from app.db.repositories import Chat, Repositories
 from app.keyboards import admin as review_keys
@@ -76,6 +77,9 @@ class ModerationRequest:
     username: str | None = None
     is_first_message: bool = False
     is_edit: bool = False
+    #: Доверенный ``Bot.id`` (его кладёт хендлер из aiogram ``Bot``, не из
+    #: payload). Пишется в PostgreSQL как provenance события.
+    bot_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -802,8 +806,10 @@ class ModerationService:
         verdict: Verdict,
         actions: list[ModerationAction],
     ) -> int:
-        return await self.repos.events.add(
+        return await record_event(
+            self.repos.events,
             chat.chat_id,
+            bot_id=positive_bot_id(request.bot_id),
             message_id=request.message_id,
             user_id=request.user_id,
             verdict=verdict.action.value,

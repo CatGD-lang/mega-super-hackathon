@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.enums import MessageEntityType
 from aiogram.types import (
     Message,
@@ -20,6 +20,7 @@ from aiogram.types import (
     MessageOriginUser,
 )
 
+from app.db.event_provenance import trusted_bot_id
 from app.filters.chat import SupportedChatFilter
 from app.services.moderation import ModerationRequest, ModerationService
 
@@ -55,20 +56,32 @@ async def on_message(
     message: Message,
     moderation: ModerationService,
     seen_user_is_new: bool = False,
+    bot: Bot | None = None,
 ) -> None:
     """Обработать новое сообщение.
 
     ``seen_user_is_new`` выставляет ``SeenUsersMiddleware``: оно говорит,
     что автор пишет в этот чат впервые (для политики первого сообщения).
+    ``bot`` кладёт диспетчер: это доверенный источник ``Bot.id`` для
+    provenance события, payload апдейта для этого не читается.
     """
     await moderation.handle(
-        _build_request(message, is_edit=False, is_first_message=seen_user_is_new)
+        _build_request(
+            message,
+            is_edit=False,
+            is_first_message=seen_user_is_new,
+            bot_id=trusted_bot_id(bot),
+        )
     )
 
 
-async def on_edited_message(message: Message, moderation: ModerationService) -> None:
+async def on_edited_message(
+    message: Message,
+    moderation: ModerationService,
+    bot: Bot | None = None,
+) -> None:
     """Обработать изменённое сообщение с учётом ``chats.edit_policy``."""
-    await moderation.handle(_build_request(message, is_edit=True))
+    await moderation.handle(_build_request(message, is_edit=True, bot_id=trusted_bot_id(bot)))
 
 
 def _build_request(
@@ -76,6 +89,7 @@ def _build_request(
     *,
     is_edit: bool,
     is_first_message: bool = False,
+    bot_id: int | None = None,
 ) -> ModerationRequest:
     text = message.text or message.caption or ""
     user = message.from_user
@@ -94,6 +108,7 @@ def _build_request(
         username=user.username if user else None,
         is_first_message=is_first_message,
         is_edit=is_edit,
+        bot_id=bot_id,
     )
 
 
