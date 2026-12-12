@@ -860,12 +860,12 @@ async def test_garbage_cursor_is_first_page(analytics: PgAnalyticsStore) -> None
 async def test_quarantine_open_is_queue_size(
     analytics: PgAnalyticsStore, sqlite_conn: aiosqlite.Connection
 ) -> None:
-    """``open`` — реальная очередь, а не длина страницы (как у эталона)."""
+    """``open`` — реальная очередь, а не длина страницы (эталон уже совпадает)."""
     pg = await analytics.list_quarantine(org_id=None, limit=1)
     lite = await db_api.list_quarantine(sqlite_conn, org_id=None, limit=1)
     assert len(pg["items"]) == 1 and pg["next_cursor"] is not None
     assert pg["open"] == 2
-    assert lite["open"] == 1  # известный долг эталона: длина страницы
+    assert lite["open"] == 2
 
 
 async def test_rule_filter_does_not_narrow_total(

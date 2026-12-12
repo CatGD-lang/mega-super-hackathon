@@ -646,9 +646,11 @@ async def link_graph(
             nodes[cat_key]["weight"] += 1
             edges[(rule_key, cat_key)] += 1
 
+    # Порядок рёбер детерминирован: вес по убыванию, затем ключ (паритет с PG).
+    ordered = sorted(edges.items(), key=lambda item: (-item[1], item[0]))
     edge_items = [
         {"source": source, "target": target, "weight": weight}
-        for (source, target), weight in edges.most_common()
+        for (source, target), weight in ordered
     ]
     return {
         "chat_id": chat_id,
