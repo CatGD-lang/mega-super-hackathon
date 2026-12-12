@@ -13,6 +13,8 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable
 from datetime import datetime, timezone
+from importlib import import_module
+from pathlib import Path
 from typing import Any, TypeVar
 
 import asyncpg
@@ -252,6 +254,44 @@ async def test_migrate_twice_is_idempotent(pool: Any) -> None:
             await conn.fetchval("SELECT count(*) FROM schema_migrations WHERE version = 'schema'")
             == 1
         )
+
+
+@pytest.mark.parametrize("legacy_bootstrap", [False, True])
+async def test_migrate_applies_registered_version_on_fresh_and_legacy_schema(
+    pool: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy_bootstrap: bool
+) -> None:
+    migrate_module = import_module("app.db.pg.migrate")
+    version = "001_probe_version"
+    (tmp_path / f"{version}.sql").write_text(
+        "ALTER TABLE events ADD COLUMN sync_probe bigint;\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(migrate_module, "MIGRATIONS_DIR", tmp_path)
+    async with pool.acquire() as conn:
+        await conn.execute("CREATE SCHEMA shield_bootstrap_versions_probe")
+    try:
+        async with asyncpg.create_pool(
+            PG_DSN,
+            min_size=1,
+            max_size=1,
+            command_timeout=COMMAND_TIMEOUT,
+            server_settings={"search_path": "shield_bootstrap_versions_probe"},
+        ) as probe_pool:
+            if legacy_bootstrap:
+                async with probe_pool.acquire() as conn:
+                    await _bounded(apply_schema(conn))
+            await _bounded(migrate(pool=probe_pool))
+            await _bounded(migrate(pool=probe_pool))  # ADD COLUMN must be skipped on repeat
+            async with probe_pool.acquire() as conn:
+                assert await conn.fetchval(
+                    "SELECT checksum FROM schema_migrations WHERE version = $1", version
+                )
+                assert await conn.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM pg_attribute "
+                    "WHERE attrelid = 'events_default'::regclass AND attname = 'sync_probe')"
+                )
+    finally:
+        async with pool.acquire() as conn:
+            await conn.execute("DROP SCHEMA shield_bootstrap_versions_probe CASCADE")
 
 
 async def test_migrate_concurrent_is_serialized_by_advisory_lock(pool: Any) -> None:

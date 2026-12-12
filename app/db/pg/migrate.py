@@ -1,8 +1,8 @@
-"""Миграции PostgreSQL: DDL из ``db/pg/schema.sql`` и месячные партиции ``events``.
+"""Миграции PostgreSQL: базовый DDL, явные версии и партиции ``events``.
 
-``db/pg/schema.sql`` — единственный источник истины по DDL, поэтому модуль его
-не дублирует, а накатывает целиком (DDL идемпотентен) и фиксирует sha256
-содержимого в ``schema_migrations``. Партиции ``events_YYYY_MM`` создаются
+``db/pg/schema.sql`` — базовый DDL; его sha256 пишется в ``schema_migrations``.
+Изменения после базовой схемы применяются из ``db/pg/migrations`` и ведут
+собственные записи в том же ledger. Партиции ``events_YYYY_MM`` создаются
 отдельно: в ``schema.sql`` есть только ``events_default`` как страховка для
 строк вне известных диапазонов.
 
@@ -25,11 +25,13 @@ from pathlib import Path
 from typing import Any
 
 from app.db.pg.pool import PgPoolConfig, open_pool
+from app.db.schema.versions import apply_registry, load_migrations
 
 log = logging.getLogger(__name__)
 
-#: Единый источник истины DDL (путь от корня репозитория, не от cwd).
+#: Базовая схема и последующие миграции (пути от репозитория, не от cwd).
 SCHEMA_PATH = Path(__file__).resolve().parents[3] / "db" / "pg" / "schema.sql"
+MIGRATIONS_DIR = SCHEMA_PATH.parent / "migrations"
 #: Ключ advisory-лока «миграция shield» (b"SHIELD" как bigint).
 MIGRATION_LOCK_KEY = int.from_bytes(b"SHIELD", "big")
 #: Строка версии схемы в ``schema_migrations`` (DDL идёт одним файлом).
@@ -130,11 +132,12 @@ async def ensure_partitions(
 
 
 async def migrate(dsn: str | None = None, *, pool: Any = None) -> dict[str, Any]:
-    """Накатить схему и партиции; вернуть сводку ``{"schema_checksum", "partitions"}``.
+    """Накатить базовую схему, версии и партиции; вернуть сводку.
 
     Пул берётся готовым (``pool=``) либо создаётся сам: DSN из аргумента или из
     ``SHIELD_PG_DSN``. Самосозданный пул закрывается на выходе.
     """
+    registry = load_migrations(MIGRATIONS_DIR)
     own_pool = pool is None
     target = pool
     if target is None:
@@ -148,6 +151,7 @@ async def migrate(dsn: str | None = None, *, pool: Any = None) -> dict[str, Any]
             await conn.fetchval("SELECT pg_advisory_lock($1)", MIGRATION_LOCK_KEY)
             try:
                 await apply_schema(conn)
+                await apply_registry(conn, registry)
                 partitions = await ensure_partitions(conn)
             finally:
                 await conn.fetchval("SELECT pg_advisory_unlock($1)", MIGRATION_LOCK_KEY)
