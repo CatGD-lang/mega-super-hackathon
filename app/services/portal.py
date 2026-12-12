@@ -51,6 +51,10 @@ _LEGACY_PREFIX = "pbkdf2_sha256$"
 PERM_DASHBOARD = "dashboard"
 PERM_JOURNAL = "journal"
 PERM_QUARANTINE = "quarantine"
+# Отдельное явное право на ИСПОЛНЕНИЕ действий через сайт (удаление,
+# предупреждение, бан и т.п.). ``PERM_QUARANTINE`` остаётся только чтением
+# очереди ручной проверки: наблюдать карантин — не то же самое, что действовать.
+PERM_MODERATE = "moderate"
 PERM_RULES = "rules"
 PERM_USERS = "users"
 PERM_GRAPH = "graph"
@@ -63,6 +67,7 @@ ALL_PERMS: tuple[str, ...] = (
     PERM_DASHBOARD,
     PERM_JOURNAL,
     PERM_QUARANTINE,
+    PERM_MODERATE,
     PERM_RULES,
     PERM_USERS,
     PERM_GRAPH,
@@ -73,6 +78,9 @@ ALL_PERMS: tuple[str, ...] = (
 )
 
 # Готовые роли. ``key`` хранится в portal_members.role_key.
+# ``moderate`` (исполнение действий через сайт) есть только у owner/admin:
+# у analyst/viewer его нет, а кастомная роль получает его лишь когда владелец
+# явно перечислит ``moderate`` в ``perms`` — по умолчанию он не выдаётся.
 PRESETS: dict[str, dict[str, Any]] = {
     "owner": {"name": "Владелец", "perms": ALL_PERMS},
     "admin": {
@@ -81,6 +89,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             PERM_DASHBOARD,
             PERM_JOURNAL,
             PERM_QUARANTINE,
+            PERM_MODERATE,
             PERM_RULES,
             PERM_USERS,
             PERM_GRAPH,
@@ -422,6 +431,20 @@ async def ensure_permission(
     perms = await member_permissions(conn, org_id, telegram_id)
     if perm not in perms:
         raise PortalError("forbidden", "недостаточно прав")
+
+
+async def ensure_moderate_permission(
+    conn: aiosqlite.Connection, org_id: int, telegram_id: int
+) -> None:
+    """Проверить право исполнять действия через сайт.
+
+    Отдельная точка входа для write-эндпоинтов сайта (удалить, предупредить,
+    забанить): они обязаны требовать ``PERM_MODERATE``, а не ``PERM_QUARANTINE``
+    — карантин доступен только для чтения. Проверка идёт по вычисленным правам
+    роли (пресет или кастомная из БД), поэтому кастомная роль без явного
+    ``moderate`` получает ``forbidden``.
+    """
+    await ensure_permission(conn, org_id, telegram_id, PERM_MODERATE)
 
 
 async def create_role(
