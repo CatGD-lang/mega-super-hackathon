@@ -348,8 +348,8 @@ class QueueService:
 
     По умолчанию работает через SQLite-эталон порта :class:`SqliteQueueStore`
     (как раньше — из ``repos``). PG-рантайм инъектирует готовый
-    :class:`QueueStore` (``app.db.pg.bot_queue.PgBotQueueStore``) через ``store``,
-    не меняя обработчики: они по-прежнему вызывают ``QueueService(repos)``.
+    :class:`QueueStore` (``app.db.pg.bot_queue.PgBotQueueStore``) через ``store``.
+    Существующие SQLite-обработчики по-прежнему вызывают ``QueueService(repos)``.
     """
 
     def __init__(

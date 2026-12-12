@@ -9,7 +9,8 @@
   ``ORDER BY id DESC``;
 * экспорт за период — ``idx_events_chat_created`` ``(chat_id, created_at DESC)``
   (``id`` лишь добивает равные ``created_at``);
-* карточка — PK ``events (id, created_at)`` для одного события;
+* карточка — поиск по ``id`` в партициях; команда не передаёт ``created_at``,
+  поэтому для неоднозначного ID карточку не выдаём;
 * история — ``idx_warnings_chat_user`` / ``idx_punishments_chat_user``;
 * текст инцидента — PK ``incident_texts (event_id)``.
 
@@ -99,17 +100,17 @@ class PgBotQueueStore:
 
     async def get_event(self, chat_id: int, event_id: int) -> Event | None:
         async with self.connection() as conn:
-            row = await conn.fetchrow(
+            rows = await conn.fetch(
                 f"""
                 SELECT {EVENT_COLUMNS}
                 FROM events
                 WHERE id = $1 AND chat_id = $2
-                LIMIT 1
+                LIMIT 2
                 """,
                 int(event_id),
                 int(chat_id),
             )
-        return None if row is None else _event(row)
+        return _event(rows[0]) if len(rows) == 1 else None
 
     async def get_incident_text(
         self, chat_id: int, event_id: int, *, now: int | None = None

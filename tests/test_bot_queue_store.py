@@ -269,19 +269,34 @@ async def test_pg_parity_with_sqlite(db: aiosqlite.Connection) -> None:
     if pg_support.driver_kind() != "asyncpg":
         pytest.skip("asyncpg is required for PgBotQueueStore parity")
 
+    from uuid import uuid4
+
     import asyncpg
 
     from app.db.pg.bot_queue import PgBotQueueStore
+    from app.db.pg.migrate import apply_schema
 
     sqlite_ids = await _seed_sqlite(db)
-    conn = await asyncpg.connect(pg_support.PG_DSN)
+    conn = await asyncpg.connect(pg_support.PG_DSN, command_timeout=20)
+    schema = f"sync_bot_queue_{uuid4().hex}"
     try:
-        await conn.execute(
-            "TRUNCATE events, incident_texts, warnings, punishments, seen_users, "
-            "settings RESTART IDENTITY CASCADE"
-        )
-        pg_ids = await _seed_pg(conn)
-        await _assert_contract(await _sqlite_store(db), sqlite_ids)
-        await _assert_contract(PgBotQueueStore(conn), pg_ids)
+        await conn.execute(f"CREATE SCHEMA {schema}")
+        try:
+            await conn.execute(f"SET search_path TO {schema}")
+            await apply_schema(conn)
+            pg_ids = await _seed_pg(conn)
+            await _assert_contract(await _sqlite_store(db), sqlite_ids)
+            store = PgBotQueueStore(conn)
+            await _assert_contract(store, pg_ids)
+            await conn.execute(
+                "INSERT INTO events (id, chat_id, verdict, created_at) "
+                "VALUES ($1, $2, 'allow', $3)",
+                pg_ids[0],
+                CHAT_ID,
+                NOW + DAY,
+            )
+            assert await QueueService(store=store).case(CHAT_ID, pg_ids[0]) is None
+        finally:
+            await conn.execute(f"DROP SCHEMA {schema} CASCADE")
     finally:
         await conn.close()
