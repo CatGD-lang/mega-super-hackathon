@@ -50,11 +50,12 @@ class RecordingPort:
     def __init__(self) -> None:
         self.calls: list[tuple[int, int, str, int | None]] = []
         self.fail = False
+        self.fail_message = "нет соединения с хранилищем текстов"
 
     async def save(self, event_id: int, chat_id: int, text: str, *, now: int | None = None) -> bool:
         self.calls.append((event_id, chat_id, text, now))
         if self.fail:
-            raise RuntimeError("нет соединения с хранилищем текстов")
+            raise RuntimeError(self.fail_message)
         return True
 
     async def get(self, event_id: int, *, now: int | None = None) -> str | None:
@@ -161,9 +162,12 @@ async def test_clean_message_never_reaches_port(db: aiosqlite.Connection) -> Non
 async def test_port_failure_logged_without_text_and_keeps_sanction(
     db: aiosqlite.Connection, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Сбой порта: событие и санкция на месте, текст в лог не попадает."""
+    """Сбой порта: событие и санкция на месте, ни текст, ни секрет не логируются."""
+    secret = "sk_live_DO_NOT_LOG_9f3c2a"
     port = RecordingPort()
     port.fail = True
+    # Драйверная ошибка уносит и текст сообщения, и «секрет» в DETAIL.
+    port.fail_message = f"pg error: text={REVIEW_TEXT} token={secret}"
     recorder = RecordingExecutor()
     service, repos = build_service(db, port=port, executor=recorder)
     await repos.chats.get_or_create(CHAT_ID)
@@ -176,9 +180,15 @@ async def test_port_failure_logged_without_text_and_keeps_sanction(
     assert outcome.actions
     assert recorder.actions == list(outcome.actions)
     assert len(port.calls) == 1  # попытка была
-    # Сбой залогирован, но без самого текста сообщения.
+    # В лог попали только класс ошибки и ID — без текста и без секрета.
     assert "текст инцидента" in caplog.text
+    assert "RuntimeError" in caplog.text
     assert REVIEW_TEXT not in caplog.text
+    assert secret not in caplog.text
+    # Никакого traceback/сообщения исключения: только одна строка лога.
+    failure_records = [r for r in caplog.records if "текст инцидента" in r.getMessage()]
+    assert len(failure_records) == 1
+    assert failure_records[0].exc_info is None
 
 
 async def test_port_path_does_not_touch_sqlite_conn() -> None:

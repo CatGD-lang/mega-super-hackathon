@@ -1,13 +1,15 @@
 """Тесты общего узкого фасета ``incident_texts``.
 
 SQLite проверяется полностью и изолированно (временная БД + миграции).
-PostgreSQL-кейсы помечены ``PG_ONLY``: без ``SHIELD_PG_DSN`` они скипаются,
-живой сервер в обычном прогоне не нужен.
+PostgreSQL-кейсы с живым сервером помечены ``PG_ONLY`` и без ``SHIELD_PG_DSN``
+скипаются. Форма SQL для PG (single UPSERT в ``save``, TTL-фильтр в ``get``,
+явный ``purge``) проверяется на фейковом соединении — без живого Postgres.
 
 Проверяем ровно то, что обещал фасет: условия хранения те же (review/block,
 сработавшие правила, не ``no_punish``), обрезка до ``TEXT_LIMIT``, upsert по
-``event_id``, ретеншен из ``settings`` с явным переопределением, чистка
-просроченного при обращении и «хук не роняет модерацию».
+``event_id``, ретеншен из ``settings`` с явным переопределением, что ``save``/
+``get`` не делают глобального DELETE (PG), ``purge`` — отдельная явная чистка,
+и «хук не роняет модерацию».
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 import pytest
@@ -241,6 +244,70 @@ async def test_hook_respects_policy_and_never_fails(
     assert await sqlite_store.get(event_id, now=NOW) == "спам"
 
 
+# -------------------------------------------- PostgreSQL без живого сервера --
+
+
+class _ScriptedConn:
+    """Фейковое соединение: пишет вызовы ``fetchval`` и отдаёт заданные значения."""
+
+    def __init__(self, *results: Any) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self._results = list(results)
+
+    async def fetchval(self, sql: str, *params: Any) -> Any:
+        self.calls.append((sql, params))
+        return self._results.pop(0) if self._results else None
+
+
+def _pg_store(conn: _ScriptedConn) -> PgIncidentTextStore:
+    # retention_days явный: не дёргаем настройку, видим только SQL самой операции.
+    return PgIncidentTextStore(conn, retention_days=30, clock=lambda: NOW)
+
+
+async def test_pg_save_is_single_upsert_without_delete() -> None:
+    """``save`` — ровно один UPSERT, никакого глобального DELETE."""
+    conn = _ScriptedConn(1)
+    store = _pg_store(conn)
+    assert await store.save(5, CHAT_ID, "текст", now=NOW)
+    assert len(conn.calls) == 1
+    sql, params = conn.calls[0]
+    assert "INSERT INTO incident_texts" in sql
+    assert "ON CONFLICT (event_id) DO UPDATE" in sql
+    assert "DELETE" not in sql
+    assert params == (5, CHAT_ID, "текст", NOW)
+
+
+async def test_pg_get_filters_ttl_without_delete() -> None:
+    """``get`` отсекает по ``created_at >= now - retention``, без DELETE."""
+    conn = _ScriptedConn(None)
+    store = _pg_store(conn)
+    assert await store.get(5, now=NOW) is None
+    assert len(conn.calls) == 1
+    sql, params = conn.calls[0]
+    assert "created_at >=" in sql and "DELETE" not in sql
+    assert params == (5, NOW - 30 * DAY)
+
+
+async def test_pg_ttl_hides_then_explicit_purge_deletes() -> None:
+    """``get`` прячет просроченное без DELETE, затем явный ``purge`` чистит."""
+    conn = _ScriptedConn(None, 2)
+    store = _pg_store(conn)
+    assert await store.get(5, now=NOW) is None
+    assert await store.purge(now=NOW) == 2
+    get_sql, _ = conn.calls[0]
+    purge_sql, purge_params = conn.calls[1]
+    assert "created_at >=" in get_sql and "DELETE" not in get_sql
+    assert "DELETE FROM incident_texts" in purge_sql
+    assert purge_params == (NOW - 30 * DAY,)
+
+
+async def test_pg_empty_text_leaves_no_sql() -> None:
+    conn = _ScriptedConn()
+    store = _pg_store(conn)
+    assert not await store.save(5, CHAT_ID, "   ", now=NOW)
+    assert conn.calls == []
+
+
 # ------------------------------------------------------------ PostgreSQL ---
 
 
@@ -311,11 +378,16 @@ async def test_pg_upserts_without_event_row(pg_store: PgIncidentTextStore) -> No
 
 
 @PG_ONLY
-async def test_pg_purges_expired_by_default_retention(pg_store: PgIncidentTextStore) -> None:
+async def test_pg_get_filters_ttl_then_explicit_purge(pg_store: PgIncidentTextStore) -> None:
+    """``get`` отсекает просроченное по TTL без DELETE; чистит только ``purge``."""
     await pg_store.save(801, CHAT_ID, "старый", now=NOW - 31 * DAY)
     await pg_store.save(802, CHAT_ID, "свежий", now=NOW - 29 * DAY)
+    # Просроченный не отдаётся фильтром, но физически ещё лежит.
     assert await pg_store.get(801, now=NOW) is None
     assert await pg_store.get(802, now=NOW) == "свежий"
+    assert await pg_count() == 2
+    # Явная чистка удаляет просроченный, свежий остаётся.
+    assert await pg_store.purge(now=NOW) == 1
     assert await pg_count() == 1
 
 

@@ -15,11 +15,21 @@
   из старой партиции, а текст ещё жив. INSERT не должен зависеть от наличия
   события в ``events`` (в SQLite FK есть — это осознанная разница схем).
 
-Поведение повторяет SQLite-эталон ``app.services.queue.IncidentTextStore``:
-upsert по ``event_id`` (повторное сохранение перезаписывает текст и
-``created_at``), тексты обрезаются до ``TEXT_LIMIT``, пустые не хранятся,
-просроченное удаляется перед каждым обращением. Время не берётся из ``now()``:
-``now`` приходит аргументом (иначе — из ``clock``), тесты детерминированы.
+Поведение записи совпадает с SQLite-эталоном там, где это безопасно: upsert по
+``event_id`` (повторное сохранение перезаписывает текст и ``created_at``),
+тексты обрезаются до ``TEXT_LIMIT``, пустые не хранятся, время не берётся из
+``now()`` (``now`` приходит аргументом, иначе — из ``clock``).
+
+Ретеншен на целевом масштабе НЕ делается на каждом обращении: ``save`` — это
+ровно один UPSERT, ``get`` отсекает просроченное фильтром TTL по ``created_at``
+(``created_at >= now - retention``) и ничего не удаляет, а глобальный ``DELETE``
+живёт только в отдельной явной операции :meth:`PgIncidentTextStore.purge`.
+
+Оркестрация: ``purge`` должна вызываться планировщиком (суточная чистка и т.п.),
+а не ``save``/``get``. Пока чистку не подключили — PG-бэкенд ``incident_texts``
+в production не включаем: без неё просроченные тексты только фильтруются на
+чтении, но не удаляются физически. SQLite-эталон при этом сохраняет прежнюю
+семантику (чистит перед обращением) — её не трогаем.
 
 Пул — ``asyncpg.Pool`` либо одно ``Connection``; владелец — оркестратор
 (``open_pg_bundle``), поэтому отдельного ``close`` нет.
@@ -53,7 +63,10 @@ ON CONFLICT (event_id) DO UPDATE SET
 RETURNING 1
 """
 
-GET_SQL = "SELECT text FROM incident_texts WHERE event_id = $1"
+GET_SQL = """
+SELECT text FROM incident_texts
+WHERE event_id = $1 AND created_at >= $2
+"""
 
 PURGE_SQL = """
 WITH purged AS (
@@ -136,7 +149,11 @@ class PgIncidentTextStore:
         return retention_seconds(days)
 
     async def purge(self, *, now: int | None = None) -> int:
-        """Удалить тексты старше срока хранения; сколько строк удалено."""
+        """Явная чистка: удалить тексты старше срока хранения; сколько удалено.
+
+        Это единственное место с глобальным ``DELETE``. Запускать её должен
+        планировщик (orchestration), а не ``save``/``get``.
+        """
         border = self._now(now) - await self.retention()
         deleted = await self._fetchval("удалить просроченные тексты", PURGE_SQL, border)
         return int(deleted or 0)
@@ -144,21 +161,29 @@ class PgIncidentTextStore:
     # ------------------------------------------------------------ запись/чтение --
 
     async def save(self, event_id: int, chat_id: int, text: str, *, now: int | None = None) -> bool:
-        """Сохранить текст события (обрезанный до ``TEXT_LIMIT``); пустой не храним."""
+        """Сохранить текст события одним UPSERT (обрезанный до ``TEXT_LIMIT``).
+
+        Никакой чистки здесь нет: глобальный ``DELETE`` — отдельная операция
+        :meth:`purge`, иначе каждая запись сканировала бы всю таблицу.
+        """
         body = clip_text(text)
         if not body:
             return False
         timestamp = self._now(now)
-        await self.purge(now=timestamp)
         row = await self._fetchval(
             "сохранить текст инцидента", SAVE_SQL, event_id, chat_id, body, timestamp
         )
         return row is not None
 
     async def get(self, event_id: int, *, now: int | None = None) -> str | None:
-        """Текст события, если ещё хранится (просроченные сначала удаляются)."""
-        await self.purge(now=now)
-        value = await self._fetchval("прочитать текст инцидента", GET_SQL, event_id)
+        """Текст события, если он ещё жив.
+
+        Просроченное не удаляется, а отсекается фильтром TTL по ``created_at``
+        (``>= now - retention``): чтение — один индексный SELECT без глобального
+        ``DELETE``. Физическую чистку выполняет только :meth:`purge`.
+        """
+        border = self._now(now) - await self.retention()
+        value = await self._fetchval("прочитать текст инцидента", GET_SQL, event_id, border)
         return None if value is None else str(value)
 
 

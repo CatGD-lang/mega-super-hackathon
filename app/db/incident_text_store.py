@@ -75,8 +75,11 @@ class IncidentTextFacet(Protocol):
     """Узкий фасет ``incident_texts``, одинаковый для SQLite и PostgreSQL.
 
     Никаких драйверных строк и исключений: только текст по ``event_id``.
-    ``save`` идемпотентен по ``event_id`` (upsert), просроченное чистится
-    перед каждым обращением, поэтому отдельный cron не обязателен.
+    ``save`` идемпотентен по ``event_id`` (upsert) и не удаляет чужие строки.
+    ``get`` отдаёт только живые тексты: SQLite-эталон чистит просроченное перед
+    обращением (унаследованная семантика), PG фильтрует по TTL по ``created_at``
+    без удаления, поэтому у PG ``purge`` — отдельная явная операция (её должна
+    вызывать оркестрация, а не ``save``/``get``).
     """
 
     async def save(self, event_id: int, chat_id: int, text: str, *, now: int | None = None) -> bool:
@@ -84,7 +87,7 @@ class IncidentTextFacet(Protocol):
         ...
 
     async def get(self, event_id: int, *, now: int | None = None) -> str | None:
-        """Текст события, если он ещё жив; просроченный сначала удаляется."""
+        """Текст события, если он ещё жив; просроченный не отдаётся."""
         ...
 
     async def purge(self, *, now: int | None = None) -> int:
@@ -149,8 +152,15 @@ async def store_incident_text(
         return False
     try:
         return await store.save(event_id, chat_id, text, now=now)
-    except Exception:  # noqa: BLE001 - сбой текста не должен срывать наказание
-        logger.exception("не удалось сохранить текст инцидента %s", event_id)
+    except Exception as exc:  # noqa: BLE001 - сбой текста не должен срывать наказание
+        # Логируем только класс ошибки и ID: str(exc) и драйверный DETAIL могут
+        # содержать сам текст сообщения, поэтому ни exc_info, ни сообщение в лог
+        # не попадают.
+        logger.error(
+            "не удалось сохранить текст инцидента %s: %s",
+            event_id,
+            type(exc).__name__,
+        )
         return False
 
 
