@@ -30,6 +30,9 @@ ENV_DSN = "SHIELD_PG_DSN"
 DEFAULT_MIN_SIZE = 1
 DEFAULT_MAX_SIZE = 10
 DEFAULT_COMMAND_TIMEOUT = 30.0
+#: Сколько ждать установления соединения (asyncpg по умолчанию тоже 60 с,
+#: но явный параметр нужен тестам/скриптам на медленном стенде).
+DEFAULT_CONNECT_TIMEOUT = 60.0
 #: Видно в ``pg_stat_activity`` — по нему легко отличить бота от psql.
 DEFAULT_APPLICATION_NAME = "shield"
 
@@ -59,12 +62,15 @@ async def open_pool(
     min_size: int = DEFAULT_MIN_SIZE,
     max_size: int = DEFAULT_MAX_SIZE,
     command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
+    timeout: float = DEFAULT_CONNECT_TIMEOUT,
     server_settings: dict[str, str] | None = None,
 ) -> asyncpg.Pool:
     """Создать пул и убедиться, что сервер отвечает на ``SELECT 1``.
 
-    Если проверка не прошла, пул закрывается и исключение уходит наверх —
-    «полуоткрытых» пулов в приложении не остаётся.
+    ``timeout`` ограничивает установление соединения: на медленном диске/стенде
+    дефолт asyncpg (60 с) иногда мал, а на перегруженном сервере — наоборот,
+    хочется падать раньше. Если проверка не прошла, пул закрывается и исключение
+    уходит наверх — «полуоткрытых» пулов в приложении не остаётся.
     """
     settings = {"application_name": DEFAULT_APPLICATION_NAME}
     if server_settings:
@@ -74,6 +80,7 @@ async def open_pool(
         min_size=min_size,
         max_size=max_size,
         command_timeout=command_timeout,
+        timeout=timeout,
         server_settings=settings,
     )
     try:
@@ -99,6 +106,7 @@ async def ping(pool: Any) -> bool:
 __all__ = [
     "DEFAULT_APPLICATION_NAME",
     "DEFAULT_COMMAND_TIMEOUT",
+    "DEFAULT_CONNECT_TIMEOUT",
     "DEFAULT_MAX_SIZE",
     "DEFAULT_MIN_SIZE",
     "ENV_DSN",
