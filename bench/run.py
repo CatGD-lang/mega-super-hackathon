@@ -268,6 +268,8 @@ def _config_for_args(args: argparse.Namespace) -> SyntheticConfig:
     params = dict(_PROFILES[args.profile])
     if args.rows is not None:
         params["chats"] = int(args.rows)
+    params["incident_texts"] = bool(args.incident_texts)
+    params["incident_texts_days"] = max(0, int(args.incident_texts_days))
     return SyntheticConfig(**params)
 
 
@@ -289,6 +291,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--iters", type=int, default=None, help="Число замеров на функцию")
     parser.add_argument("--warmup", type=int, default=3, help="Прогревочные прогоны")
     parser.add_argument("--batch", type=int, default=1000, help="Размер батча вставки")
+    parser.add_argument(
+        "--incident-texts",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Заполнять incident_texts текстами флаговых событий (PG-режим)",
+    )
+    parser.add_argument(
+        "--incident-texts-days",
+        type=int,
+        default=30,
+        help="Глубина хранения текстов, дней (0 — весь диапазон профиля)",
+    )
     parser.add_argument(
         "--assert-sla",
         action="store_true",

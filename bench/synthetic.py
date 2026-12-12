@@ -99,6 +99,36 @@ _REASONS: Final[tuple[str, ...]] = (
     "нарушение правил чата",
 )
 
+# Тексты флаговых инцидентов для ``incident_texts`` (портал показывает их в /errors).
+# Выбираются детерминированно от (chat_id, message_id), без обращений к RNG,
+# чтобы генерация оставалась воспроизводимой и распределение вердиктов не менялось.
+_INCIDENT_TEXTS: Final[tuple[str, ...]] = (
+    "Срочно! Заходи в наш канал — розыгрыш 5000 ₽ прямо сейчас, только сегодня!",
+    "Работа из дома, 2–3 часа в день, от 80 000 ₽. Пиши в личку, места ограничены.",
+    "Друзья, кто ещё не подписался? Переходи по ссылке и забери бонус к депозиту.",
+    "Ты совсем не умеешь общаться, закрывай рот и не позорься.",
+    "Скидка 90% только по этой ссылке: https://example.invalid/promo?ref=shield",
+    "Все уже в новом чате, старая группа мертва — переходим по ссылке.",
+    "Куплю/продам аккаунты, крипту, данные карт. Гарант, отзывы, всё анонимно.",
+    "Помогите, у меня проблема со здоровьем, подскажите, что принимать...",
+    "Подписывайтесь на канал, там каждый день бесплатные сигналы и инсайды.",
+    "Всем привет! Это не спам, просто посмотрите ссылку, реально работает.",
+    "Заблокируйте этого пользователя, он уже третий день рекламирует казино.",
+    "Если не переведёшь 3000 ₽, выложу твою переписку в общий чат.",
+)
+
+
+def _incident_text(chat_id: int, message_id: int) -> str:
+    """Детерминированный текст инцидента для пары ``(chat_id, message_id)``."""
+    return _INCIDENT_TEXTS[(abs(chat_id) + message_id * 31) % len(_INCIDENT_TEXTS)]
+
+
+def _incident_text_window(cfg: SyntheticConfig) -> int:
+    """Глубина хранения текстов в секундах (не больше окна ``days``)."""
+    days = cfg.incident_texts_days or cfg.days
+    return min(cfg.days, max(0, days)) * 86400
+
+
 # Запасной справочник, если rules.json недоступен (тесты, урезанный образ).
 _FALLBACK_RULES: Final[tuple[tuple[str, str], ...]] = (
     ("recr_invite_link", "RECRUITMENT"),
@@ -230,6 +260,12 @@ class SyntheticConfig:
     # Момент «сейчас» (unix-секунды). ``None`` — зафиксировать текущее время
     # один раз за прогон, чтобы все события легли в окно ``days``.
     now: int | None = None
+    # Заполнять ли ``incident_texts`` текстами флаговых инцидентов (PG-режим).
+    incident_texts: bool = True
+    # Глубина хранения текстов (дни). Совпадает с ретеншеном ``/case`` (30 дней);
+    # ``0`` — весь сгенерированный диапазон ``days``. Тексты пишутся только для
+    # событий review/block в этом окне — таблица не раздувается.
+    incident_texts_days: int = 30
 
     def __post_init__(self) -> None:
         if self.chats < 1:
@@ -240,6 +276,8 @@ class SyntheticConfig:
             raise ValueError("users_per_chat должен быть >= 1")
         if self.days < 1:
             raise ValueError("days должен быть >= 1")
+        if self.incident_texts_days < 0:
+            raise ValueError("incident_texts_days должен быть >= 0")
 
 
 @dataclass(slots=True)
@@ -360,6 +398,11 @@ def _event_row(
         "rule_id": rule_id,
         "created_at": created_at,
     }
+    # Тексты пишем только для флаговых событий и только в окне хранения:
+    # ровно то, что увидел бы портал через LEFT JOIN incident_texts.
+    if cfg.incident_texts and verdict in ("review", "block"):
+        if created_at >= end_ts - _incident_text_window(cfg):
+            row["incident_text"] = _incident_text(chat_id, row["message_id"])
     return row, outcome
 
 
@@ -568,6 +611,16 @@ def data_profile(cfg: SyntheticConfig) -> dict[str, Any]:
     approx_immunities = cfg.chats
     approx_staff = cfg.chats * 2
     approx_rules = cfg.chats // 2
+    # Тексты: флаговые события (review/block/delete), только в окне хранения.
+    flagged_weight = (
+        OUTCOME_WEIGHTS["review"] + OUTCOME_WEIGHTS["block"] + OUTCOME_WEIGHTS["delete"]
+    )
+    window_days = min(cfg.days, cfg.incident_texts_days or cfg.days)
+    approx_incident_texts = (
+        int(total_events * flagged_weight / total_weight * window_days / cfg.days)
+        if cfg.incident_texts
+        else 0
+    )
     return {
         "chats": cfg.chats,
         "events_per_chat": cfg.events_per_chat,
@@ -578,6 +631,8 @@ def data_profile(cfg: SyntheticConfig) -> dict[str, Any]:
         "users_total": total_users,
         "verdict_weights": dict(OUTCOME_WEIGHTS),
         "expected_outcomes": expected,
+        "incident_texts": cfg.incident_texts,
+        "incident_texts_days": window_days,
         "approx_rows": {
             "chats": cfg.chats,
             "seen_users": total_users,
@@ -587,6 +642,7 @@ def data_profile(cfg: SyntheticConfig) -> dict[str, Any]:
             "immunities": approx_immunities,
             "staff": approx_staff,
             "chat_rules": approx_rules,
+            "incident_texts": approx_incident_texts,
         },
         "approx_total_rows": (
             cfg.chats
@@ -597,6 +653,7 @@ def data_profile(cfg: SyntheticConfig) -> dict[str, Any]:
             + approx_immunities
             + approx_staff
             + approx_rules
+            + approx_incident_texts
         ),
     }
 
@@ -725,6 +782,57 @@ def _pg_rows(table: str, rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     return out
 
 
+# Тексты инцидентов ищем JOIN-ом по (chat_id, message_id): ``events.id`` — identity,
+# заранее неизвестен, а пара в сгенерированном наборе уникальна.
+_INCIDENT_TEXTS_INSERT: Final = """
+INSERT INTO incident_texts (event_id, chat_id, text, created_at)
+SELECT e.id, e.chat_id, v.text, e.created_at
+FROM unnest($1::bigint[], $2::bigint[], $3::text[]) AS v(chat_id, message_id, text)
+JOIN events e ON e.chat_id = v.chat_id AND e.message_id = v.message_id
+ON CONFLICT (event_id) DO NOTHING
+"""
+
+
+def _event_texts(
+    rows: list[dict[str, Any]],
+) -> tuple[list[int], list[int], list[str]]:
+    """Разложить тексты пачки событий в три параллельных массива для ``unnest``."""
+    chat_ids: list[int] = []
+    message_ids: list[int] = []
+    texts: list[str] = []
+    for row in rows:
+        text = row.get("incident_text")
+        if text:
+            chat_ids.append(int(row["chat_id"]))
+            message_ids.append(int(row["message_id"]))
+            texts.append(str(text))
+    return chat_ids, message_ids, texts
+
+
+def _rowcount(status: Any) -> int | None:
+    """Число строк из статуса PG (``INSERT 0 42``); ``None`` — статус не разобрали."""
+    if not isinstance(status, str):
+        return None
+    try:
+        return int(status.rstrip().rsplit(" ", 1)[-1])
+    except ValueError:
+        return None
+
+
+async def insert_incident_texts(conn: Any, rows: list[dict[str, Any]]) -> int:
+    """Записать тексты пачки событий в ``incident_texts`` одним запросом.
+
+    Возвращает фактически вставленное число строк (под ``ON CONFLICT DO NOTHING``
+    повторная генерация не двоит тексты).
+    """
+    chat_ids, message_ids, texts = _event_texts(rows)
+    if not texts:
+        return 0
+    status = await conn.execute(_INCIDENT_TEXTS_INSERT, chat_ids, message_ids, texts)
+    count = _rowcount(status)
+    return len(texts) if count is None else count
+
+
 async def populate_pg(
     conn: Any,
     cfg: SyntheticConfig,
@@ -738,10 +846,15 @@ async def populate_pg(
     передаём строкой с явным кастом ``::jsonb``; булевы — настоящими bool.
     ``COPY`` быстрее, но ``executemany`` проще и достаточно для профилей
     smoke/small; для ``full`` см. README.
+
+    После каждой пачки ``events`` пишем тексты флаговых событий в
+    ``incident_texts`` (``cfg.incident_texts``), чтобы портал/бенч не получал
+    пустые ``text`` из-за незаполненной таблицы.
     """
     result = PopulateResult()
     started = time.perf_counter()
     totals: dict[str, int] = {table: 0 for table in _PG_COLUMNS}
+    totals["incident_texts"] = 0
     verdicts: dict[str, int] = {}
 
     for table, _columns, rows in generate_rows(cfg, batch=batch):
@@ -761,6 +874,10 @@ async def populate_pg(
             for row in rows:
                 verdict = row["verdict"]
                 verdicts[verdict] = verdicts.get(verdict, 0) + 1
+            # Тексты инцидентов — сразу после пачки событий, чтобы JOIN нашёл их id.
+            totals["incident_texts"] += await insert_incident_texts(conn, rows)
+            if progress is not None:
+                progress("incident_texts", totals["incident_texts"])
         if progress is not None:
             progress(table, totals[table])
 
@@ -776,6 +893,7 @@ __all__ = [
     "SyntheticConfig",
     "data_profile",
     "generate_rows",
+    "insert_incident_texts",
     "load_rule_catalog",
     "populate_pg",
     "populate_sqlite",
