@@ -171,6 +171,8 @@ class ModerationService:
                 author_name=request.author_name,
                 author_username=request.username,
                 normalized=normalized,
+                # Чат нужен LLM-эскалации: кеш, бюджет и метрики по чату.
+                chat_id=chat.chat_id,
             )
         )
         # Ядро не смогло отработать (таймаут): решение неизвестно.
@@ -284,7 +286,7 @@ class ModerationService:
         Нужен для команды ``/check``: админ видит, как сработают правила
         с порогами именно этого чата, но сообщение никуда не уходит.
         """
-        verdict = await self.manager.analyze(AnalysisContext(text=text))
+        verdict = await self.manager.analyze(AnalysisContext(text=text, chat_id=chat.chat_id))
         chat_findings = await self._chat_findings(chat.chat_id, text, normalize_text(text))
         result = aggregate(
             (*verdict.findings, *chat_findings),
