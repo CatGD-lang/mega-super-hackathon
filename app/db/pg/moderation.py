@@ -52,6 +52,7 @@ from app.db.event_provenance import DeleteTarget, positive_bot_id
 from app.db.pg.bot_queue import PgBotQueueStore
 from app.db.pg.staff import PgStaffStore
 from app.db.schema import CHAT_FILTERS_CRUD, IMMUNITIES_CRUD, PG, Crud, quote
+from app.services import counters
 
 #: Колонки строк «как в SQLite» (row-конвенция контракта: те же имена, что у
 #: ``SELECT *`` в SQLite-эталоне, поэтому один ``from_row`` читает оба бэкенда).
@@ -478,7 +479,7 @@ class EventFacet(_Facet):
                                    findings, action, rule_id, org_id, created_at)
                 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8,
                         (SELECT org_id FROM chats WHERE chat_id = $1), $9)
-                RETURNING id
+                RETURNING id, org_id
             """
             params: tuple[Any, ...] = (
                 chat_id,
@@ -497,7 +498,7 @@ class EventFacet(_Facet):
                                    findings, action, rule_id, bot_id, org_id, created_at)
                 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9,
                         (SELECT org_id FROM chats WHERE chat_id = $1), $10)
-                RETURNING id
+                RETURNING id, org_id
             """
             params = (
                 chat_id,
@@ -511,10 +512,14 @@ class EventFacet(_Facet):
                 int(bot_id),
                 timestamp,
             )
-        async with self._store.connection() as conn:
-            event_id = await conn.fetchval(query, *params)
-        assert event_id is not None
-        return int(event_id)
+        # На соединении атомарной жалобы это savepoint, а не отдельный коммит.
+        async with self._store.connection() as conn, conn.transaction():
+            event = await conn.fetchrow(query, *params)
+            assert event is not None
+            delta = counters.delta_for_event(verdict, action)
+            delta.last_event_at = timestamp
+            await counters.bump(conn, chat_id, delta, org_id=event["org_id"], now=timestamp)
+            return int(event["id"])
 
     async def delete_target(
         self, *, created_at: int, event_id: int, org_id: int

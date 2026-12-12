@@ -17,7 +17,9 @@ import pytest
 import pytest_asyncio
 
 from app.db.pg.migrate import MIGRATIONS_DIR, apply_schema, month_bounds, month_name
+from app.db.pg.moderation import PgStore
 from app.db.schema.versions import apply_registry, load_migrations
+from app.services.counters import read_counters
 from tests.pg_support import PG_DSN, available
 
 MIGRATION_VERSION = "001_event_bot_id"
@@ -112,6 +114,31 @@ async def isolated() -> AsyncIterator[Any]:
             await conn.execute(f"DROP SCHEMA IF EXISTS {quoted} CASCADE")
         finally:
             await conn.close()
+
+
+@requires_pg
+async def test_event_counters_on_partition_baseline_without_bot_id(isolated: Any) -> None:
+    conn = isolated
+    month = month_name(2026, 12)
+    start, end = month_bounds(2026, 12)
+    await conn.execute(
+        f"CREATE TABLE {month} PARTITION OF events FOR VALUES FROM ({start}) TO ({end})"
+    )
+    store = PgStore(conn)
+    await store.chats.get_or_create(1, now=start)
+    await conn.execute("UPDATE chats SET org_id = 42 WHERE chat_id = 1")
+    monthly_id = await store.events.add(1, verdict="block", now=start)
+    default_id = await store.events.add(1, verdict="review", now=start - 1)
+
+    rows = await conn.fetch("SELECT id, tableoid::regclass::text AS partition, org_id FROM events")
+    assert {row["id"]: (row["partition"], row["org_id"]) for row in rows} == {
+        monthly_id: (month, 42),
+        default_id: ("events_default", 42),
+    }
+    result = await read_counters(conn, 1)
+    assert result is not None
+    assert (result["org_id"], result["last_event_at"]) == (42, start)
+    assert (result["events_total"], result["blocks_total"], result["reviews_open"]) == (2, 1, 1)
 
 
 @requires_pg

@@ -34,6 +34,7 @@ import pytest_asyncio
 from app.db.contract.errors import Conflict, Unavailable, ValidationFailed
 from app.db.contract.protocol import Store
 from app.db.pg.moderation import PgStore, _limit, _translate
+from app.services import counters
 from tests import contract_suite
 from tests.pg_support import PG_DSN, PgRaw
 from tests.pg_support import available as pg_available
@@ -196,6 +197,56 @@ async def test_events_findings_roundtrip_keeps_json(store: PgStore) -> None:
     event = await store.events.get(event_id)
     assert event is not None
     assert event.findings == findings
+
+
+async def test_events_add_rolls_back_insert_and_counter_on_failure(
+    store: PgStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bump = counters.bump
+
+    async def bump_then_fail(*args: Any, **kwargs: Any) -> None:
+        await bump(*args, **kwargs)
+        raise RuntimeError("counter write failed")
+
+    monkeypatch.setattr(counters, "bump", bump_then_fail)
+    with pytest.raises(RuntimeError, match="counter write failed"):
+        await store.events.add(CHAT, verdict="block", now=NOW)
+
+    assert await store.events.recent(chat_id=CHAT) == []
+    assert await counters.read_counters(store.pool, CHAT) is None
+
+
+async def test_concurrent_events_add_same_chat_keeps_all_increments(store: PgStore) -> None:
+    cases = [
+        ("allow", "none"),
+        ("block", "warn+ban"),
+        ("review", "none"),
+        ("review", "manual:allow"),
+    ]
+    ids = await asyncio.gather(
+        *(
+            store.events.add(CHAT, verdict=verdict, action=action, now=NOW + i)
+            for i, (verdict, action) in enumerate(cases * 8)
+        )
+    )
+    # Запись задним числом не должна уменьшать last_event_at.
+    ids.append(await store.events.add(CHAT, verdict="allow", now=NOW - 1))
+
+    assert len(set(ids)) == 33
+    assert len(await store.events.recent(chat_id=CHAT)) == 33
+    assert await counters.read_counters(store.pool, CHAT) == {
+        "chat_id": CHAT,
+        "org_id": None,
+        "events_total": 33,
+        "blocks_total": 8,
+        "reviews_open": 8,
+        "warnings_active": 8,
+        "punishments_active": 8,
+        "members_seen": 0,
+        "staff_count": 0,
+        "last_event_at": NOW + 31,
+        "updated_at": NOW - 1,
+    }
 
 
 async def test_input_validation_matches_reference(store: PgStore) -> None:
