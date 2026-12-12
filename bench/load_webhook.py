@@ -44,8 +44,8 @@ import random
 import tempfile
 import time
 from collections import Counter
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -308,13 +308,35 @@ async def _drive(
 # ------------------------------------------------------------------ прогон --
 
 
+@contextmanager
+def _quiet_transport_logs(level: int = logging.ERROR) -> Iterator[None]:
+    """Заглушить транспортные логи на время прогона и вернуть прежний уровень.
+
+    ``run_bench`` — библиотечная функция (её зовут smoke-тесты), поэтому
+    уровень логгера нельзя оставлять изменённым после выхода: иначе соседние
+    тесты теряют INFO-записи ``app.transport.api`` из ``caplog``.
+    """
+    transport_logger = logging.getLogger("app.transport")
+    previous = transport_logger.level
+    transport_logger.setLevel(level)
+    try:
+        yield
+    finally:
+        transport_logger.setLevel(previous)
+
+
 async def run_bench(cfg: LoadConfig) -> dict[str, Any]:
     """Прогнать нагрузку по конфигу и вернуть JSON-совместимый отчёт."""
-    cfg = cfg.normalized()
     # api.py логирует каждый апдейт на INFO, а переполнение очереди — WARNING на
     # каждый отказ: при тысячах 503 это мегабайты вывода. Бенч сам считает
-    # отказы, поэтому транспортные логи глушим до ERROR.
-    logging.getLogger("app.transport").setLevel(logging.ERROR)
+    # отказы, поэтому транспортные логи глушим до ERROR только на время прогона.
+    with _quiet_transport_logs():
+        return await _run_bench(cfg)
+
+
+async def _run_bench(cfg: LoadConfig) -> dict[str, Any]:
+    """Тело прогона; транспортные логи уже заглушены ``run_bench``."""
+    cfg = cfg.normalized()
 
     rng = random.Random(cfg.seed)
     plan = _plan_ids(cfg.updates, cfg.dup_ratio, rng)
