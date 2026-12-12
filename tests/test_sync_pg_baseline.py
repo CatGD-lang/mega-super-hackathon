@@ -72,6 +72,22 @@ async def _login(client: httpx.AsyncClient, telegram_id: int) -> None:
     result.raise_for_status()
 
 
+def _moderation_dispatcher(settings, store, texts, recorder) -> Dispatcher:
+    dispatcher = Dispatcher()
+    dispatcher.update.outer_middleware(
+        ContextMiddleware(
+            settings=settings,
+            store=store,
+            moderation=ModerationService(
+                create_manager(load_ruleset()), store, executor=recorder, incident_texts=texts
+            ),
+        )
+    )
+    dispatcher.message.outer_middleware(SeenUsersMiddleware())
+    dispatcher.include_router(moderation.build_router())
+    return dispatcher
+
+
 async def test_pg_bot_event_is_visible_only_to_its_org(
     isolated_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -91,21 +107,7 @@ async def test_pg_bot_event_is_visible_only_to_its_org(
         texts = PgIncidentTextStore(worker.pool)
         settings = Settings(bot_token=FAKE_TOKEN, allowed_chat_ids=(), database_path=sqlite_path)
         # Собираем только переведённый роутер: остальные PG пока не поддерживают.
-        dispatcher = Dispatcher()
-        dispatcher.update.outer_middleware(
-            ContextMiddleware(
-                settings=settings,
-                store=worker.store,
-                moderation=ModerationService(
-                    create_manager(load_ruleset()),
-                    worker.store,
-                    executor=recorder,
-                    incident_texts=texts,
-                ),
-            )
-        )
-        dispatcher.message.outer_middleware(SeenUsersMiddleware())
-        dispatcher.include_router(moderation.build_router())
+        dispatcher = _moderation_dispatcher(settings, worker.store, texts, recorder)
 
         app = create_app(sqlite_path, backend="pg", pg_dsn=isolated_dsn, secure_cookies=False)
         async with app.router.lifespan_context(app):
@@ -173,9 +175,9 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
     monkeypatch.setenv("SHIELD_PG_POOL", "2")
     monkeypatch.setenv("SHIELD_CSRF", "0")
     sqlite_path = tmp_path / "must-not-exist.db"
-    bot_id = 987654
-    origin = SimpleNamespace(id=bot_id, delete_message=AsyncMock(return_value=confirmed))
-    other = SimpleNamespace(id=bot_id + 1, delete_message=AsyncMock())
+    bot = Bot(token=FAKE_TOKEN)
+    origin = SimpleNamespace(id=bot.id, delete_message=AsyncMock(return_value=confirmed))
+    other = SimpleNamespace(id=bot.id + 1, delete_message=AsyncMock())
     worker = await open_pg_bundle(isolated_dsn, pool_size=2)
     try:
         await worker.store.chats.get_or_create(CHAT_ID, title="Тестовый чат")
@@ -183,11 +185,12 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
             await worker.portal.register_account(owner, PASSWORD)
             await worker.portal.create_org(owner, name=f"Организация {owner}")
         await worker.portal.link_chat(CHAT_ID, OWNER)
-        event_id = await worker.store.events.add(
-            CHAT_ID, message_id=73, verdict="review", bot_id=bot_id
+        settings = Settings(bot_token=FAKE_TOKEN, allowed_chat_ids=(), database_path=sqlite_path)
+        dispatcher = _moderation_dispatcher(
+            settings, worker.store, PgIncidentTextStore(worker.pool), RecordingExecutor()
         )
-        event = await worker.store.events.get(event_id)
-        assert event is not None
+        await dispatcher.feed_update(bot, _make_update(REVIEW_TEXT, message_id=73))
+        (event,) = await worker.store.events.recent(chat_id=CHAT_ID)
         org_id = await worker.pool.fetchval("SELECT org_id FROM chats WHERE chat_id = $1", CHAT_ID)
         foreign_org = await worker.pool.fetchval(
             "SELECT id FROM portal_orgs WHERE owner_telegram_id = $1", FOREIGN_OWNER
@@ -214,7 +217,7 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
                     CHAT_ID,
                     message_id=74,
                     verdict="review",
-                    bot_id=bot_id,
+                    bot_id=bot.id,
                     action="notify_admins+send_help",
                     now=event.created_at,
                 )
@@ -257,4 +260,5 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
                 assert foreign.status_code == 404
     finally:
         await worker.close()
+        await bot.session.close()
     assert not sqlite_path.exists()
