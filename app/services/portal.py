@@ -118,6 +118,13 @@ PRESETS: dict[str, dict[str, Any]] = {
 
 PRESET_ORDER = ("owner", "admin", "analyst", "viewer")
 
+# Момент включения права moderate (unix, UTC): 2026-12-12 21:51:36 +02:00
+# (запас 5 минут на деплой). Инвайт, выписанный раньше, выбирал роль, в которой
+# этого права ещё не было: погашение молча выдало бы новое право, поэтому старые
+# коды на роли с moderate отклоняются и перевыпускаются модератором. TTL инвайта
+# — 7 суток, так что окно ограничено; новые колонки/DDL не нужны.
+MODERATE_INVITE_EPOCH = 1_797_104_796
+
 
 class PortalError(Exception):
     """Ошибка бизнес-правила с машинным кодом для API/бота."""
@@ -466,6 +473,10 @@ async def create_role(
     allowed = [p for p in dict.fromkeys(perms) if p in ALL_PERMS]
     if not allowed:
         raise PortalError("bad_role", "роль без прав")
+    # Эскалация: ``settings`` сам по себе не даёт создать роль с правом
+    # исполнения действий — moderate выдаёт только тот, у кого оно есть.
+    if PERM_MODERATE in allowed:
+        await ensure_moderate_permission(conn, org_id, telegram_id)
     async with conn.execute(
         "SELECT 1 FROM portal_roles WHERE org_id = ? AND key = ?", (org_id, clean_key)
     ) as cur:
@@ -548,6 +559,15 @@ async def create_invite_code(
     perms = await role_permissions(conn, org_id, role_key)
     if not perms:
         raise PortalError("role_missing", "роль не найдена")
+    # Приглашение не выдаёт право, которого нет у приглашающего: одного
+    # ``codes`` мало, чтобы позвать в admin/owner или роль с moderate.
+    if PERM_MODERATE in perms:
+        await ensure_moderate_permission(conn, org_id, telegram_id)
+    # Скрытая эскалация: роль владельца выдаёт только владелец организации.
+    if role_key == "owner":
+        org = await get_org(conn, org_id)
+        if org is None or org["owner_telegram_id"] != int(telegram_id):
+            raise PortalError("forbidden", "приглашение с ролью владельца выдаёт владелец")
     return await _insert_code(conn, org_id, "invite", role_key, None, ttl, now)
 
 
@@ -575,6 +595,15 @@ async def redeem_code(
 
     role_key = str(row["role_key"])
     org_id = int(row["org_id"])
+    # Уже выписанные приглашения не переинтерпретируем: роль admin/owner теперь
+    # содержит moderate, которого при выдаче старого кода ещё не было. Такой
+    # код отклоняется (не гасится) и перевыпускается модератором.
+    if (
+        row["kind"] == "invite"
+        and int(row["created_at"]) < MODERATE_INVITE_EPOCH
+        and PERM_MODERATE in await role_permissions(conn, org_id, role_key)
+    ):
+        raise PortalError("code_reissue", "код выдан до включения права moderate — перевыпустите")
     # Погашение атомарное: проверка «не использован» и запись — один UPDATE.
     # Раньше два запроса подряд могли оба пройти проверку, и код срабатывал
     # дважды (или падал IntegrityError при одновременном вводе).

@@ -38,7 +38,9 @@ from app.services.portal import (
     CONNECT_CODE_TTL,
     INVITE_CODE_TTL,
     MAX_ORGS_PER_OWNER,
+    MODERATE_INVITE_EPOCH,
     PERM_CODES,
+    PERM_MODERATE,
     PERM_SETTINGS,
     PRESET_ORDER,
     PRESETS,
@@ -315,6 +317,9 @@ class PgPortalStore:
                 raise PortalError("role_exists", "ключ совпадает с готовой ролью")
             if not allowed:
                 raise PortalError("bad_role", "роль без прав")
+            # Эскалация: одних ``settings`` мало для роли с moderate.
+            if PERM_MODERATE in allowed and PERM_MODERATE not in have:
+                raise PortalError("forbidden", "недостаточно прав")
             inserted = await conn.fetchval(
                 "INSERT INTO portal_roles(org_id, key, name, perms, created_at) "
                 "VALUES ($1, $2, $3, $4, $5) "
@@ -362,8 +367,19 @@ class PgPortalStore:
             have = await self._member_permissions(conn, org_id, telegram_id)
             if PERM_CODES not in have:
                 raise PortalError("forbidden", "недостаточно прав")
-            if not await self._role_permissions(conn, org_id, role_key):
+            perms = await self._role_permissions(conn, org_id, role_key)
+            if not perms:
                 raise PortalError("role_missing", "роль не найдена")
+            # Приглашение не выдаёт право, которого нет у приглашающего.
+            if PERM_MODERATE in perms and PERM_MODERATE not in have:
+                raise PortalError("forbidden", "недостаточно прав")
+            # Роль владельца выдаёт только владелец организации.
+            if role_key == "owner":
+                owner = await conn.fetchval(
+                    "SELECT owner_telegram_id FROM portal_orgs WHERE id = $1", org_id
+                )
+                if owner is None or int(owner) != int(telegram_id):
+                    raise PortalError("forbidden", "приглашение с ролью владельца выдаёт владелец")
             return await self._insert_code(conn, org_id, "invite", role_key, None, ttl, now)
 
     async def redeem_code(
@@ -379,7 +395,7 @@ class PgPortalStore:
                 "UPDATE portal_codes SET used_at = $2 "
                 "WHERE code = $1 AND used_at IS NULL AND expires_at > $2 "
                 "AND (kind <> 'connect' OR telegram_id IS NULL OR telegram_id = $3) "
-                "RETURNING org_id, role_key",
+                "RETURNING org_id, role_key, kind, created_at",
                 code_value,
                 timestamp,
                 telegram_id,
@@ -392,6 +408,14 @@ class PgPortalStore:
                 raise self._redeem_error(fresh, timestamp)
             org_id = int(row["org_id"])
             role_key = str(row["role_key"])
+            # Старые инвайты не переинтерпретируем: роль admin/owner теперь
+            # содержит moderate, которого при выдаче кода ещё не было. Транзакция
+            # откатит used_at, код останется негашёным для перевыпуска.
+            if row["kind"] == "invite" and int(row["created_at"]) < MODERATE_INVITE_EPOCH:
+                if PERM_MODERATE in await self._role_permissions(conn, org_id, role_key):
+                    raise PortalError(
+                        "code_reissue", "код выдан до включения права moderate — перевыпустите"
+                    )
             await conn.execute(
                 "INSERT INTO portal_members(org_id, telegram_id, role_key, created_at) "
                 "VALUES ($1, $2, $3, $4) "
