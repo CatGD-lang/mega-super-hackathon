@@ -39,6 +39,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import random
 import tempfile
 import time
@@ -52,7 +53,7 @@ from typing import Any, Final
 import httpx
 
 from app.transport.api import SECRET_HEADER, create_transport_app
-from app.transport.dedup import DedupStore, MemoryDedup, SqlDedup
+from app.transport.dedup import DedupStore, MemoryDedup, PgDedup, SqlDedup
 from app.transport.shards import ShardRouter
 from app.transport.webhook import UpdateEnvelope, WebhookReceiver
 from bench.run import _percentile
@@ -64,7 +65,7 @@ DEFAULT_BOT_ID: Final[int] = 4242
 #: Секрет webhook: с ним проверяется тот же путь, что в проде.
 DEFAULT_SECRET: Final[str] = "bench-secret-token"
 #: Бэкенды дедупликации, поддерживаемые бенчем.
-DEDUP_MODES: Final[tuple[str, ...]] = ("memory", "sqlite")
+DEDUP_MODES: Final[tuple[str, ...]] = ("memory", "sqlite", "pg")
 
 #: Сколько ждать, пока воркеры шардов доберут очередь после прогона, с.
 DEFAULT_DRAIN_TIMEOUT: Final[float] = 30.0
@@ -203,15 +204,34 @@ _SCHEMA_SQLITE: Final[str] = (
 
 
 @asynccontextmanager
-async def _dedup_backend(mode: str, tmpdir: str) -> AsyncIterator[DedupStore]:
+async def _dedup_backend(
+    mode: str, tmpdir: str, bot_id: int = DEFAULT_BOT_ID
+) -> AsyncIterator[DedupStore]:
     """Открыть бэкенд дедупликации на время прогона.
 
     ``memory`` — ``MemoryDedup`` (как в одном процессе ingress), ``sqlite`` —
     ``SqlDedup`` на временной БД без WAL: каждый апдейт = DELETE + INSERT +
-    COMMIT, то есть честный fsync-путь SQLite.
+    COMMIT, то есть честный fsync-путь SQLite. ``pg`` — ``PgDedup`` на пуле
+    asyncpg (DSN из ``SHIELD_PG_DSN``): один round-trip и один commit на апдейт
+    без промежуточного DELETE, как в продовом ingress.
     """
     if mode == "memory":
         yield MemoryDedup()
+        return
+
+    if mode == "pg":
+        dsn = (os.environ.get("SHIELD_PG_DSN") or "").strip()
+        if not dsn:
+            raise RuntimeError("--dedup pg требует SHIELD_PG_DSN (см. PG-ENV.md)")
+        from app.db.pg.pool import open_pool
+
+        pool = await open_pool(dsn, min_size=1, max_size=8)
+        try:
+            yield PgDedup(pool)
+        finally:
+            # Только свои отметки: TRUNCATE на этом стенде занимает минуты.
+            await pool.execute("DELETE FROM update_dedup WHERE bot_id = $1", bot_id)
+            await pool.close()
         return
 
     import aiosqlite
@@ -306,7 +326,7 @@ async def run_bench(cfg: LoadConfig) -> dict[str, Any]:
     headers = {SECRET_HEADER: cfg.secret}
 
     with tempfile.TemporaryDirectory(prefix="shield-bench-") as tmpdir:
-        async with _dedup_backend(cfg.dedup, tmpdir) as dedup:
+        async with _dedup_backend(cfg.dedup, tmpdir, cfg.bot_id) as dedup:
             receiver = WebhookReceiver(router, dedup, secret=cfg.secret)
             app = create_transport_app(receiver)
             await router.start(handler, workers_per_shard=cfg.workers_per_shard)

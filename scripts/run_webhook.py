@@ -24,6 +24,7 @@ import asyncio
 import logging
 import os
 import sys
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ if str(ROOT) not in sys.path:
 
 from app.observability.logging import configure_logging  # noqa: E402
 from app.transport.api import create_transport_app  # noqa: E402
-from app.transport.dedup import MemoryDedup  # noqa: E402
+from app.transport.dedup import DedupStore, MemoryDedup, PgDedup  # noqa: E402
 from app.transport.shards import ShardRouter  # noqa: E402
 from app.transport.webhook import (  # noqa: E402
     UNAUTHORIZED,
@@ -50,6 +51,14 @@ logger = logging.getLogger(__name__)
 ENV_SECRETS = "SHIELD_WEBHOOK_SECRETS"
 # Переменная окружения со списком ``bot_id:token`` (алиас ``--tokens``).
 ENV_TOKENS = "SHIELD_BOT_TOKENS"
+# Единственный переключатель бэкенда хранилища (как в ``app/db/factory.py``):
+# ``SHIELD_STORE=pg`` -> дедуп в PostgreSQL, иначе — память процесса.
+ENV_STORE = "SHIELD_STORE"
+# DSN PostgreSQL — тот же, что у остального data-слоя.
+ENV_DSN = "SHIELD_PG_DSN"
+# Бэкенды дедупликации, которые умеет ingress-сервис.
+DEDUP_BACKENDS = ("memory", "pg")
+
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8091
@@ -231,14 +240,98 @@ async def handle_update(envelope: UpdateEnvelope) -> None:
     await asyncio.sleep(0)
 
 
+def dedup_backend(env: Mapping[str, str] | None = None) -> str:
+    """Какой дедуп строить: ``pg`` при ``SHIELD_STORE=pg``, иначе ``memory``.
+
+    Правило то же, что у data-слоя (``app/db/factory.py``): единственный
+    переключатель — ``SHIELD_STORE``, откат = снять переменную. Неизвестное
+    значение трактуем как ``memory``: молча ломать ingress из-за опечатки хуже,
+    чем остаться на памяти одного процесса.
+    """
+    source = os.environ if env is None else env
+    raw = (source.get(ENV_STORE) or "").strip().lower()
+    return "pg" if raw == "pg" else "memory"
+
+
+def pg_dsn(env: Mapping[str, str] | None = None) -> str:
+    """DSN для PG-дедупа; ``ValueError``, если он не задан (fail-fast на старте).
+
+    Пустой DSN при ``SHIELD_STORE=pg`` — ошибка конфигурации, а не повод тихо
+    уехать на память: иначе дедуп перестал бы работать общим между инстансами.
+    """
+    source = os.environ if env is None else env
+    dsn = (source.get(ENV_DSN) or "").strip()
+    if not dsn:
+        raise ValueError(f"{ENV_STORE}=pg требует {ENV_DSN}: PG-дедуп некуда подключить")
+    return dsn
+
+
+class DeferredDedup:
+    """``DedupStore``, который подключается к настоящему стору на старте сервиса.
+
+    Пул asyncpg живёт внутри работающего event loop, а приёмники
+    (``MultiBotReceiver``) собираются раньше — до ``create_transport_app``.
+    Поэтому до старта lifespan стор пуст, и обращение к нему — ``RuntimeError``:
+    принять апдейт без работающего дедупа нельзя, это ошибка сборки, а не
+    рабочий режим (fail-closed, как и проверка секрета).
+    """
+
+    def __init__(self) -> None:
+        self.store: DedupStore | None = None
+
+    def attach(self, store: DedupStore) -> None:
+        """Подключить реальный стор (вызывается в lifespan после ``open_pool``)."""
+        self.store = store
+
+    def detach(self) -> None:
+        """Отключить стор перед закрытием пула."""
+        self.store = None
+
+    async def check_and_mark(
+        self,
+        bot_id: int,
+        update_id: int,
+        *,
+        ttl: float,
+        now: float | None = None,
+    ) -> bool:
+        """Прокси к подключённому стору."""
+        return await self._require("check_and_mark").check_and_mark(
+            bot_id, update_id, ttl=ttl, now=now
+        )
+
+    async def unmark(self, bot_id: int, update_id: int) -> None:
+        """Прокси к подключённому стору."""
+        await self._require("unmark").unmark(bot_id, update_id)
+
+    def _require(self, action: str) -> DedupStore:
+        if self.store is None:
+            raise RuntimeError(
+                f"дедуп не подключён: {action} вызван до старта сервиса (PG-пул не открыт)"
+            )
+        return self.store
+
+
 def build_components(
-    bots: dict[int, str | None], *, shards: int, queue_size: int
+    bots: dict[int, str | None],
+    *,
+    shards: int,
+    queue_size: int,
+    dedup: DedupStore | None = None,
 ) -> tuple[ShardRouter, MultiBotReceiver]:
-    """Собрать роутер шардов и мультиботовый приёмник."""
+    """Собрать роутер шардов и мультиботовый приёмник.
+
+    ``dedup`` — один стор на всех ботов (PG: ключ уже содержит ``bot_id``,
+    поэтому общий стор корректен). Без него у каждого бота свой ``MemoryDedup``:
+    один процесс ingress, память не растёт (TTL час).
+    """
     router = ShardRouter(shards, queue_size=queue_size)
-    # Дедуп в памяти: один процесс ingress, память не растёт (TTL час).
     receivers = {
-        bot_id: WebhookReceiver(router, MemoryDedup(), secret=secret)
+        bot_id: WebhookReceiver(
+            router,
+            MemoryDedup() if dedup is None else dedup,
+            secret=secret,
+        )
         for bot_id, secret in bots.items()
     }
     return router, MultiBotReceiver(receivers)
@@ -252,23 +345,63 @@ def build_app(
     secure: bool,
     tokens: dict[int, str] | None = None,
     registry: AppRegistry | None = None,
+    dedup: str | None = None,
+    dsn: str | None = None,
 ) -> Any:
-    """Собрать ASGI-приложение с поднятием воркеров шардов в lifespan."""
-    router, receiver = build_components(bots, shards=shards, queue_size=queue_size)
+    """Собрать ASGI-приложение с поднятием воркеров шардов в lifespan.
+
+    ``dedup`` — бэкенд дедупликации (``memory``/``pg``); по умолчанию берётся из
+    ``SHIELD_STORE``. Для ``pg`` нужен ``dsn`` (или ``SHIELD_PG_DSN``): пул
+    ``open_pool`` открывается в lifespan на уже работающем event loop и
+    закрывается на остановке сервиса, вместе с ним снимается отметка в
+    ``DeferredDedup`` — висящих соединений не остаётся.
+    """
+    mode = (dedup or dedup_backend()).strip().lower()
+    if mode not in DEDUP_BACKENDS:
+        raise ValueError(f"dedup: ожидается одно из {DEDUP_BACKENDS}, получено {mode!r}")
+    pg_url = (dsn or "").strip()
+    if mode == "pg" and not pg_url:
+        pg_url = pg_dsn()
+
+    deferred: DeferredDedup | None = None
+    store: DedupStore | None = None
+    if mode == "pg":
+        # Пул открыть здесь нельзя: он привязывается к работающему event loop,
+        # а ``build_app`` вызывается до старта uvicorn.
+        deferred = DeferredDedup()
+        store = deferred
+
+    router, receiver = build_components(bots, shards=shards, queue_size=queue_size, dedup=store)
     apps = registry if registry is not None else AppRegistry(tokens=tokens)
     handler = make_handler(apps)
 
     @asynccontextmanager
     async def lifespan(_: Any) -> Any:
-        """Поднять воркеры шардов на старте и мягко остановить на выходе."""
+        """Поднять воркеры шардов (и PG-дедуп) на старте, мягко остановить на выходе."""
+        pool: Any = None
+        if deferred is not None:
+            # Тяжёлый asyncpg импортируем только в PG-режиме: memory-режим
+            # остаётся без зависимости от драйвера.
+            from app.db.pg.pool import open_pool
+
+            pool = await open_pool(pg_url)
+            deferred.attach(PgDedup(pool))
+            logger.info("дедуп webhook: PostgreSQL (пул asyncpg), TTL из receiver")
         await router.start(handler)
         try:
             yield
         finally:
             await router.stop()
             await apps.aclose()
+            if deferred is not None:
+                deferred.detach()
+            if pool is not None:
+                await pool.close()
 
-    return create_transport_app(receiver, secure=secure, lifespan=lifespan)
+    app = create_transport_app(receiver, secure=secure, lifespan=lifespan)
+    # Для ``--dry-run`` и логов: какой бэкенд дедупа реально выбран.
+    app.state.dedup_backend = mode
+    return app
 
 
 def _print_routes(app: Any) -> None:
@@ -326,6 +459,14 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"ошибка: {exc}", file=sys.stderr)  # noqa: T201 - CLI-вывод
         return 2
+    # Бэкенд дедупа: ``pg`` только вместе с DSN. Пустой DSN — ошибка старта, а не
+    # тихий откат на память (иначе дедуп перестал бы быть общим между инстансами).
+    dedup_mode = dedup_backend()
+    try:
+        dsn = pg_dsn() if dedup_mode == "pg" else ""
+    except ValueError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)  # noqa: T201 - CLI-вывод
+        return 2
 
     configure_logging(level="INFO", json=True)
     app = build_app(
@@ -334,6 +475,8 @@ def main(argv: list[str] | None = None) -> int:
         queue_size=args.queue_size,
         secure=args.secure,
         tokens=tokens,
+        dedup=dedup_mode,
+        dsn=dsn,
     )
 
     if args.dry_run:
@@ -342,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
             f"ботов: {len(bots)}, шардов: {args.shards}, очередь: {args.queue_size}, "
             f"токенов: {len(tokens) or 'из BOT_TOKEN'}"
         )
+        print(f"дедуп: {app.state.dedup_backend}")  # noqa: T201 - CLI-вывод
         return 0
 
     import uvicorn
