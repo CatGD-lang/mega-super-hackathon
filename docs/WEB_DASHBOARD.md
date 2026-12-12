@@ -29,7 +29,7 @@ live-данные, визуал — последним этапом.
 
 | Таблица | Назначение |
 |---|---|
-| `portal_accounts` | аккаунт: `telegram_id` (PK) + PBKDF2-хеш пароля |
+| `portal_accounts` | аккаунт: `telegram_id` (PK) + Argon2id-хеш пароля |
 | `portal_orgs` | организация: владелец `owner_telegram_id`, название |
 | `portal_members` | участие: `(org_id, telegram_id)` + `role_key` |
 | `portal_roles` | кастомные роли организации: `key`, `name`, `perms` (JSON) |
@@ -65,7 +65,9 @@ live-данные, визуал — последним этапом.
 
 - Идентичность — Telegram ID, без логина и почты. Пароль: минимум 8 символов,
   хотя бы одна буква и одна цифра; подтверждение почты не требуется.
-- Пароль хранится как `pbkdf2_sha256$<iters>$<salt>$<hash>` (stdlib).
+- Пароль хранится как Argon2id-хеш (`$argon2id$…`, `argon2-cffi`). Старые
+  PBKDF2-хеши (`pbkdf2_sha256$…`) продолжают проверяться и прозрачно
+  перехешируются в Argon2id при первом успешном входе.
 - Сессия — случайный токен в `portal_sessions`, cookie `portal_sid`
   (`httponly`, `samesite=lax`, 30 дней). Выход удаляет сессию.
 - Ошибки домена отдаются с машинным кодом (`weak_password`, `account_exists`,
