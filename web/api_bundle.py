@@ -311,6 +311,7 @@ def bundle_router(*, secure: bool | None = None) -> APIRouter:
     @router.get("/api/auth/me")
     async def me(request: Request, response: Response, bundle: Bundle) -> dict[str, Any]:
         """Кто я: организации, активная, роль и права (гость — ``authenticated=False``)."""
+        response.headers["Cache-Control"] = "no-store"
         session = await _session(bundle, request)
         if session is None:
             return {"authenticated": False, "telegram_id": None, "orgs": []}

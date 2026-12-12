@@ -224,6 +224,7 @@ def actions_router(*, queue: Any | None = None) -> APIRouter:
     @router.get("/{action_id}")
     async def action_status(
         request: Request,
+        response: Response,
         org_id: int = Path(gt=0, le=MAX_BIGINT),  # noqa: B008
         action_id: int = Path(gt=0, le=MAX_BIGINT),  # noqa: B008
         store: Any = Depends(_queue),  # noqa: B008
@@ -236,7 +237,12 @@ def actions_router(*, queue: Any | None = None) -> APIRouter:
         except Unavailable as exc:
             raise HTTPException(status_code=503, detail=UNAVAILABLE_DETAIL) from exc
         if action is None:
-            raise HTTPException(status_code=404, detail="действие не найдено")
+            raise HTTPException(
+                status_code=404,
+                detail="действие не найдено",
+                headers={"Cache-Control": "no-store"},
+            )
+        response.headers["Cache-Control"] = "no-store"
         return _status(action)
 
     return router

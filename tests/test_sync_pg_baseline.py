@@ -208,8 +208,9 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
                 transport=transport, base_url="http://testserver"
             ) as client:
                 await _login(client, OWNER)
-                profile = (await client.get("/api/auth/me")).raise_for_status().json()
-                assert profile["capabilities"]["delete_message"] is True
+                profile = (await client.get("/api/auth/me")).raise_for_status()
+                assert profile.headers["Cache-Control"] == "no-store"
+                assert profile.json()["capabilities"]["delete_message"] is True
                 prefix = f"/api/orgs/{org_id}/actions"
                 key = {"event_id": event.id, "event_created_at": event.created_at}
                 headers = {"X-CSRF-Token": client.cookies["portal_csrf"]}
@@ -242,7 +243,9 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
                 assert queued.status_code == 202, queued.text
                 action_id = queued.json()["action_id"]
                 status_url = f"{prefix}/{action_id}"
-                assert (await client.get(status_url)).json()["status"] == "queued"
+                pending = (await client.get(status_url)).raise_for_status()
+                assert pending.headers["Cache-Control"] == "no-store"
+                assert pending.json()["status"] == "queued"
                 assert not await SyncDeleteWorker(other, PgSyncDeleteStore(worker.pool)).run_once()
                 other.delete_message.assert_not_awaited()
                 restarted = await open_pg_bundle(isolated_dsn, pool_size=2)
@@ -269,7 +272,9 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
                 await client.get("/api/auth/me")
                 headers = {"X-CSRF-Token": client.cookies["portal_csrf"]}
                 foreign_prefix = f"/api/orgs/{foreign_org}/actions"
-                assert (await client.get(f"{foreign_prefix}/{action_id}")).status_code == 404
+                hidden = await client.get(f"{foreign_prefix}/{action_id}")
+                assert hidden.status_code == 404
+                assert hidden.headers["Cache-Control"] == "no-store"
                 foreign = await client.post(
                     f"{foreign_prefix}/delete-message", json=key, headers=headers
                 )
