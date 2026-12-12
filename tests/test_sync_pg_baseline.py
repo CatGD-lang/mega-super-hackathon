@@ -213,6 +213,16 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
                 prefix = f"/api/orgs/{org_id}/actions"
                 key = {"event_id": event.id, "event_created_at": event.created_at}
                 headers = {"X-CSRF-Token": client.cookies["portal_csrf"]}
+                blocked = await client.post(f"{prefix}/delete-message", json=key)
+                assert blocked.status_code == 403
+                legacy_id = await worker.store.events.add(
+                    CHAT_ID, message_id=72, verdict="review", now=event.created_at
+                )
+                legacy = await client.post(
+                    f"{prefix}/delete-message", json={**key, "event_id": legacy_id}, headers=headers
+                )
+                assert legacy.status_code == 409
+                assert legacy.json()["detail"] == {"code": "bot_unresolved"}
                 protected_id = await worker.store.events.add(
                     CHAT_ID,
                     message_id=74,
@@ -235,7 +245,13 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
                 assert (await client.get(status_url)).json()["status"] == "queued"
                 assert not await SyncDeleteWorker(other, PgSyncDeleteStore(worker.pool)).run_once()
                 other.delete_message.assert_not_awaited()
-                assert await SyncDeleteWorker(origin, PgSyncDeleteStore(worker.pool)).run_once()
+                restarted = await open_pg_bundle(isolated_dsn, pool_size=2)
+                try:
+                    assert await SyncDeleteWorker(
+                        origin, PgSyncDeleteStore(restarted.pool)
+                    ).run_once()
+                finally:
+                    await restarted.close()
                 origin.delete_message.assert_awaited_once_with(chat_id=CHAT_ID, message_id=73)
                 status = (await client.get(status_url)).raise_for_status().json()
                 if confirmed:
