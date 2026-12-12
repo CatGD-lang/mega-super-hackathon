@@ -17,11 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.db.backend import BACKENDS, ENV_STORE, parse_backend
 from app.db.contract.errors import Unavailable
 from app.db.contract.protocol import AnalyticsStore, PortalStore, Store
 
 DEFAULT_SQLITE_PATH = Path("data/bot.db")
-BACKENDS = ("sqlite", "pg")
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,10 +52,13 @@ class StoreBundle:
 
 
 def backend_from_env(env: Mapping[str, str] | None = None) -> str:
-    """``sqlite`` unless ``SHIELD_STORE=pg``. Unknown values fall back to sqlite."""
-    source = os.environ if env is None else env
-    raw = (source.get("SHIELD_STORE") or "sqlite").strip().lower()
-    return raw if raw in BACKENDS else "sqlite"
+    """Resolve the backend, rejecting unexpected non-empty values."""
+    return parse_backend(env)
+
+
+def resolve_backend(backend: str | None, env: Mapping[str, str] | None = None) -> str:
+    """Validate an explicit override or resolve the environment default."""
+    return parse_backend(env if backend is None else {ENV_STORE: backend})
 
 
 async def open_sqlite(
@@ -98,7 +101,7 @@ async def create_store(
 ) -> StoreBundle:
     """Build a bundle for ``backend`` (default: from ``SHIELD_STORE``)."""
     source = os.environ if env is None else env
-    chosen = (backend or backend_from_env(source)).strip().lower()
+    chosen = resolve_backend(backend, source)
     if chosen == "pg":
         dsn = pg_dsn or source.get("SHIELD_PG_DSN") or ""
         if not dsn:
@@ -127,4 +130,5 @@ __all__ = [
     "open_pg",
     "open_sqlite",
     "open_store",
+    "resolve_backend",
 ]

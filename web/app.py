@@ -33,7 +33,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from app.db.factory import backend_from_env, create_store
+from app.db.factory import create_store, resolve_backend
 from app.services import portal
 from web import db_api
 from web.runtime import LegacyProbe
@@ -176,7 +176,7 @@ def create_app(
     """
     resolved = Path(db_path) if db_path is not None else db_api.default_db_path()
     resolved = resolved.resolve()
-    chosen = (backend or backend_from_env()).strip().lower()
+    chosen = resolve_backend(bundle.backend if bundle is not None else backend)
     contract_mode = bundle is not None or chosen == "pg"
     secure = _flag_from_env("SHIELD_COOKIE_SECURE") if secure_cookies is None else secure_cookies
     app = FastAPI(

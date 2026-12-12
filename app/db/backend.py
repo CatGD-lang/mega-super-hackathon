@@ -84,6 +84,5 @@ def parse_backend(env: Mapping[str, str] | None = None) -> str:
         return value
     allowed = ", ".join(BACKENDS)
     raise ConfigError(
-        f"{ENV_STORE}={raw!r}: ожидается одно из {allowed} "
-        f"(пусто = {SQLITE}), получено {value!r}"
+        f"{ENV_STORE}={raw!r}: ожидается одно из {allowed} (пусто = {SQLITE}), получено {value!r}"
     )

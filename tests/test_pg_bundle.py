@@ -38,6 +38,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
+from app.db.backend import ConfigError
 from app.db.contract.errors import Unavailable
 from app.db.contract.protocol import AnalyticsStore, PortalStore, Store
 from app.db.factory import StoreBundle, backend_from_env, create_store, describe
@@ -230,21 +231,19 @@ async def test_create_store_sqlite_demo_is_not_broken(tmp_path: Path) -> None:
         await opened.close()
 
 
-async def test_unknown_backend_falls_back_to_sqlite(tmp_path: Path) -> None:
-    """``SHIELD_STORE=nonsense`` — не падение, а sqlite (fail-safe фабрики)."""
-    assert backend_from_env({"SHIELD_STORE": "nonsense"}) == "sqlite"
+async def test_unknown_backend_fails_before_opening_sqlite(tmp_path: Path) -> None:
+    """Ошибку конфигурации нельзя скрывать запуском на SQLite."""
+    with pytest.raises(ConfigError, match="SHIELD_STORE"):
+        backend_from_env({"SHIELD_STORE": "nonsense"})
     assert backend_from_env({"SHIELD_STORE": "  PG  "}) == "pg"
     assert backend_from_env({}) == "sqlite"
 
-    opened = await create_store(
-        env={"SHIELD_STORE": "nonsense"}, sqlite_path=tmp_path / "fallback.db"
-    )
-    try:
-        assert opened.backend == "sqlite"
-        assert isinstance(opened.store, Store)
-        assert await opened.ping() is True
-    finally:
-        await opened.close()
+    path = tmp_path / "fallback.db"
+    with pytest.raises(ConfigError, match="SHIELD_STORE"):
+        await create_store(env={"SHIELD_STORE": "nonsense"}, sqlite_path=path)
+    with pytest.raises(ConfigError, match="SHIELD_STORE"):
+        await create_store(backend="nonsense", env={}, sqlite_path=path)
+    assert not path.exists()
 
 
 def test_create_store_signature_is_keyword_only() -> None:

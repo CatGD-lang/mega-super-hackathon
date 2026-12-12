@@ -120,9 +120,7 @@ def test_normalize_only_strips_and_lowers(value: str | None, expected: str | Non
         (None, False),
     ],
 )
-def test_is_backend_stays_inside_the_storage_domain(
-    value: str | None, expected: bool
-) -> None:
+def test_is_backend_stays_inside_the_storage_domain(value: str | None, expected: bool) -> None:
     assert is_backend(value) is expected
 
 
