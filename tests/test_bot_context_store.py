@@ -63,6 +63,7 @@ async def test_sqlite_path_sets_db_and_repositories(db):
     assert isinstance(data["repos"], Repositories)
     # Репозитории построены на том же соединении, что и раньше.
     assert data["repos"].chats.conn is db
+    assert data["portal_store"].conn is db
     assert data["app_settings"] is settings
     assert data["moderation"] is None
     assert middleware.store_mode is False
@@ -95,6 +96,7 @@ async def test_store_path_injects_store_and_no_db():
     assert data["moderation"] is moderation
     assert data["app_settings"] is settings
     assert "db" not in data
+    assert "portal_store" not in data
     assert middleware.conn is None
     assert middleware.store_mode is True
 

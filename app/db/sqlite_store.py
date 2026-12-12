@@ -137,8 +137,11 @@ class SqlitePortalStore:
     async def get_membership(self, org_id, telegram_id):
         return await portal.get_membership(self.conn, org_id, telegram_id)
 
-    async def link_chat(self, chat_id, added_by, *, now=None):
-        return await portal.link_chat(self.conn, chat_id, added_by, now=now)
+    async def link_chat(self, chat_id: int, added_by: int, *, now: int | None = None) -> int | None:
+        try:
+            return await portal.link_chat(self.conn, chat_id, added_by, now=now)
+        except aiosqlite.Error as exc:
+            raise Unavailable("не удалось привязать чат в SQLite") from exc
 
     async def list_roles(self, org_id):
         return await portal.list_roles(self.conn, org_id)

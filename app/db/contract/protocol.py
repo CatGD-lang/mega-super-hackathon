@@ -297,7 +297,18 @@ class Store(Protocol):
 
 
 @runtime_checkable
-class PortalStore(Protocol):
+class ChatLinker(Protocol):
+    """Record who added the bot and link the chat to their organisation, if any."""
+
+    async def link_chat(
+        self, chat_id: int, added_by: int, *, now: int | None = None
+    ) -> int | None:
+        """Return the adder's latest org ID, or None; raise Unavailable on DB failure."""
+        ...
+
+
+@runtime_checkable
+class PortalStore(ChatLinker, Protocol):
     """Accounts, organisations, roles, codes and sessions (``portal_*``).
 
     Mirrors ``app/services/portal.py`` one-to-one (that module is the reference
@@ -319,10 +330,6 @@ class PortalStore(Protocol):
     async def get_org(self, org_id: int) -> dict[str, Any] | None: ...
 
     async def get_membership(self, org_id: int, telegram_id: int) -> str | None: ...
-
-    async def link_chat(
-        self, chat_id: int, added_by: int, *, now: int | None = None
-    ) -> int | None: ...
 
     async def list_roles(self, org_id: int) -> list[dict[str, Any]]: ...
 
@@ -466,6 +473,7 @@ class AnalyticsStore(Protocol):
 
 __all__ = [
     "AnalyticsStore",
+    "ChatLinker",
     "ChatStore",
     "EventStore",
     "FilterStore",

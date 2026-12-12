@@ -31,6 +31,7 @@ from typing import Any
 
 import asyncpg
 
+from app.db.contract.errors import Unavailable
 from app.db.contract.models import now_ts
 from app.services import portal as domain
 from app.services.portal import (
@@ -236,18 +237,27 @@ class PgPortalStore:
             return await self._membership(conn, org_id, telegram_id)
 
     async def link_chat(self, chat_id: int, added_by: int, *, now: int | None = None) -> int | None:
-        async with self.pool.acquire() as conn, conn.transaction():
-            org_id = await conn.fetchval(
-                "SELECT id FROM portal_orgs WHERE owner_telegram_id = $1 "
-                "ORDER BY created_at DESC, id DESC LIMIT 1",
-                int(added_by),
-            )
-            await conn.execute(
-                "UPDATE chats SET added_by = $1, org_id = COALESCE(org_id, $2) WHERE chat_id = $3",
-                int(added_by),
-                org_id,
-                int(chat_id),
-            )
+        try:
+            async with self.pool.acquire() as conn, conn.transaction():
+                org_id = await conn.fetchval(
+                    "SELECT id FROM portal_orgs WHERE owner_telegram_id = $1 "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    int(added_by),
+                )
+                await conn.execute(
+                    "UPDATE chats SET added_by = $1, org_id = COALESCE(org_id, $2) "
+                    "WHERE chat_id = $3",
+                    int(added_by),
+                    org_id,
+                    int(chat_id),
+                )
+        except (
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+            OSError,
+            asyncio.TimeoutError,
+        ) as exc:
+            raise Unavailable("не удалось привязать чат в PostgreSQL") from exc
         return int(org_id) if org_id is not None else None
 
     # -- роли и права ------------------------------------------------------

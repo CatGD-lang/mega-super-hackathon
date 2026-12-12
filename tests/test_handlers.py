@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import aiosqlite
 
 from app import __version__
-from app.db.repositories import Repositories
+from app.db.factory import StoreBundle
 from app.handlers.commands import cmd_health, cmd_help, cmd_id, cmd_ping, cmd_start
 from app.handlers.membership import on_bot_membership
 from app.texts import ru
@@ -92,11 +92,13 @@ async def test_health_reports_db_failure() -> None:
     assert message.answers == [ru.HEALTH_FAIL]
 
 
-async def test_membership_add_and_remove(db: aiosqlite.Connection) -> None:
-    repos = Repositories.from_connection(db)
+async def test_membership_add_and_remove(bundle: StoreBundle) -> None:
+    repos = bundle.store
     bot = FakeBot()
     chat = SimpleNamespace(id=-1001, title="Тестовый чат")
     owner = SimpleNamespace(id=42, is_bot=False)
+    await repos.chats.get_or_create(chat.id)
+    await repos.chats.update(chat.id, enabled=False)
 
     added = SimpleNamespace(
         chat=chat,
@@ -104,18 +106,19 @@ async def test_membership_add_and_remove(db: aiosqlite.Connection) -> None:
         old_chat_member=SimpleNamespace(status="left"),
         new_chat_member=SimpleNamespace(user=SimpleNamespace(id=bot.id), status="member"),
     )
-    await on_bot_membership(added, bot, repos, db)  # type: ignore[arg-type]
+    await on_bot_membership(added, bot, repos, bundle.portal)  # type: ignore[arg-type]
 
     stored = await repos.chats.get(-1001)
     assert stored is not None
     assert stored.enabled is True
-    assert bot.sent and bot.sent[0][0] == -1001
+    assert stored.title == chat.title
+    assert bot.sent == [(chat.id, ru.BOT_ADDED.format(chat_id=chat.id))]
     # Добавивший бота записан как владелец-кандидат: организация появится позже.
-    row = await (
-        await db.execute("SELECT added_by, org_id FROM chats WHERE chat_id = -1001")
-    ).fetchone()
-    assert row["added_by"] == 42
-    assert row["org_id"] is None
+    assert stored.added_by == owner.id
+    assert stored.org_id is None
+    org = await bundle.portal.create_org(owner.id)
+    stored = await repos.chats.get(chat.id)
+    assert stored is not None and stored.org_id == org["id"]
 
     removed = SimpleNamespace(
         chat=chat,
@@ -123,14 +126,14 @@ async def test_membership_add_and_remove(db: aiosqlite.Connection) -> None:
         old_chat_member=SimpleNamespace(status="member"),
         new_chat_member=SimpleNamespace(user=SimpleNamespace(id=bot.id), status="kicked"),
     )
-    await on_bot_membership(removed, bot, repos, db)  # type: ignore[arg-type]
+    await on_bot_membership(removed, bot, repos, bundle.portal)  # type: ignore[arg-type]
     stored = await repos.chats.get(-1001)
     assert stored is not None
     assert stored.enabled is False
 
 
-async def test_membership_ignores_other_users(db: aiosqlite.Connection) -> None:
-    repos = Repositories.from_connection(db)
+async def test_membership_ignores_other_users(bundle: StoreBundle) -> None:
+    repos = bundle.store
     bot = FakeBot()
     event = SimpleNamespace(
         chat=SimpleNamespace(id=-1001, title="Чат"),
@@ -138,5 +141,6 @@ async def test_membership_ignores_other_users(db: aiosqlite.Connection) -> None:
         old_chat_member=SimpleNamespace(status="left"),
         new_chat_member=SimpleNamespace(user=SimpleNamespace(id=1), status="member"),
     )
-    await on_bot_membership(event, bot, repos, db)  # type: ignore[arg-type]
+    await on_bot_membership(event, bot, repos, bundle.portal)  # type: ignore[arg-type]
     assert await repos.chats.get(-1001) is None
+    assert bot.sent == []

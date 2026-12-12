@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import logging
+from typing import Protocol
 
-import aiosqlite
 from aiogram import Bot, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import ChatMemberUpdated
 
-from app.db.repositories import Repositories
-from app.services import portal
+from app.db.contract.errors import ContractError
+from app.db.contract.protocol import ChatLinker, ChatStore
 from app.texts import ru
 
 logger = logging.getLogger(__name__)
 
 ACTIVE_STATUSES = {ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR}
 INACTIVE_STATUSES = {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED}
+
+
+class MembershipRepositories(Protocol):
+    @property
+    def chats(self) -> ChatStore: ...
 
 
 def build_router() -> Router:
@@ -29,8 +34,8 @@ def build_router() -> Router:
 async def on_bot_membership(
     event: ChatMemberUpdated,
     bot: Bot,
-    repos: Repositories,
-    db: aiosqlite.Connection,
+    repos: MembershipRepositories,
+    portal_store: ChatLinker,
 ) -> None:
     if event.new_chat_member.user.id != bot.id:
         return
@@ -47,8 +52,8 @@ async def on_bot_membership(
         adder = event.from_user
         if adder is not None and not adder.is_bot:
             try:
-                await portal.link_chat(db, event.chat.id, adder.id)
-            except aiosqlite.Error:
+                await portal_store.link_chat(event.chat.id, adder.id)
+            except ContractError:
                 logger.exception("не удалось привязать чат %s к организации", event.chat.id)
         try:
             await bot.send_message(event.chat.id, ru.BOT_ADDED.format(chat_id=event.chat.id))
