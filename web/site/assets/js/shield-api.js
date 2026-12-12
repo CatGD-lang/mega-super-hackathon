@@ -180,6 +180,15 @@
       credentials: "same-origin",
       headers: { Accept: "application/json" },
     };
+    if (options.signal) init.signal = options.signal;
+    if (options.noCache) init.cache = "no-store";
+    if (options.csrf) {
+      // Токен double-submit не должен уйти на другой origin, в том числе через редирект.
+      init.mode = "same-origin";
+      init.redirect = "error";
+      var token = document.cookie.match(/(?:^|;\s*)portal_csrf=([A-Za-z0-9_-]+)(?:;|$)/);
+      if (token) init.headers["X-CSRF-Token"] = token[1];
+    }
     if (cached) init.headers["If-None-Match"] = cached.etag;
     if (options.body !== undefined) {
       init.headers["Content-Type"] = "application/json";
@@ -189,6 +198,7 @@
       // 304: тела нет — отдаём закешированный ответ и не затираем данные.
       if (response.status === 304) {
         if (cached) return cached.data;
+        if (options.noCache) throw failureOf(304);
         return request(path, merge(options, { noCache: true }));
       }
       var etag = null;
@@ -211,7 +221,7 @@
           }
           throw failure;
         }
-        if (method === "GET" && etag) etagCache[url] = { etag: etag, data: data };
+        if (method === "GET" && !options.noCache && etag) etagCache[url] = { etag: etag, data: data };
         return data;
       });
     });
@@ -290,7 +300,7 @@
     var offset = Number(params.offset) || 0;
     var query = buildQuery(params);
     var target = String(path) + (query ? (String(path).indexOf("?") === -1 ? "?" : "&") + query : "");
-    return request(target, { method: "GET" }).then(function (data) {
+    return request(target, { signal: params.signal }).then(function (data) {
       return pageOf(data, limit, offset);
     });
   }
@@ -560,7 +570,7 @@
 
   var me = null;
 
-  var ready = request("/auth/me")
+  var ready = request("/auth/me", { noCache: true })
     .then(function (data) {
       me = data;
       if (data && data.authenticated) {

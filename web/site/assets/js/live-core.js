@@ -259,11 +259,12 @@
     }
 
     function loadPage(opts) {
+      if (options.signal && options.signal.aborted) return Promise.resolve(state);
       var reset = Boolean(opts && opts.reset);
       if (reset) resetState();
       if (state.loading || (!reset && state.done)) return Promise.resolve(state);
 
-      var params = { limit: limit, query: extraQuery() };
+      var params = { limit: limit, query: extraQuery(), signal: options.signal };
       if (state.cursor) {
         params.after = state.cursor; // курсор передаётся как есть
       } else if (state.offset > 0) {
@@ -295,7 +296,8 @@
           state.error = error;
           // 401 уже обработан в shield-api (событие session-expired): ядро
           // уводит на вход, поэтому карточку ошибки не рисуем.
-          if (!(error && error.isAuth) && typeof options.onError === "function") {
+          if (!(error && error.isAuth) && !(options.signal && options.signal.aborted) &&
+              typeof options.onError === "function") {
             options.onError(error, state);
           }
           if (typeof options.onLoading === "function") options.onLoading(false, state);

@@ -1,0 +1,122 @@
+<!doctype html>
+<!-- Serve the repo root: python -m http.server 8000, then open this page. -->
+<html lang="ru" data-api="/api">
+<meta charset="utf-8">
+<title>Quarantine actions browser test</title>
+<body data-page="quarantine">
+<main id="main-content"></main>
+<pre id="result">pending</pre>
+<script>
+  const me = { authenticated: true, active_org_id: 7, orgs: [{ id: 7, name: "Test" }],
+    permissions: ["quarantine", "moderate"] };
+  const markup = '<img src=x onerror="window.injected=true">';
+  const items = [1, 2, 3, 4, 5, 6, 7].map(id => ({ id, created_at: 1700000000 + id, text: markup }));
+  items[5].category = 'SELF_HARM';
+  items[6].created_at = 0;
+  const calls = [];
+  const attempts = {};
+  const realSetTimeout = window.setTimeout;
+  const realClearTimeout = window.clearTimeout;
+  const timers = new Map();
+  let nextTimer = -1;
+  window.setTimeout = (fn, delay) => {
+    if (delay < 1500) return realSetTimeout(fn, delay);
+    timers.set(nextTimer, fn);
+    return nextTimer--;
+  };
+  window.clearTimeout = id => id < 0 ? timers.delete(id) : realClearTimeout(id);
+  window.confirm = () => true;
+  document.cookie = 'portal_csrf=quarantine-test; Path=/tests/browser';
+  let release;
+  function response(body, status = 200) {
+    return { status, ok: status < 400, headers: new Headers(), text: async () => JSON.stringify(body) };
+  }
+  function json(body, status = 200) {
+    return Promise.resolve(response(body, status));
+  }
+  window.fetch = (url, init) => {
+    calls.push({url, init});
+    if (url === '/api/auth/me') return json(me);
+    if (url === '/api/chats') return json({items: []});
+    if (url.startsWith('/api/quarantine?')) return json({items, next_cursor: null});
+    if (url === '/api/orgs/7/actions/delete-message') {
+      const id = JSON.parse(init.body).event_id;
+      if (id === 5) return json({detail: markup}, 403);
+      // Deduplicated POST may already report succeeded, but cannot tell us the outcome.
+      return id === 2 ? json({action_id: id, status: 'succeeded', deduplicated: true})
+        : json({action_id: id, status: 'queued'}, 202);
+    }
+    const id = Number(url.split('/').pop());
+    attempts[id] = (attempts[id] || 0) + 1;
+    if (id === 1 && attempts[id] === 1) return json({detail: markup}, 503);
+    if (id === 1 && attempts[id] === 2) return json({action_id: id, status: 'running'});
+    if (id === 4) return new Promise(resolve => { release = resolve; });
+    return json({action_id: id, status: id === 3 ? 'failed' : 'succeeded',
+      outcome: id === 1 ? 'deleted' : 'already_absent', error: {code: markup}});
+  };
+</script>
+<script src="../../web/site/assets/js/shield-api.js"></script>
+<script src="../../web/site/assets/js/live-core.js"></script>
+<script src="../../web/site/assets/js/live/quarantine.js"></script>
+<script>
+  const result = document.getElementById('result');
+  const buttons = () => [...document.querySelectorAll('.ticket-item .btn-danger')];
+  const text = id => document.querySelectorAll('.ticket-item')[id - 1].textContent;
+  const wait = () => new Promise(resolve => realSetTimeout(resolve, 0));
+  const tick = async () => {
+    for (const [id, fn] of [...timers]) { timers.delete(id); fn(); }
+    await wait();
+  };
+  function check(ok, label) { if (!ok) throw new Error(label); }
+  (async () => {
+    await ShieldApi.ready;
+    await wait();
+    check(buttons().length === 0, 'missing capability');
+    await ShieldLive.pages.quarantine({...me, capabilities: {delete_message: 'true'}});
+    check(buttons().length === 0, 'capability must be boolean');
+    await ShieldLive.pages.quarantine({...me, permissions: ['quarantine'], capabilities: {delete_message: true}});
+    check(buttons().length === 0, 'missing moderate permission');
+    await ShieldLive.pages.quarantine({...me, capabilities: {delete_message: true}});
+    check(buttons().length === 5, 'enabled only for eligible rows');
+    const [first, second, third, fourth, fifth] = buttons();
+    window.confirm = () => false;
+    first.click();
+    check(!calls.some(call => call.init.method === 'POST'), 'declined confirmation must not POST');
+    window.confirm = () => true;
+    first.click(); first.click(); second.click(); third.click(); fourth.click(); fifth.click();
+    await wait();
+    const posts = calls.filter(call => call.init.method === 'POST');
+    check(posts.length === 5 && posts[0].url === '/api/orgs/7/actions/delete-message' &&
+      posts[0].init.headers['X-CSRF-Token'] === 'quarantine-test' &&
+      posts[0].init.mode === 'same-origin' && posts[0].init.redirect === 'error' &&
+      posts[0].init.credentials === 'same-origin' &&
+      posts[0].init.body === '{"event_id":1,"event_created_at":1700000001}', 'POST contract and no double submit');
+    check(text(1).includes('Принято в очередь') && text(2).includes('Принято в очередь'), 'accepted, not deleted');
+    check(text(5).includes('проверьте доступ'), 'safe POST error');
+    await tick();
+    check(text(1).includes('проверим снова') && text(2).includes('уже не было') &&
+      text(3).includes('Не удалось удалить'), 'retry, already absent, failed');
+    await tick();
+    check(text(1).includes('Принято в очередь'), 'running is not success');
+    await tick();
+    check(text(1).includes('Сообщение удалено') && timers.size === 0, 'deleted, no terminal polling');
+    check(text(1).includes(markup) && !window.injected && !document.querySelector('.ticket-item img'), 'safe text rendering');
+    const pending = calls.find(call => call.url === '/api/orgs/7/actions/4');
+    check(pending.init.cache === 'no-store' && !pending.init.signal.aborted, 'fresh GET with active signal');
+    window.dispatchEvent(new Event('pagehide'));
+    check(pending.init.signal.aborted, 'abort on page exit');
+    release(response({action_id: 4, status: 'succeeded', outcome: 'deleted'}));
+    await wait();
+    check(text(4).includes('Принято в очередь'), 'late response ignored');
+    await ShieldLive.pages.quarantine({...me, capabilities: {delete_message: true}});
+    buttons()[0].click();
+    await wait();
+    check(timers.size === 1, 'poll scheduled');
+    const otherOrg = {...me, active_org_id: 8, orgs: [{id: 8, name: 'Other'}]};
+    await ShieldLive.pages.quarantine(otherOrg);
+    check(timers.size === 0 && !buttons().length, 'new org render clears old timers');
+    result.textContent = 'PASS quarantine actions';
+  })().catch(error => { result.textContent = 'FAIL ' + error.message; });
+</script>
+</body>
+</html>

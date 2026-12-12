@@ -26,6 +26,14 @@
       headers: { Accept: "application/json" },
       credentials: "same-origin",
     };
+    if (method !== "GET") {
+      var token = document.cookie.match(/(?:^|;\s*)portal_csrf=([A-Za-z0-9_-]+)(?:;|$)/);
+      if (token) {
+        options.headers["X-CSRF-Token"] = token[1];
+        options.mode = "same-origin";
+        options.redirect = "error";
+      }
+    }
     if (body !== undefined) {
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
@@ -167,6 +175,11 @@
         status("");
         request("POST", "/orgs/" + org.id + "/select").then(function (me) {
           state.me = me;
+          if (typeof BroadcastChannel === "function") {
+            var channel = new BroadcastChannel("shield:active-org");
+            channel.postMessage(me.active_org_id);
+            channel.close();
+          }
           renderAccount();
           refreshOrg();
         }).catch(function (error) {
