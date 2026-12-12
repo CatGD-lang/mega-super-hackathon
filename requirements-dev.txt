@@ -8,5 +8,7 @@
 pytest==9.2.0
 pytest-asyncio==1.5.0
 ruff==0.17.6
+# Фейковый Redis для тестов кэша/лимитов без сети
+fakeredis==2.41.0
 # fastapi.testclient.TestClient и httpx.MockTransport в тестах сервисов
 httpx==0.29.0

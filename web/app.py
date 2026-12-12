@@ -22,7 +22,10 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import sqlite3
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -30,13 +33,70 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app.db.factory import backend_from_env, create_store
 from app.services import portal
 from web import db_api
+from web.runtime import LegacyProbe
+from web.runtime import install as install_runtime
+
+logger = logging.getLogger(__name__)
 
 WEB_DIR = Path(__file__).resolve().parent
 SITE_DIR = WEB_DIR / "site"
 
 SESSION_COOKIE = "portal_sid"
+
+# Сколько соединений держать в пуле PostgreSQL (режим контракта).
+DEFAULT_PG_POOL = 10
+
+
+def _flag_from_env(name: str, default: bool = False) -> bool:
+    """Прочитать булеву переменную окружения (``1/true/yes/on``)."""
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _pool_size_from_env() -> int:
+    """Размер пула PostgreSQL из ``SHIELD_PG_POOL`` (по умолчанию 10)."""
+    raw = (os.environ.get("SHIELD_PG_POOL") or "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_PG_POOL
+    return value if 1 <= value <= 200 else DEFAULT_PG_POOL
+
+
+def _make_lifespan(*, backend: str, pg_dsn: str | None, pool_size: int):
+    """Lifespan: открыть бандл PostgreSQL на старте и закрыть на остановке.
+
+    В SQLite-демо и при явно переданном ``bundle`` ничего не открывается:
+    бандл уже есть либо сайт работает на ``web/db_api.py``.
+    """
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        if application.state.bundle is None and backend == "pg":
+            try:
+                application.state.bundle = await create_store(
+                    backend="pg", pg_dsn=pg_dsn, pool_size=pool_size
+                )
+                application.state.owned_bundle = True
+                logger.info("PostgreSQL-бандл открыт (pool_size=%s)", pool_size)
+            except Exception as exc:  # noqa: BLE001 - сайт должен подняться и деградировать
+                logger.error("не удалось открыть PostgreSQL, сайт деградирует: %s", exc)
+                application.state.bundle = None
+        try:
+            yield
+        finally:
+            bundle = application.state.bundle
+            if application.state.owned_bundle and bundle is not None:
+                await bundle.close()
+                application.state.bundle = None
+
+    return lifespan
+
 
 # Право, необходимое для чтения каждого эндпоинта дашборда.
 READ_PERMISSIONS = {
@@ -79,16 +139,65 @@ class InviteBody(BaseModel):
     role_key: str = Field(max_length=40)
 
 
-def create_app(db_path: Path | str | None = None) -> FastAPI:
-    """Фабрика приложения; без аргумента берёт ``data/bot.db`` проекта."""
+def create_app(
+    db_path: Path | str | None = None,
+    *,
+    bundle: Any = None,
+    backend: str | None = None,
+    pg_dsn: str | None = None,
+    secure_cookies: bool | None = None,
+    serve_site: bool = True,
+) -> FastAPI:
+    """Фабрика приложения.
+
+    Без аргументов бэкенд берётся из ``SHIELD_STORE``:
+
+    * ``sqlite`` (по умолчанию) — демо на ``data/bot.db`` через ``web/db_api.py``;
+    * ``pg`` (+``SHIELD_PG_DSN``) — режим контракта: все эндпоинты идут через
+      ``StoreBundle`` (``web/api_bundle.py``), SQLite-ветка ниже не выполняется.
+
+    ``bundle`` — готовый ``StoreBundle`` (тесты, скрипты): включает режим
+    контракта независимо от ``SHIELD_STORE``. ``secure_cookies`` по умолчанию
+    берётся из ``SHIELD_COOKIE_SECURE`` (флаг ``Secure`` у cookie сессии).
+    """
     resolved = Path(db_path) if db_path is not None else db_api.default_db_path()
     resolved = resolved.resolve()
+    chosen = (backend or backend_from_env()).strip().lower()
+    contract_mode = bundle is not None or chosen == "pg"
+    secure = _flag_from_env("SHIELD_COOKIE_SECURE") if secure_cookies is None else secure_cookies
     app = FastAPI(
         title="Щит-Контур API",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=_make_lifespan(
+            backend=chosen,
+            pg_dsn=pg_dsn or None,
+            pool_size=_pool_size_from_env(),
+        ),
     )
+    app.state.bundle = bundle
+    app.state.owned_bundle = False
+    app.state.backend = getattr(bundle, "backend", None) or chosen
+    app.state.db_path = str(resolved)
+    app.state.secure_cookies = bool(secure)
+
+    def _probe() -> Any:
+        """Объект для ``/api/ready``: бандл, а в демо — файл SQLite."""
+        if app.state.bundle is not None:
+            return app.state.bundle
+        return LegacyProbe(resolved)
+
+    install_runtime(app, secure=bool(secure), probe=_probe)
+
+    if contract_mode:
+        # Режим контракта: единый набор роутов поверх StoreBundle.
+        from web.api_bundle import bundle_router
+
+        app.include_router(bundle_router())
+        if serve_site:
+            app.mount("/", StaticFiles(directory=SITE_DIR, html=True), name="site")
+        return app
 
     async def _fetch(call: Any) -> Any:
         """Открыть read-only соединение, выполнить запрос, закрыть."""

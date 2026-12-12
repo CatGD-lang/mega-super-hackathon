@@ -1,3 +1,11 @@
 # Runtime-зависимости (Python 3.10+)
 aiogram==3.34.0
 aiosqlite==0.22.1
+# PostgreSQL-бэкенд (SHIELD_STORE=pg -> SHIELD_PG_DSN)
+asyncpg==0.32.0
+# Redis-кэш, лимиты и блокировки; без SHIELD_REDIS_URL работает память
+redis==8.2.0
+# Prometheus-метрики: GET /metrics
+prometheus-client==0.26.0
+# Хэширование паролей портала: Argon2id
+argon2-cffi==25.1.0
