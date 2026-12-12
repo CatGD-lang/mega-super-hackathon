@@ -9,16 +9,20 @@
 уже обработан. TTL задаёт срок памяти: спустя него запись считается
 просроченной и тот же ``update_id`` снова пройдёт (защита от роста таблицы).
 
-Работает и в памяти (``MemoryDedup``), и на SQL (``SqlDedup``) поверх любого
-async-соединения: aiosqlite и asyncpg-обёртки с совместимым интерфейсом
-(``execute`` возвращает курсор с ``rowcount``/``fetchone``).
+Три реализации: память (``MemoryDedup``), SQL поверх любого async-соединения
+(``SqlDedup``: aiosqlite и asyncpg-обёртки с совместимым интерфейсом) и
+PostgreSQL через пул asyncpg (``PgDedup``) — последняя делает проверку и отметку
+одним запросом, без лишнего round-trip и без явного ``COMMIT`` на апдейт.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
+
+log = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -207,3 +211,86 @@ class SqlDedup:
             (bot_id, update_id),
         )
         await self._maybe_commit(force=True)
+
+
+class PgDedup:
+    """Дедупликация на ``update_dedup`` поверх пула asyncpg: один round-trip.
+
+    Отличие от :class:`SqlDedup`: нет отдельного ``DELETE`` просроченной строки и
+    нет явных транзакций. Проверка и отметка слиты в один запрос
+    ``INSERT ... ON CONFLICT DO UPDATE ... WHERE ... RETURNING``; он атомарен сам
+    по себе, а фиксацию делает asyncpg (вне транзакции каждая команда — своя
+    транзакция, то есть ровно один fsync на апдейт вместо «DELETE + INSERT +
+    COMMIT»).
+
+    Условие ``update_dedup.created_at < EXCLUDED.created_at - $4`` (``$4 = ttl``)
+    читается так: отметку перезаписываем и апдейт считаем новым только если
+    прежняя запись старше TTL. Иначе ``ON CONFLICT`` ничего не обновляет,
+    ``RETURNING`` не отдаёт строку — это дубликат внутри TTL.
+
+    ``ttl <= 0`` отключает память: отметка перезаписывается безусловно, поэтому
+    тот же апдейт всегда считается новым.
+
+    Любая ошибка драйвера заворачивается в ``RuntimeError`` с контекстом и
+    исходной причиной в ``__cause__``: на ingress молча терять апдейты нельзя,
+    а по сообщению должно быть видно, что упала именно дедупликация.
+    """
+
+    #: Отметка с TTL: вставка или перезапись просроченной отметки.
+    INSERT_WITH_TTL = (
+        "INSERT INTO update_dedup(bot_id, update_id, created_at) "
+        "VALUES ($1, $2, $3) "
+        "ON CONFLICT (bot_id, update_id) DO UPDATE SET created_at = EXCLUDED.created_at "
+        "WHERE update_dedup.created_at < EXCLUDED.created_at - $4 "
+        "RETURNING bot_id"
+    )
+    #: TTL <= 0 (память отключена): перезапись безусловная, апдейт всегда новый.
+    INSERT_NO_TTL = (
+        "INSERT INTO update_dedup(bot_id, update_id, created_at) "
+        "VALUES ($1, $2, $3) "
+        "ON CONFLICT (bot_id, update_id) DO UPDATE SET created_at = EXCLUDED.created_at "
+        "RETURNING bot_id"
+    )
+    DELETE_ONE = "DELETE FROM update_dedup WHERE bot_id = $1 AND update_id = $2"
+
+    def __init__(self, pool: Any, *, clock: Callable[[], float] = time.time) -> None:
+        # Тип пула намеренно не сужаем до ``asyncpg.Pool``: нужны только
+        # ``fetchrow``/``execute``, поэтому тесты подставляют фейк без asyncpg.
+        self.pool = pool
+        self.clock = clock
+
+    async def check_and_mark(
+        self,
+        bot_id: int,
+        update_id: int,
+        *,
+        ttl: float,
+        now: float | None = None,
+    ) -> bool:
+        """True — апдейт новый (и атомарно помечен), False — уже видели."""
+        created_at = int(self.clock() if now is None else now)
+        try:
+            if ttl > 0:
+                row = await self.pool.fetchrow(
+                    self.INSERT_WITH_TTL, bot_id, update_id, created_at, int(ttl)
+                )
+            else:
+                row = await self.pool.fetchrow(self.INSERT_NO_TTL, bot_id, update_id, created_at)
+        except Exception as exc:  # noqa: BLE001 - оборачиваем, но не глотаем
+            raise self._failure("проверка update_dedup", exc) from exc
+        if row is None:
+            return False
+        log.debug("pg dedup: новый апдейт bot_id=%s update_id=%s", bot_id, update_id)
+        return True
+
+    async def unmark(self, bot_id: int, update_id: int) -> None:
+        """Снять отметку (откат, если апдейт не удалось поставить в очередь)."""
+        try:
+            await self.pool.execute(self.DELETE_ONE, bot_id, update_id)
+        except Exception as exc:  # noqa: BLE001 - оборачиваем, но не глотаем
+            raise self._failure("снятие отметки update_dedup", exc) from exc
+
+    @staticmethod
+    def _failure(action: str, exc: BaseException) -> RuntimeError:
+        """Понятная ошибка с контекстом; исходное исключение — в ``__cause__``."""
+        return RuntimeError(f"PgDedup: {action} не удалась ({type(exc).__name__}: {exc})")

@@ -40,6 +40,11 @@ REJECTED = "rejected"
 # Секрет помним час: повторная доставка приходит за секунды, а память не растёт.
 DEFAULT_DEDUP_TTL = 3600.0
 
+# Переполнение очереди — штатный сигнал backpressure, но под массовой
+# перегрузкой WARNING на каждый 503 заливает лог: пишем первый отказ как есть,
+# дальше — каждый ``REJECT_LOG_EVERY``-й с накопленным счётчиком.
+REJECT_LOG_EVERY = 100
+
 # Типы апдейтов, где ``chat`` лежит прямо в объекте апдейта.
 _CHAT_CONTAINERS = (
     "message",
@@ -165,6 +170,13 @@ def verify_secret(
 class WebhookReceiver:
     """Обработчик одного webhook-запроса: секрет -> парсинг -> дедуп -> шард."""
 
+    # Счётчики отказов для сэмплирования WARNING. Объявлены полями класса с
+    # дефолтами, чтобы не менять конструктор: первый отказ логируется сразу,
+    # дальше — раз в ``REJECT_LOG_EVERY``; ``_rejected_logged`` хранит значение
+    # счётчика на момент прошлого лога (для «и ещё M отклонённых»).
+    _rejected = 0
+    _rejected_logged = 0
+
     def __init__(
         self,
         shards: ShardRouter,
@@ -201,9 +213,7 @@ class WebhookReceiver:
         secret_header: str | None,
     ) -> HandleResult:
         """Обработать входящий апдейт и вернуть результат маршрутизации."""
-        if not verify_secret(
-            secret_header, self.secret, require=self.require_secret, warn=False
-        ):
+        if not verify_secret(secret_header, self.secret, require=self.require_secret, warn=False):
             return HandleResult(UNAUTHORIZED)
 
         try:
@@ -226,9 +236,34 @@ class WebhookReceiver:
             # Очередь переполнена: откатываем отметку, чтобы повтор не потерялся
             # (протокол ``DedupStore`` гарантирует ``unmark``).
             await self.dedup.unmark(bot_id, envelope.update_id)
-            logger.warning(
-                "очередь шарда %s переполнена, апдейт %s отклонён", shard, envelope.update_id
-            )
+            self._log_rejected(shard, envelope.update_id)
             return HandleResult(REJECTED, shard)
 
         return HandleResult(ACCEPTED, shard)
+
+    def _log_rejected(self, shard: int, update_id: int) -> None:
+        """WARNING про переполнение очереди с сэмплированием.
+
+        На массовой перегрузке отказов тысячи в секунду, и строка на каждый —
+        это мегабайты лога, в которых не видно ничего. Пишем первый отказ как
+        раньше (совместимо с прежним поведением), затем каждый
+        ``REJECT_LOG_EVERY``-й — с итогом «и ещё M отклонённых» с прошлого лога.
+        Счётчики — поля экземпляра, поэтому несколько ``WebhookReceiver`` в
+        одном процессе не мешают друг другу.
+        """
+        self._rejected += 1
+        if self._rejected == 1:
+            logger.warning("очередь шарда %s переполнена, апдейт %s отклонён", shard, update_id)
+            self._rejected_logged = 1
+            return
+        if self._rejected % REJECT_LOG_EVERY:
+            return
+        logger.warning(
+            "очередь шарда %s переполнена, апдейт %s отклонён: всего %s отказов, "
+            "и ещё %s отклонённых с прошлого предупреждения",
+            shard,
+            update_id,
+            self._rejected,
+            self._rejected - self._rejected_logged,
+        )
+        self._rejected_logged = self._rejected
