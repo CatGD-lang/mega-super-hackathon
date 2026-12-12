@@ -745,25 +745,41 @@ class PgAnalyticsStore:
     async def _categories(self, org_id: int | None, week_start: int) -> list[dict[str, Any]]:
         """Топ категорий нарушений за 7 дней по ``findings`` событий организации.
 
+        Окно ограничено ``created_at >= week_start``, поэтому на партиционированной
+        ``events`` читаются только партиции окна (pruning), а не вся история.
+        Категории агрегируются в PostgreSQL (``jsonb_array_elements``): наружу
+        уходит по строке на категорию вместо мегабайтов ``findings``. При равных
+        ``count`` порядок задаёт код категории — ответ стабилен между прогонами.
+
         ``org_id=None`` — категории всех организаций (гостевой обзор демо).
         """
         where = _org_clause(_Where(), "e.org_id = ?", org_id)
         where.add("e.created_at >= ?", week_start)
-        where.add("e.findings <> '[]'::jsonb")
         rows = await self._fetch(
             f"""
-            SELECT e.findings::text AS findings_json
+            SELECT (f->>'category') AS category, count(*) AS cnt
             FROM events e
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE jsonb_typeof(e.findings)
+                     WHEN 'array' THEN e.findings
+                     -- как ``_parse_findings``: одиночный объект = одно срабатывание
+                     WHEN 'object' THEN jsonb_build_array(e.findings)
+                     ELSE '[]'::jsonb
+                END
+            ) AS f
             WHERE {where.sql()}
+              AND jsonb_typeof(f) = 'object'
+              AND f ? 'category'
+              -- как ``if category:`` в прежнем Python-коде: null/"" не считаем
+              AND COALESCE(f->>'category', '') <> ''
+            GROUP BY 1
+            ORDER BY cnt DESC, category
             """,
             *where.params,
         )
-        counter: Counter[str] = Counter()
-        for row in rows:
-            for finding in _parse_findings(row.get("findings_json")):
-                category = finding.get("category")
-                if category:
-                    counter[str(category)] += 1
+        # Counter сохраняет порядок вставки (уже cnt DESC, category ASC), поэтому
+        # most_common() ниже не переставляет равные счётчики.
+        counter: Counter[str] = Counter({str(row["category"]): int(row["cnt"]) for row in rows})
         total = sum(counter.values()) or 1
         return [
             {
@@ -860,6 +876,11 @@ class PgAnalyticsStore:
     ) -> dict[str, Any]:
         """Граф «правило -> категория» по последним ``limit`` событиям (keyset не нужен).
 
+        Порядок ``(created_at, id) DESC`` — тот же ключ, что у журнала: индекс
+        ``(org_id, created_at DESC, id DESC)`` отдаёт строки уже отсортированными,
+        и чтение останавливается на ``limit`` строках вместо скана истории
+        ``events`` (``ORDER BY id DESC`` читал PK и фильтровал по ``org_id``).
+
         ``org_id=None`` — граф по всем организациям (гостевой обзор демо).
         """
         where = _org_clause(_Where(), "e.org_id = ?", org_id)
@@ -869,8 +890,10 @@ class PgAnalyticsStore:
         rows = await self._fetch(
             f"""
             SELECT e.id, e.findings::text AS findings_json
-            FROM events e WHERE {where.sql()}
-            ORDER BY e.id DESC LIMIT {limit_sql}
+            FROM events e
+            WHERE {where.sql()}
+            ORDER BY e.created_at DESC, e.id DESC
+            LIMIT {limit_sql}
             """,
             *where.params,
         )
