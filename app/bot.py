@@ -12,6 +12,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
+from app.analysis.llm import LLMConfig, make_router
 from app.analysis.manager import create_manager
 from app.analysis.rules import load_ruleset
 from app.db.database import connect, init_db
@@ -45,6 +46,8 @@ class App:
     bot: Bot
     dispatcher: Dispatcher
     executor: TelegramActionExecutor | None = None
+    # LLM-роутер процесса; ``None`` при ``AI_ENABLED=false`` (по умолчанию).
+    router: object | None = None
     _maintenance: asyncio.Task[None] | None = None
 
     def start_maintenance(self) -> None:
@@ -82,6 +85,11 @@ class App:
             self._maintenance = None
         if self.executor is not None:
             await self.executor.close()
+        if self.router is not None:
+            aclose = getattr(self.router, "aclose", None)
+            if aclose is not None:
+                await aclose()
+            self.router = None
         await self.bot.session.close()
         await self.conn.close()
 
@@ -98,14 +106,39 @@ def create_moderation_service(
     conn: aiosqlite.Connection,
     *,
     executor: ActionExecutor | None = None,
+    llm_router: object | None = None,
 ) -> ModerationService:
-    """Собрать сервис модерации с общими для процесса кешами."""
+    """Собрать сервис модерации с общими для процесса кешами.
+
+    ``llm_router`` подключается только при ``AI_ENABLED=true``: без роутера
+    анализ остаётся чисто эвристическим и работает байт-в-байт как раньше.
+    """
     return ModerationService(
-        create_manager(load_ruleset()),
+        create_manager(load_ruleset(), llm_router=llm_router),
         Repositories.from_connection(conn),
         executor=executor,
         notify_cooldown=Cooldown(interval=NOTIFY_COOLDOWN_SECONDS),
     )
+
+
+def create_llm_router() -> object | None:
+    """Создать LLM-роутер по окружению; ``None``, если ``AI_ENABLED`` выключен.
+
+    Ошибка конфигурации (включили ``AI_ENABLED`` без ``AI_BASE_URL``/модели)
+    не должна валить запуск бота: пишем ошибку и работаем на правилах.
+    """
+    try:
+        config = LLMConfig.from_env()
+    except Exception:
+        logger.exception("некорректная конфигурация LLM — работаем на правилах")
+        return None
+    if not config.enabled:
+        return None
+    try:
+        return make_router(config)
+    except Exception:
+        logger.exception("не удалось создать LLM-роутер — работаем на правилах")
+        return None
 
 
 def create_dispatcher(
@@ -113,12 +146,17 @@ def create_dispatcher(
     settings: Settings,
     *,
     executor: ActionExecutor | None = None,
+    llm_router: object | None = None,
 ) -> Dispatcher:
     """Собрать Dispatcher: middleware, роутеры и обработчик ошибок."""
     dispatcher = Dispatcher()
     dispatcher.update.outer_middleware(LoggingMiddleware())
     dispatcher.update.outer_middleware(
-        ContextMiddleware(conn, settings, create_moderation_service(conn, executor=executor))
+        ContextMiddleware(
+            conn,
+            settings,
+            create_moderation_service(conn, executor=executor, llm_router=llm_router),
+        )
     )
     # Внешний middleware сообщений: запоминает участников до команд и модерации.
     dispatcher.message.outer_middleware(SeenUsersMiddleware())
@@ -155,10 +193,12 @@ async def build_app(settings: Settings) -> App:
     )
     # Добираем удаления, оставшиеся с прошлого запуска.
     await executor.start()
+    router = create_llm_router()
     return App(
         settings=settings,
         conn=conn,
         bot=bot,
-        dispatcher=create_dispatcher(conn, settings, executor=executor),
+        dispatcher=create_dispatcher(conn, settings, executor=executor, llm_router=router),
         executor=executor,
+        router=router,
     )

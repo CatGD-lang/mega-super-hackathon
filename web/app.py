@@ -68,6 +68,19 @@ def _pool_size_from_env() -> int:
     return value if 1 <= value <= 200 else DEFAULT_PG_POOL
 
 
+def _allowed_origins_from_env() -> set[str] | None:
+    """Разрешённые origin'ы из ``SHIELD_ALLOWED_ORIGINS`` (запятая/пробел).
+
+    ``None`` — список не задан, значит разрешены только same-host запросы
+    (см. ``web.security.origin_allowed``).
+    """
+    raw = (os.environ.get("SHIELD_ALLOWED_ORIGINS") or "").strip()
+    if not raw:
+        return None
+    items = {part.strip() for part in raw.replace(";", ",").replace(" ", ",").split(",")}
+    return {item for item in items if item} or None
+
+
 def _make_lifespan(*, backend: str, pg_dsn: str | None, pool_size: int):
     """Lifespan: открыть бандл PostgreSQL на старте и закрыть на остановке.
 
@@ -181,6 +194,7 @@ def create_app(
     app.state.backend = getattr(bundle, "backend", None) or chosen
     app.state.db_path = str(resolved)
     app.state.secure_cookies = bool(secure)
+    app.state.csrf_required = _flag_from_env("SHIELD_CSRF")
 
     def _probe() -> Any:
         """Объект для ``/api/ready``: бандл, а в демо — файл SQLite."""
@@ -188,7 +202,13 @@ def create_app(
             return app.state.bundle
         return LegacyProbe(resolved)
 
-    install_runtime(app, secure=bool(secure), probe=_probe)
+    install_runtime(
+        app,
+        secure=bool(secure),
+        probe=_probe,
+        csrf=app.state.csrf_required,
+        allowed_origins=_allowed_origins_from_env(),
+    )
 
     if contract_mode:
         # Режим контракта: единый набор роутов поверх StoreBundle.

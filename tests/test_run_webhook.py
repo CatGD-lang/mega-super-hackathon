@@ -1,0 +1,231 @@
+"""Тесты врезки бота в ingress-сервис: ``scripts/run_webhook.py``.
+
+Проверяем то, что легко сломать при правках: разбор токенов, создание
+``App`` строго один раз на бота и передачу апдейта в ``dispatcher.feed_update``.
+Сеть, БД и aiogram-транспорт не нужны: реестр приложений подменяется фейком.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_module() -> Any:
+    """Загрузить ``scripts/run_webhook.py`` как модуль (каталог не пакет)."""
+    name = "run_webhook_under_test"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = ROOT / "scripts" / "run_webhook.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+run_webhook = _load_module()
+
+
+# --- parse_tokens -----------------------------------------------------------
+
+
+def test_parse_tokens_empty():
+    assert run_webhook.parse_tokens(None) == {}
+    assert run_webhook.parse_tokens("") == {}
+
+
+def test_parse_tokens_single():
+    assert run_webhook.parse_tokens("123:AAbbCCdd") == {123: "123:AAbbCCdd"}
+
+
+def test_parse_tokens_many_with_spaces():
+    parsed = run_webhook.parse_tokens(" 1:aaa , 2:bbb ")
+    assert parsed == {1: "1:aaa", 2: "2:bbb"}
+
+
+def test_parse_tokens_keeps_token_intact():
+    """Токен содержит ``:`` — значение обязано остаться ровно таким, как в env."""
+    parsed = run_webhook.parse_tokens("777:123456:AAH-secret")
+    assert parsed[777] == "777:123456:AAH-secret"
+
+
+@pytest.mark.parametrize("raw", ["abc:token", "0:token", "-5:token", "12:"])
+def test_parse_tokens_rejects_bad(raw: str):
+    with pytest.raises(ValueError):
+        run_webhook.parse_tokens(raw)
+
+
+# --- AppRegistry ------------------------------------------------------------
+
+
+class _FakeBot:
+    def __init__(self) -> None:
+        self.session = SimpleNamespace(close=_noop)
+
+
+class _FakeDispatcher:
+    def __init__(self) -> None:
+        self.updates: list[dict[str, Any]] = []
+
+    async def feed_update(self, bot: Any, update: Any) -> None:
+        self.updates.append({"bot": bot, "update": update})
+
+
+class _FakeApp:
+    def __init__(self) -> None:
+        self.bot = _FakeBot()
+        self.dispatcher = _FakeDispatcher()
+        self.maintenance_started = False
+        self.closed = False
+
+    def start_maintenance(self) -> None:
+        self.maintenance_started = True
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def _noop(*_: Any, **__: Any) -> None:
+    return None
+
+
+def _registry_with(monkeypatch: pytest.MonkeyPatch, tokens: dict[int, str]) -> Any:
+    """Реестр, у которого ``build_app`` подменён на фейк (без БД и aiogram)."""
+    from app.utils.settings import Settings
+
+    registry = run_webhook.AppRegistry(
+        settings=Settings(bot_token="1:token", allowed_chat_ids=()),
+        tokens=tokens,
+    )
+    created: list[Any] = []
+
+    async def fake_build_app(settings: Any) -> Any:
+        app = _FakeApp()
+        app.settings = settings
+        created.append(app)
+        return app
+
+    monkeypatch.setattr("app.bot.build_app", fake_build_app)
+    return registry, created
+
+
+async def test_registry_builds_app_once_per_bot(monkeypatch: pytest.MonkeyPatch):
+    registry, created = _registry_with(monkeypatch, {5: "5:tok"})
+    first = await registry.get(5)
+    second = await registry.get(5)
+    assert first is second
+    assert len(created) == 1
+    assert first.maintenance_started is True
+    # Токен бота подставлен в настройки, остальное — из базовых.
+    assert first.settings.bot_token == "5:tok"
+    assert first.settings.allowed_chat_ids == ()
+
+
+async def test_registry_unknown_bot_returns_none(monkeypatch: pytest.MonkeyPatch):
+    registry, created = _registry_with(monkeypatch, {5: "5:tok"})
+    assert await registry.get(999) is None
+    assert created == []
+
+
+async def test_registry_falls_back_to_bot_token(monkeypatch: pytest.MonkeyPatch):
+    """Без явных токенов единственный бот берётся из ``BOT_TOKEN``."""
+    registry, created = _registry_with(monkeypatch, {})
+    app = await registry.get(1)
+    assert app is not None
+    assert len(created) == 1
+    assert await registry.get(2) is None
+
+
+async def test_registry_aclose_closes_every_app(monkeypatch: pytest.MonkeyPatch):
+    registry, created = _registry_with(monkeypatch, {1: "1:a", 2: "2:b"})
+    await registry.get(1)
+    await registry.get(2)
+    await registry.aclose()
+    assert [app.closed for app in created] == [True, True]
+    assert registry._apps == {}
+
+
+# --- make_handler -----------------------------------------------------------
+
+
+class _RegistryStub:
+    def __init__(self, apps: dict[int, Any]) -> None:
+        self.apps = apps
+
+    async def get(self, bot_id: int) -> Any:
+        return self.apps.get(bot_id)
+
+
+def _envelope(bot_id: int = 1, update_id: int = 42) -> Any:
+    return SimpleNamespace(
+        bot_id=bot_id,
+        update_id=update_id,
+        chat_id=-100,
+        payload={
+            "update_id": update_id,
+            "message": {
+                "message_id": 1,
+                "date": 0,
+                "chat": {"id": -100, "type": "supergroup", "title": "чат"},
+                "from": {"id": 1, "is_bot": False, "first_name": "Аня"},
+                "text": "привет",
+            },
+        },
+    )
+
+
+async def test_handler_feeds_update_into_dispatcher():
+    app = _FakeApp()
+    handler = run_webhook.make_handler(_RegistryStub({1: app}))
+    await handler(_envelope())
+    assert len(app.dispatcher.updates) == 1
+    assert app.dispatcher.updates[0]["bot"] is app.bot
+
+
+async def test_handler_skips_unknown_bot():
+    app = _FakeApp()
+    handler = run_webhook.make_handler(_RegistryStub({1: app}))
+    await handler(_envelope(bot_id=7))
+    assert app.dispatcher.updates == []
+
+
+async def test_handler_swallows_errors():
+    """Исключение обработчика не должно рвать воркер шарда."""
+
+    class _Boom(_FakeApp):
+        async def _raise(self, *_: Any, **__: Any) -> None:
+            raise RuntimeError("boom")
+
+    app = _Boom()
+    app.dispatcher.feed_update = app._raise  # type: ignore[method-assign]
+    handler = run_webhook.make_handler(_RegistryStub({1: app}))
+    await handler(_envelope())  # не бросает
+
+
+async def test_handler_rejects_broken_payload():
+    """Битый payload логируется, но не вылетает наружу."""
+    app = _FakeApp()
+    handler = run_webhook.make_handler(_RegistryStub({1: app}))
+    envelope = _envelope()
+    envelope.payload = {"no_update_id": True}
+    await handler(envelope)
+    assert app.dispatcher.updates == []
+
+
+# --- build_app --------------------------------------------------------------
+
+
+def test_build_app_wires_routes():
+    app = run_webhook.build_app({1: "s"}, shards=2, queue_size=10, secure=False)
+    paths = {getattr(route, "path", "") for route in app.routes}
+    assert "/tg/{bot_id}/webhook" in paths
+    assert "/healthz" in paths

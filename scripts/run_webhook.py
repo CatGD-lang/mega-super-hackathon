@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -41,9 +42,14 @@ from app.transport.webhook import (  # noqa: E402
     UpdateEnvelope,
     WebhookReceiver,
 )
+from app.utils.settings import Settings  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 # Переменная окружения со списком ``bot_id:secret`` (алиас ``--bots``).
 ENV_SECRETS = "SHIELD_WEBHOOK_SECRETS"
+# Переменная окружения со списком ``bot_id:token`` (алиас ``--tokens``).
+ENV_TOKENS = "SHIELD_BOT_TOKENS"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8091
@@ -99,17 +105,128 @@ class MultiBotReceiver:
         return await receiver.handle(bot_id, payload, secret_header)
 
 
-async def handle_update(envelope: UpdateEnvelope) -> None:
-    """Обработчик апдейта на шарде (заглушка точки врезки).
+def parse_tokens(raw: str | None) -> dict[int, str]:
+    """Разобрать список ``bot_id:token`` через запятую (env ``SHIELD_BOT_TOKENS``).
 
-    Сюда врезается сборка из ``app/bot.py``: ``Dispatcher``/``Middlewares``
-    создаются один раз на процесс, а на каждый апдейт вызывается
-    ``await dispatcher.feed_update(bot, Update(...))``. Сам ``app/bot.py`` этот
-    скрипт не трогает — точка врезки помечена ниже.
+    Токен Telegram сам имеет вид ``<bot_id>:<секрет>``, поэтому значение берётся
+    строкой целиком, а ключом становится числовой префикс до первого двоеточия.
     """
-    # TODO(оркестратор): заменить заглушку на реальную обработку, например:
-    #   manager = create_manager(...)   # из app/bot.py, один раз на процесс
-    #   await manager.dispatch(envelope)
+    tokens: dict[int, str] = {}
+    if not raw:
+        return tokens
+    for chunk in raw.split(","):
+        item = chunk.strip()
+        if not item:
+            continue
+        bot_part, _, secret = item.partition(":")
+        try:
+            bot_id = int(bot_part.strip())
+        except ValueError as exc:
+            raise ValueError(f"некорректный bot_id: {bot_part!r}") from exc
+        if bot_id <= 0:
+            raise ValueError(f"bot_id должен быть > 0: {bot_id}")
+        if not secret.strip():
+            raise ValueError(f"пустой токен для бота {bot_id}")
+        tokens[bot_id] = item
+    return tokens
+
+
+class AppRegistry:
+    """Один ``App`` (``Dispatcher`` + ``Bot`` + БД) на бота, лениво и один раз.
+
+    Сборка приложения дорогая (БД, миграции, восстановление очереди удалений),
+    поэтому она делается на первом апдейте конкретного бота, а не на старте
+    ingress-сервиса. Настройки берутся из окружения, отличается только токен.
+    """
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        tokens: dict[int, str] | None = None,
+    ) -> None:
+        self._settings = settings
+        self._tokens = dict(tokens or {})
+        self._apps: dict[int, Any] = {}
+        self._lock = asyncio.Lock()
+
+    @property
+    def tokens(self) -> dict[int, str]:
+        """Карта ``bot_id -> токен`` (при отсутствии env — из ``BOT_TOKEN``)."""
+        if not self._tokens:
+            token = self.resolve_settings().bot_token
+            bot_id = int(token.partition(":")[0])
+            self._tokens = {bot_id: token}
+        return self._tokens
+
+    def resolve_settings(self) -> Settings:
+        """Настройки процесса: переданные явно или из окружения (один раз)."""
+        if self._settings is None:
+            from app.utils.settings import load_settings
+
+            self._settings = load_settings()
+        return self._settings
+
+    async def get(self, bot_id: int) -> Any:
+        """Приложение бота ``bot_id`` или ``None``, если бот не настроен."""
+        app = self._apps.get(bot_id)
+        if app is not None:
+            return app
+        token = self.tokens.get(bot_id)
+        if token is None:
+            return None
+        async with self._lock:
+            app = self._apps.get(bot_id)
+            if app is not None:
+                return app
+            from dataclasses import replace
+
+            from app.bot import build_app as build_bot_app
+
+            settings = replace(self.resolve_settings(), bot_token=token)
+            app = await build_bot_app(settings)
+            app.start_maintenance()
+            self._apps[bot_id] = app
+            return app
+
+    async def aclose(self) -> None:
+        """Закрыть приложения всех ботов (БД, сессии, фоновые задачи)."""
+        for bot_id, app in list(self._apps.items()):
+            try:
+                await app.close()
+            except Exception:
+                logger.exception("не удалось закрыть приложение бота %s", bot_id)
+        self._apps.clear()
+
+
+def make_handler(registry: AppRegistry) -> Any:
+    """Точка врезки: превратить апдейт из очереди шарда в ``feed_update``.
+
+    Ошибка обработки одного апдейта логируется и не рвёт воркер шарда:
+    Telegram уже получил 200, повторной доставки не будет.
+    """
+
+    async def handle_update(envelope: UpdateEnvelope) -> None:
+        from aiogram.types import Update
+
+        app = await registry.get(envelope.bot_id)
+        if app is None:
+            logger.warning("апдейт для незарегистрированного бота %s", envelope.bot_id)
+            return
+        try:
+            update = Update.model_validate(envelope.payload)
+            await app.dispatcher.feed_update(app.bot, update)
+        except Exception:
+            logger.exception(
+                "ошибка обработки апдейта bot=%s update=%s",
+                envelope.bot_id,
+                envelope.update_id,
+            )
+
+    return handle_update
+
+
+async def handle_update(envelope: UpdateEnvelope) -> None:
+    """Заглушка обработчика для тестов и ``--dry-run`` (ничего не делает)."""
     _ = envelope
     await asyncio.sleep(0)
 
@@ -127,18 +244,29 @@ def build_components(
     return router, MultiBotReceiver(receivers)
 
 
-def build_app(bots: dict[int, str | None], *, shards: int, queue_size: int, secure: bool) -> Any:
+def build_app(
+    bots: dict[int, str | None],
+    *,
+    shards: int,
+    queue_size: int,
+    secure: bool,
+    tokens: dict[int, str] | None = None,
+    registry: AppRegistry | None = None,
+) -> Any:
     """Собрать ASGI-приложение с поднятием воркеров шардов в lifespan."""
     router, receiver = build_components(bots, shards=shards, queue_size=queue_size)
+    apps = registry if registry is not None else AppRegistry(tokens=tokens)
+    handler = make_handler(apps)
 
     @asynccontextmanager
     async def lifespan(_: Any) -> Any:
         """Поднять воркеры шардов на старте и мягко остановить на выходе."""
-        await router.start(handle_update)
+        await router.start(handler)
         try:
             yield
         finally:
             await router.stop()
+            await apps.aclose()
 
     return create_transport_app(receiver, secure=secure, lifespan=lifespan)
 
@@ -168,6 +296,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--queue-size", type=int, default=DEFAULT_QUEUE_SIZE, help="размер очереди шарда"
     )
+    parser.add_argument(
+        "--tokens",
+        default=os.environ.get(ENV_TOKENS),
+        help=f"список bot_id:token через запятую (или env {ENV_TOKENS}; по умолчанию BOT_TOKEN)",
+    )
     parser.add_argument("--secure", action="store_true", help="включить HSTS (сервис за HTTPS)")
     parser.add_argument(
         "--dry-run", action="store_true", help="только собрать приложение и показать маршруты"
@@ -188,14 +321,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.shards < 1 or args.queue_size < 1:
         print("ошибка: --shards и --queue-size должны быть >= 1", file=sys.stderr)  # noqa: T201
         return 2
+    try:
+        tokens = parse_tokens(args.tokens)
+    except ValueError as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)  # noqa: T201 - CLI-вывод
+        return 2
 
     configure_logging(level="INFO", json=True)
-    app = build_app(bots, shards=args.shards, queue_size=args.queue_size, secure=args.secure)
+    app = build_app(
+        bots,
+        shards=args.shards,
+        queue_size=args.queue_size,
+        secure=args.secure,
+        tokens=tokens,
+    )
 
     if args.dry_run:
         _print_routes(app)
         print(  # noqa: T201 - CLI-вывод
-            f"ботов: {len(bots)}, шардов: {args.shards}, очередь: {args.queue_size}"
+            f"ботов: {len(bots)}, шардов: {args.shards}, очередь: {args.queue_size}, "
+            f"токенов: {len(tokens) or 'из BOT_TOKEN'}"
         )
         return 0
 
