@@ -15,8 +15,10 @@ SQL-миграции (``Migration``) по одной, в объявленном 
   корректно; ``CONCURRENTLY``/``VACUUM`` отклоняются на входе;
 * сериализация — **транзакционный** advisory-лок на текущую схему
   (``pg_advisory_xact_lock``): лок снимает коммит/откат самой PG, поэтому отмена
-  или сбой не могут оставить его висеть на соединении пула — в отличие от
-  session-level ``pg_advisory_lock``, которому нужен явный unlock;
+  или сбой не могут оставить его висеть на сессии пула;
+* если после batch соединение всё же осталось в транзакции (прерванный rollback,
+  неизвестное состояние), runner синхронно ``terminate()``-ит его: фонового
+  ROLLBACK нет, отмена не глотается, первичная ошибка не маскируется;
 * runner занимает соединение целиком: если caller уже в транзакции — отказ
   (``ValidationError``), иначе batch молча вложился бы в чужую транзакцию;
 * план пересчитывается **под локом**, поэтому второй процесс видит уже
@@ -41,7 +43,6 @@ SQLite не затрагивается: там остаётся ``app/db/databas
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import re
@@ -135,6 +136,10 @@ class HistoryError(ValueError):
 
 class LedgerError(ValueError):
     """Таблица учёта отсутствует или не имеет нужных колонок."""
+
+
+class ConnectionStateError(RuntimeError):
+    """Batch завершился, но соединение осталось грязным и было terminate()-нуто."""
 
 
 def checksum_sql(sql: str) -> str:
@@ -515,6 +520,11 @@ async def apply_registry(
     транзакционный advisory-лок входят в неё одной единицей: ошибка или отмена
     откатывает batch целиком (ранее зафиксированные batch-и остаются), лок
     снимается откатом PG. Несовместимая история — ``HistoryError`` до DDL.
+
+    После выхода из batch соединение обязано быть вне транзакции. Если отмена
+    или сбой оставили его в транзакции (или состояние не проверяется), runner
+    синхронно ``terminate()``-ит соединение — в пул оно не вернётся; первичная
+    ошибка при этом не маскируется, ``CancelledError`` не глотается.
     """
     _require_conn(conn, "apply_registry")
     if not isinstance(registry, MigrationRegistry):
@@ -546,8 +556,12 @@ async def apply_registry(
                 )
                 applied.append(migration.version)
             already = current.applied_versions
-    finally:
-        await _recover_idle(conn, "apply_registry")
+    except BaseException:
+        # Отмену и первичную ошибку не глотаем и не маскируем: только страхуем
+        # соединение от повторного использования.
+        _finish_batch(conn, "apply_registry", fatal=False)
+        raise
+    _finish_batch(conn, "apply_registry", fatal=True)
     if applied:
         log.info("pg migrations applied: %s", ", ".join(applied))
     return ApplyResult(
@@ -594,36 +608,48 @@ def _require_idle(conn: Any, where: str) -> None:
         )
 
 
-async def _recover_idle(conn: Any, where: str) -> None:
-    """Страховка после отмены: докатить ROLLBACK, если контекст не успел.
+def _dirty_reason(conn: Any) -> str | None:
+    """Почему соединение нельзя возвращать в пул; ``None`` — чисто.
 
-    Лок транзакционный, но незакрытая транзакция на пуловом соединении держала
-    бы его и отравила бы следующего пользователя. Откат идёт под
-    ``asyncio.shield``: повторная отмена не обрывает ROLLBACK, а ошибка отката —
-    ``critical`` (соединение нельзя возвращать в пул), а не тихий ``warning``.
+    Неизвестное состояние трактуется как грязное: лучше убить соединение, чем
+    отдать в пул транзакцию с удерживаемым xact-локом.
     """
     try:
         active = _in_transaction(conn)
     except ValidationError as exc:
-        log.error("%s: состояние транзакции не проверено: %s", where, exc)
+        return f"состояние транзакции не проверено: {exc}"
+    return "соединение осталось в транзакции" if active else None
+
+
+def _finish_batch(conn: Any, where: str, *, fatal: bool) -> None:
+    """Гарантировать, что соединение вне транзакции, иначе ``terminate()``.
+
+    Фонового ROLLBACK нет: caller может сразу вернуть ``conn`` в пул, поэтому
+    единственная безопасная реакция — синхронно закрыть соединение. ``fatal``
+    (успешный путь) превращает грязное состояние в ``ConnectionStateError``;
+    при уже летящей первичной ошибке/отмене ничего не подменяется.
+    """
+    reason = _dirty_reason(conn)
+    if reason is None:
         return
-    if not active:
-        return
-    log.error("%s: соединение осталось в транзакции — аварийный ROLLBACK", where)
-    try:
-        await asyncio.shield(_rollback(conn))
-    except asyncio.CancelledError:
-        log.critical(
-            "%s: cleanup отменён — ROLLBACK дорабатывает в фоне; соединение не пуловать",
-            where,
+    _terminate(conn, where, reason)
+    if fatal:
+        raise ConnectionStateError(
+            f"{where}: {reason} — соединение terminate()-нуто, batch не подтверждён"
         )
-    except BaseException:  # noqa: BLE001 - соединение всё равно нельзя пускать в пул
-        log.critical("%s: аварийный ROLLBACK не удался — соединение грязное", where)
 
 
-async def _rollback(conn: Any) -> None:
-    """Откатить открытую транзакцию (используется только аварийным путём)."""
-    await conn.execute("ROLLBACK")
+def _terminate(conn: Any, where: str, reason: str) -> None:
+    """Синхронно закрыть соединение (asyncpg ``Connection``/``PoolConnectionProxy``)."""
+    log.critical("%s: %s — terminate() соединения", where, reason)
+    terminate = getattr(conn, "terminate", None)
+    if not callable(terminate):
+        log.critical("%s: нет terminate(); соединение нельзя гарантированно очистить", where)
+        return
+    try:
+        terminate()
+    except Exception:  # noqa: BLE001 - закрытие best effort, первичную ошибку не маскируем
+        log.critical("%s: terminate() не сработал", where, exc_info=True)
 
 
 __all__ = [
@@ -632,6 +658,7 @@ __all__ = [
     "LOCK_CLASSID",
     "MAX_VERSION_LENGTH",
     "ApplyResult",
+    "ConnectionStateError",
     "HistoryError",
     "LedgerError",
     "LedgerRow",

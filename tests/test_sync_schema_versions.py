@@ -20,6 +20,7 @@ from app.db.schema.versions import (
     LEGACY_SCHEMA_VERSION,
     LOCK_CLASSID,
     ApplyResult,
+    ConnectionStateError,
     HistoryError,
     LedgerError,
     LedgerRow,
@@ -76,6 +77,9 @@ class _FakeTransaction:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         session = self._session
         if exc_type is None:
+            if session.stuck_dirty:
+                # «Коммит» прошёл, но соединение всё ещё сообщает транзакцию.
+                return False
             session.depth -= 1
             session.xact_locks.clear()
             return False
@@ -102,6 +106,8 @@ class FakeSession:
         fail_marker: str = "boom",
         break_rollback: bool = False,
         cancel_on_lock: bool = False,
+        cancel_on_migration: bool = False,
+        stuck_dirty: bool = False,
     ) -> None:
         self.schema = schema
         self.ledger_exists = ledger_exists
@@ -110,10 +116,12 @@ class FakeSession:
         self.fail_marker = fail_marker
         self.break_rollback = break_rollback
         self.cancel_on_lock = cancel_on_lock
+        self.cancel_on_migration = cancel_on_migration
+        self.stuck_dirty = stuck_dirty
         self.depth = 0
         self.xact_locks: set[tuple[int, int]] = set()
         self.pending_rollback: tuple[Any, ...] | None = None
-        self.rollbacks = 0
+        self.terminated = False
         self.statements: list[tuple[str, int]] = []
         self.migration_sqls: list[str] = []
         self.ledger_queries: list[str] = []
@@ -122,6 +130,13 @@ class FakeSession:
 
     def is_in_transaction(self) -> bool:
         return self.depth > 0
+
+    def terminate(self) -> None:
+        """Синхронное закрытие: соединение больше не используется (как в asyncpg)."""
+        self.terminated = True
+        self.depth = 0
+        self.pending_rollback = None
+        self.xact_locks.clear()
 
     def snapshot(self) -> tuple[Any, ...]:
         return (self.ledger_exists, list(self.rows), list(self.migration_sqls))
@@ -167,16 +182,6 @@ class FakeSession:
     async def execute(self, sql: str, *params: Any) -> None:
         text = _normalise(sql)
         self.statements.append((sql, self.depth))
-        if text == "rollback":
-            self.rollbacks += 1
-            if self.pending_rollback is not None:
-                self.restore(self.pending_rollback)
-                self.pending_rollback = None
-            elif self.rows:
-                self.rows = []
-            self.depth = 0
-            self.xact_locks.clear()
-            return
         if text.startswith("create table if not exists") and "schema_migrations" in text:
             self.ledger_queries.append(sql)
             self.ledger_exists = True
@@ -192,6 +197,8 @@ class FakeSession:
                 raise RuntimeError("duplicate key value violates unique constraint")
             self.rows.append({"version": version, "applied_at": params[1], "checksum": params[2]})
             return
+        if self.cancel_on_migration and sql in {SQL_A, SQL_B}:
+            raise asyncio.CancelledError
         self.migration_sqls.append(sql)
 
 
@@ -371,7 +378,7 @@ async def test_apply_creates_ledger_applies_in_order_and_releases_lock() -> None
     assert all(row["applied_at"] == 1_700_000_000 for row in session.rows)
     assert session.migration_sqls == [item.sql for item in registry.migrations]
     assert session.xact_locks == set()
-    assert session.rollbacks == 0
+    assert session.terminated is False
     assert session.tx_kwargs == [{"isolation": "read_committed"}]
     # и DDL, и запись версии шли внутри batch-транзакции
     assert session.statements and all(depth > 0 for _, depth in session.statements)
@@ -462,11 +469,12 @@ async def test_apply_cancellation_at_lock_does_not_leak_xact_lock() -> None:
         await apply_registry(session, _registry(1))
     assert session.xact_locks == set()
     assert session.is_in_transaction() is False
+    assert session.terminated is False
     assert session.rows == []
 
 
-async def test_apply_recovers_if_rollback_was_interrupted() -> None:
-    """Если cleanup отменён и транзакция осталась, runner докатывает ROLLBACK."""
+async def test_apply_terminates_dirty_connection_keeping_primary_error() -> None:
+    """Прерванный rollback оставлял транзакцию живой: теперь conn terminate()-ится."""
     session = FakeSession(break_rollback=True)
     registry = MigrationRegistry(
         (
@@ -477,10 +485,31 @@ async def test_apply_recovers_if_rollback_was_interrupted() -> None:
     with pytest.raises(RuntimeError, match="boom"):
         await apply_registry(session, registry)
 
-    assert session.rollbacks == 1
+    assert session.terminated is True
     assert session.is_in_transaction() is False
     assert session.xact_locks == set()
-    assert session.rows == []
+    assert session.pending_rollback is None
+
+
+async def test_apply_cancellation_on_dirty_connection_is_reraised() -> None:
+    """Отмену не глотаем и не подменяем: CancelledError летит выше, conn закрыт."""
+    session = FakeSession(cancel_on_migration=True, break_rollback=True)
+    with pytest.raises(asyncio.CancelledError):
+        await apply_registry(session, _registry(1))
+
+    assert session.terminated is True
+    assert session.is_in_transaction() is False
+    assert session.xact_locks == set()
+
+
+async def test_apply_terminates_when_commit_left_transaction_open() -> None:
+    """Успешный batch с «грязным» соединением не возвращает ApplyResult в пул."""
+    session = FakeSession(stuck_dirty=True)
+    with pytest.raises(ConnectionStateError, match="terminate"):
+        await apply_registry(session, _registry(1))
+
+    assert session.terminated is True
+    assert session.xact_locks == set()
 
 
 async def test_apply_validates_inputs() -> None:
