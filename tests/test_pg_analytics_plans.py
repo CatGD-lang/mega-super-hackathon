@@ -236,7 +236,7 @@ async def _seed(conn: Any) -> None:
         INSERT INTO events (id, chat_id, org_id, message_id, user_id, verdict, score,
                             findings, action, rule_id, created_at)
         SELECT 900000 + g,
-               CASE WHEN g % 2 = 0 THEN $1 ELSE $2 END,
+               CASE WHEN g % 2 = 0 THEN $1::bigint ELSE $2::bigint END,
                $3,
                g,
                5000 + g % 50,
