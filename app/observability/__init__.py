@@ -8,10 +8,13 @@
 """
 
 from app.observability.context import (
+    RequestIdMiddleware,
     bind_request_id,
     current_request_id,
     new_request_id,
     request_id_var,
+    reset_request_id,
+    set_request_id,
 )
 from app.observability.logging import (
     EXTRA_ALLOWLIST,
@@ -32,6 +35,7 @@ __all__ = [
     "EXTRA_ALLOWLIST",
     "REGISTRY",
     "JsonFormatter",
+    "RequestIdMiddleware",
     "SlowQueryLogger",
     "bind_request_id",
     "build_ready",
@@ -44,4 +48,6 @@ __all__ = [
     "record_http_request",
     "render_metrics",
     "request_id_var",
+    "reset_request_id",
+    "set_request_id",
 ]

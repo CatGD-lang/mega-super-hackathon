@@ -125,8 +125,12 @@ PG-путь — заготовка в `bench/run.py::_bench_reads_pg` и раб�
 
 ## Известные ограничения
 
-- `incident_texts` генератором не заполняется (тексты инцидентов не влияют на
-  SLA чтений; `LEFT JOIN` остаётся корректным, поле `text` = `NULL`).
+- `incident_texts` заполняется только в PG-режиме (`populate_pg`): после каждой
+  пачки `events` тексты флаговых событий (review/block) пишутся одним
+  `INSERT ... SELECT ... FROM unnest(...) JOIN events`, `event_id` резолвится по
+  `(chat_id, message_id)`. Объём ограничен окном `--incident-texts-days`
+  (по умолчанию 30 дней — как ретеншен `/case`); выключается `--no-incident-texts`.
+  SQLite-путь тексты не пишет (SLA чтений они не меняют).
 - SQLite `dashboard_stats` не показатель production-скорости (см. выше).
 - Замеры одиночные, без параллельной нагрузки 100 rps — p95 latency как прокси
   пропускной способности; для честного rps нужен нагрузочный генератор (locust).
