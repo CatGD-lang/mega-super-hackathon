@@ -161,6 +161,7 @@ def create_app(
     pg_dsn: str | None = None,
     secure_cookies: bool | None = None,
     serve_site: bool = True,
+    sync_actions_queue: Any = None,
 ) -> FastAPI:
     """Фабрика приложения.
 
@@ -173,10 +174,14 @@ def create_app(
     ``bundle`` — готовый ``StoreBundle`` (тесты, скрипты): включает режим
     контракта независимо от ``SHIELD_STORE``. ``secure_cookies`` по умолчанию
     берётся из ``SHIELD_COOKIE_SECURE`` (флаг ``Secure`` у cookie сессии).
+    ``sync_actions_queue`` передаёт только сборка с запущенным воркером.
+    Штатный запуск не включает удаление автоматически.
     """
     resolved = Path(db_path) if db_path is not None else db_api.default_db_path()
     resolved = resolved.resolve()
     chosen = resolve_backend(bundle.backend if bundle is not None else backend)
+    if sync_actions_queue is not None and chosen != "pg":
+        raise ValueError("Website deletion requires PostgreSQL")
     contract_mode = bundle is not None or chosen == "pg"
     secure = _flag_from_env("SHIELD_COOKIE_SECURE") if secure_cookies is None else secure_cookies
     app = FastAPI(
@@ -216,6 +221,11 @@ def create_app(
         from web.api_bundle import bundle_router
 
         app.include_router(bundle_router(secure=bool(secure)))
+        if chosen == "pg":
+            from web.actions_api import actions_router, set_sync_actions_queue
+
+            set_sync_actions_queue(app, sync_actions_queue)
+            app.include_router(actions_router())
         if serve_site:
             app.mount("/", StaticFiles(directory=SITE_DIR, html=True), name="site")
         return app

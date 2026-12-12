@@ -38,7 +38,6 @@ from tests.test_sync_sqlite_baseline import (  # noqa: E402
     RecordingExecutor,
     _make_update,
 )
-from web.actions_api import actions_router, set_sync_actions_queue  # noqa: E402
 from web.app import create_app  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not available(), reason="SHIELD_PG_DSN не задан")
@@ -194,20 +193,23 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
             "SELECT id FROM portal_orgs WHERE owner_telegram_id = $1", FOREIGN_OWNER
         )
         app = create_app(
-            sqlite_path, backend="pg", pg_dsn=isolated_dsn, secure_cookies=False, serve_site=False
+            sqlite_path,
+            backend="pg",
+            pg_dsn=isolated_dsn,
+            secure_cookies=False,
+            sync_actions_queue=PgSyncDeleteStore(worker.pool),
         )
-        app.include_router(actions_router())
         async with app.router.lifespan_context(app):
-            set_sync_actions_queue(app, PgSyncDeleteStore(app.state.bundle.pool))
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://testserver"
             ) as client:
                 await _login(client, OWNER)
-                client.cookies.set("portal_csrf", "test-token")
+                profile = (await client.get("/api/auth/me")).raise_for_status().json()
+                assert profile["capabilities"]["delete_message"] is True
                 prefix = f"/api/orgs/{org_id}/actions"
                 key = {"event_id": event.id, "event_created_at": event.created_at}
-                headers = {"X-CSRF-Token": "test-token"}
+                headers = {"X-CSRF-Token": client.cookies["portal_csrf"]}
                 protected_id = await worker.store.events.add(
                     CHAT_ID,
                     message_id=74,
@@ -245,7 +247,8 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
 
                 client.cookies.clear()
                 await _login(client, FOREIGN_OWNER)
-                client.cookies.set("portal_csrf", "test-token")
+                await client.get("/api/auth/me")
+                headers = {"X-CSRF-Token": client.cookies["portal_csrf"]}
                 foreign_prefix = f"/api/orgs/{foreign_org}/actions"
                 assert (await client.get(f"{foreign_prefix}/{action_id}")).status_code == 404
                 foreign = await client.post(

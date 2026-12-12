@@ -35,8 +35,9 @@ from pydantic import BaseModel, Field
 
 from app.db.contract.errors import Unavailable
 from app.services import portal
+from web.actions_api import QUEUE_STATE
 from web.deps import get_bundle
-from web.security import clear_session_cookie, set_session_cookie
+from web.security import CSRF_COOKIE, clear_session_cookie, csrf_issue, set_session_cookie
 
 # Имя cookie сессии — совпадает с ``web.app.SESSION_COOKIE``/``web.security``.
 SESSION_COOKIE = "portal_sid"
@@ -308,12 +309,28 @@ def bundle_router(*, secure: bool | None = None) -> APIRouter:
         return {"authenticated": False}
 
     @router.get("/api/auth/me")
-    async def me(request: Request, bundle: Bundle) -> dict[str, Any]:
+    async def me(request: Request, response: Response, bundle: Bundle) -> dict[str, Any]:
         """Кто я: организации, активная, роль и права (гость — ``authenticated=False``)."""
         session = await _session(bundle, request)
         if session is None:
             return {"authenticated": False, "telegram_id": None, "orgs": []}
-        return await _me_payload(bundle, session)
+        profile = await _me_payload(bundle, session)
+        if (
+            getattr(request.app.state, QUEUE_STATE, None) is not None
+            and profile["active_org_id"] is not None
+            and portal.PERM_MODERATE in profile["permissions"]
+        ):
+            profile["capabilities"] = {"delete_message": True}
+            if not request.cookies.get(CSRF_COOKIE) and not request.app.state.csrf_required:
+                token, _ = csrf_issue()
+                response.set_cookie(
+                    CSRF_COOKIE,
+                    token,
+                    secure=request.app.state.secure_cookies,
+                    samesite="lax",
+                    max_age=43200,
+                )
+        return profile
 
     @router.post("/api/auth/redeem")
     async def redeem(body: RedeemBody, request: Request, bundle: Bundle) -> dict[str, Any]:
