@@ -77,19 +77,21 @@ ALL_PERMS: tuple[str, ...] = (
     PERM_CODES,
 )
 
+# Пресеты панели НЕ выдают moderate автоматически: право исполнения действий
+# получает только фактический владелец (portal_orgs.owner_telegram_id) при
+# проверке прав, остальные — лишь через явную кастомную роль с moderate.
+# Формальный member с role_key=owner (или admin) права moderate не получает.
+PRESET_PERMS: tuple[str, ...] = tuple(p for p in ALL_PERMS if p != PERM_MODERATE)
+
 # Готовые роли. ``key`` хранится в portal_members.role_key.
-# ``moderate`` (исполнение действий через сайт) есть только у owner/admin:
-# у analyst/viewer его нет, а кастомная роль получает его лишь когда владелец
-# явно перечислит ``moderate`` в ``perms`` — по умолчанию он не выдаётся.
 PRESETS: dict[str, dict[str, Any]] = {
-    "owner": {"name": "Владелец", "perms": ALL_PERMS},
+    "owner": {"name": "Владелец", "perms": PRESET_PERMS},
     "admin": {
         "name": "Администратор",
         "perms": (
             PERM_DASHBOARD,
             PERM_JOURNAL,
             PERM_QUARANTINE,
-            PERM_MODERATE,
             PERM_RULES,
             PERM_USERS,
             PERM_GRAPH,
@@ -117,13 +119,6 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 
 PRESET_ORDER = ("owner", "admin", "analyst", "viewer")
-
-# Момент включения права moderate (unix, UTC): 2026-12-12 21:51:36 +02:00
-# (запас 5 минут на деплой). Инвайт, выписанный раньше, выбирал роль, в которой
-# этого права ещё не было: погашение молча выдало бы новое право, поэтому старые
-# коды на роли с moderate отклоняются и перевыпускаются модератором. TTL инвайта
-# — 7 суток, так что окно ограничено; новые колонки/DDL не нужны.
-MODERATE_INVITE_EPOCH = 1_797_104_796
 
 
 class PortalError(Exception):
@@ -429,7 +424,15 @@ async def member_permissions(
     role_key = await get_membership(conn, org_id, telegram_id)
     if role_key is None:
         return []
-    return await role_permissions(conn, org_id, role_key)
+    perms = await role_permissions(conn, org_id, role_key)
+    # moderate даётся фактическому владельцу организации при проверке прав, а не
+    # пресету/роли: формальный member с role_key=owner им не наделяется. Так
+    # право не наследуется старыми ролями и не «протекает» через пресеты.
+    org = await get_org(conn, org_id)
+    if org is not None and org["owner_telegram_id"] == int(telegram_id):
+        if PERM_MODERATE not in perms:
+            perms.append(PERM_MODERATE)
+    return perms
 
 
 async def ensure_permission(
@@ -447,9 +450,10 @@ async def ensure_moderate_permission(
 
     Отдельная точка входа для write-эндпоинтов сайта (удалить, предупредить,
     забанить): они обязаны требовать ``PERM_MODERATE``, а не ``PERM_QUARANTINE``
-    — карантин доступен только для чтения. Проверка идёт по вычисленным правам
-    роли (пресет или кастомная из БД), поэтому кастомная роль без явного
-    ``moderate`` получает ``forbidden``.
+    — карантин доступен только для чтения. Право добавляется при проверке
+    только фактическому владельцу (``portal_orgs.owner_telegram_id``), поэтому
+    формальный member с ``role_key=owner`` и пресет admin его не получают;
+    кастомная роль без явного ``moderate`` получает ``forbidden``.
     """
     await ensure_permission(conn, org_id, telegram_id, PERM_MODERATE)
 
@@ -563,11 +567,10 @@ async def create_invite_code(
     # ``codes`` мало, чтобы позвать в admin/owner или роль с moderate.
     if PERM_MODERATE in perms:
         await ensure_moderate_permission(conn, org_id, telegram_id)
-    # Скрытая эскалация: роль владельца выдаёт только владелец организации.
+    # Роль владельца выдаётся только адресным connect-кодом (с проверкой
+    # привязки telegram_id), а не приглашением.
     if role_key == "owner":
-        org = await get_org(conn, org_id)
-        if org is None or org["owner_telegram_id"] != int(telegram_id):
-            raise PortalError("forbidden", "приглашение с ролью владельца выдаёт владелец")
+        raise PortalError("forbidden", "роль владельца выдаётся кодом подключения, не приглашением")
     return await _insert_code(conn, org_id, "invite", role_key, None, ttl, now)
 
 
@@ -595,15 +598,14 @@ async def redeem_code(
 
     role_key = str(row["role_key"])
     org_id = int(row["org_id"])
-    # Уже выписанные приглашения не переинтерпретируем: роль admin/owner теперь
-    # содержит moderate, которого при выдаче старого кода ещё не было. Такой
-    # код отклоняется (не гасится) и перевыпускается модератором.
-    if (
-        row["kind"] == "invite"
-        and int(row["created_at"]) < MODERATE_INVITE_EPOCH
-        and PERM_MODERATE in await role_permissions(conn, org_id, role_key)
-    ):
-        raise PortalError("code_reissue", "код выдан до включения права moderate — перевыпустите")
+    # Уже выписанные приглашения на роль владельца не погашаем никогда (время
+    # выдачи не важно): адресная привязка — только через connect-код. Код не
+    # гасим, чтобы его судьбу решал оркестратор/владелец, а не тихий redeem.
+    if row["kind"] == "invite" and str(row["role_key"]).strip().lower() == "owner":
+        raise PortalError(
+            "code_owner_invite",
+            "приглашение с ролью владельца отключено — используйте код подключения",
+        )
     # Погашение атомарное: проверка «не использован» и запись — один UPDATE.
     # Раньше два запроса подряд могли оба пройти проверку, и код срабатывал
     # дважды (или падал IntegrityError при одновременном вводе).

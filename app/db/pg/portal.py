@@ -38,7 +38,6 @@ from app.services.portal import (
     CONNECT_CODE_TTL,
     INVITE_CODE_TTL,
     MAX_ORGS_PER_OWNER,
-    MODERATE_INVITE_EPOCH,
     PERM_CODES,
     PERM_MODERATE,
     PERM_SETTINGS,
@@ -370,16 +369,14 @@ class PgPortalStore:
             perms = await self._role_permissions(conn, org_id, role_key)
             if not perms:
                 raise PortalError("role_missing", "роль не найдена")
+            # Роль владельца выдаётся только адресным connect-кодом.
+            if role_key == "owner":
+                raise PortalError(
+                    "forbidden", "роль владельца выдаётся кодом подключения, не приглашением"
+                )
             # Приглашение не выдаёт право, которого нет у приглашающего.
             if PERM_MODERATE in perms and PERM_MODERATE not in have:
                 raise PortalError("forbidden", "недостаточно прав")
-            # Роль владельца выдаёт только владелец организации.
-            if role_key == "owner":
-                owner = await conn.fetchval(
-                    "SELECT owner_telegram_id FROM portal_orgs WHERE id = $1", org_id
-                )
-                if owner is None or int(owner) != int(telegram_id):
-                    raise PortalError("forbidden", "приглашение с ролью владельца выдаёт владелец")
             return await self._insert_code(conn, org_id, "invite", role_key, None, ttl, now)
 
     async def redeem_code(
@@ -408,14 +405,15 @@ class PgPortalStore:
                 raise self._redeem_error(fresh, timestamp)
             org_id = int(row["org_id"])
             role_key = str(row["role_key"])
-            # Старые инвайты не переинтерпретируем: роль admin/owner теперь
-            # содержит moderate, которого при выдаче кода ещё не было. Транзакция
-            # откатит used_at, код останется негашёным для перевыпуска.
-            if row["kind"] == "invite" and int(row["created_at"]) < MODERATE_INVITE_EPOCH:
-                if PERM_MODERATE in await self._role_permissions(conn, org_id, role_key):
-                    raise PortalError(
-                        "code_reissue", "код выдан до включения права moderate — перевыпустите"
-                    )
+            # Старые/новые инвайты на специальную роль владельца не погашаем
+            # никогда (время выдачи не важно): привязка владельца идёт только
+            # адресным connect-кодом с проверкой telegram_id. Транзакция откатит
+            # used_at, код останется негашёным.
+            if row["kind"] == "invite" and role_key.strip().lower() == "owner":
+                raise PortalError(
+                    "code_owner_invite",
+                    "приглашение с ролью владельца отключено — используйте код подключения",
+                )
             await conn.execute(
                 "INSERT INTO portal_members(org_id, telegram_id, role_key, created_at) "
                 "VALUES ($1, $2, $3, $4) "
@@ -544,7 +542,16 @@ class PgPortalStore:
         role_key = await self._membership(conn, org_id, telegram_id)
         if role_key is None:
             return []
-        return await self._role_permissions(conn, org_id, role_key)
+        perms = await self._role_permissions(conn, org_id, role_key)
+        # moderate даётся фактическому владельцу (portal_orgs.owner_telegram_id)
+        # при проверке прав, а не пресету/роли: формальный member с
+        # role_key=owner и пресет admin его не получают.
+        owner = await conn.fetchval(
+            "SELECT owner_telegram_id FROM portal_orgs WHERE id = $1", int(org_id)
+        )
+        if owner is not None and int(owner) == int(telegram_id) and PERM_MODERATE not in perms:
+            perms.append(PERM_MODERATE)
+        return perms
 
     async def _insert_code(
         self,
