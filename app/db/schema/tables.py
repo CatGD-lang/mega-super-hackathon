@@ -13,7 +13,7 @@ Safety rules the rest of the package relies on:
 * tables are frozen: a registered entry cannot be mutated afterwards.
 
 Deliberately *not* modelled yet (later cards): identity/autoincrement,
-partitioning, foreign keys, ``org_id``-style derived columns.
+partitioning, ``org_id``-style derived columns.
 """
 
 from __future__ import annotations
@@ -25,10 +25,12 @@ from enum import Enum
 from types import MappingProxyType
 
 __all__ = [
+    "CHAT_FILTERS",
     "IMMUNITIES",
     "REGISTRY",
     "Column",
     "Index",
+    "Ref",
     "Registry",
     "Scalar",
     "SchemaError",
@@ -47,7 +49,7 @@ class SchemaError(ValueError):
 
 def check_name(kind: str, name: object) -> str:
     """Validate one identifier and return it unchanged."""
-    if not isinstance(name, str) or not NAME_RE.match(name):
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise SchemaError(f"{kind}: недопустимый идентификатор {name!r}")
     return name
 
@@ -56,6 +58,7 @@ class Scalar(str, Enum):
     """Storage-neutral column type; the dialect maps it to a real SQL type."""
 
     INT = "int"  # ids, counters, chat_id/user_id (fits in 64 bits)
+    INT32 = "int32"  # PostgreSQL INTEGER, например пороги
     EPOCH = "epoch"  # unix seconds, UTC - never a DATETIME
     REAL = "real"  # weights / scores
     TEXT = "text"
@@ -70,9 +73,10 @@ class Column:
     name: str
     scalar: Scalar
     nullable: bool = True
-    default: int | bool | str | None = None
+    default: int | float | bool | str | None = None
     enum: tuple[str, ...] = ()
     pk: int = 0
+    check: str | None = None  # статическое выражение из манифеста, как Index.where
 
     def __post_init__(self) -> None:
         check_name("column", self.name)
@@ -111,6 +115,25 @@ class Index:
 
 
 @dataclass(frozen=True, slots=True)
+class Ref:
+    """Внешний ключ; родительская таблица может быть вне манифеста."""
+
+    table: str
+    columns: tuple[str, ...]
+    target: tuple[str, ...]
+    on_delete: str = "NO ACTION"
+
+    def __post_init__(self) -> None:
+        check_name("referenced table", self.table)
+        if not self.columns or len(self.columns) != len(self.target):
+            raise SchemaError(f"{self.table}: несовпадающие колонки внешнего ключа")
+        for name in (*self.columns, *self.target):
+            check_name("foreign key column", name)
+        if self.on_delete not in ("NO ACTION", "CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT"):
+            raise SchemaError(f"{self.table}: недопустимый ON DELETE {self.on_delete!r}")
+
+
+@dataclass(frozen=True, slots=True)
 class Table:
     """A registered table: validated metadata, no side effects."""
 
@@ -120,6 +143,7 @@ class Table:
     #: Column carrying the tenant/org scope. ``None`` = unscoped. CRUD refuses
     #: to build generic access for a scoped table (fail-closed, see crud.py).
     scope_column: str | None = None
+    refs: tuple[Ref, ...] = ()
     _by_name: Mapping[str, Column] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -140,6 +164,10 @@ class Table:
             for name in index.columns:
                 if name not in seen:
                     raise SchemaError(f"{self.name}.{index.name}: неизвестная колонка {name}")
+        for ref in self.refs:
+            for name in ref.columns:
+                if name not in seen:
+                    raise SchemaError(f"{self.name}: неизвестная колонка внешнего ключа {name}")
         if self.scope_column is not None and self.scope_column not in seen:
             raise SchemaError(f"{self.name}: scope_column {self.scope_column} не существует")
         object.__setattr__(self, "_by_name", MappingProxyType(seen))
@@ -214,8 +242,22 @@ IMMUNITIES = Table(
     indexes=(Index("idx_immunities_until", ("until",)),),
 )
 
+#: Второй пилот: форма существующих таблиц в SQLite и PostgreSQL.
+CHAT_FILTERS = Table(
+    name="chat_filters",
+    columns=(
+        Column("chat_id", Scalar.INT, nullable=False, pk=1),
+        Column("detector", Scalar.TEXT, nullable=False, pk=2),
+        Column("enabled", Scalar.BOOL, nullable=False, default=True),
+        Column("weight", Scalar.REAL, nullable=False, default=1.0, check="weight >= 0"),
+        Column("threshold", Scalar.INT32, check="threshold IS NULL OR threshold BETWEEN 0 AND 100"),
+        Column("options_json", Scalar.JSON, nullable=False),
+    ),
+    refs=(Ref("chats", ("chat_id",), ("chat_id",), on_delete="CASCADE"),),
+)
+
 #: The only production registry. A new table is added here, next to its DDL.
-REGISTRY = Registry(IMMUNITIES)
+REGISTRY = Registry(IMMUNITIES, CHAT_FILTERS)
 
 
 def table(name: str) -> Table:

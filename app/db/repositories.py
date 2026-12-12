@@ -21,7 +21,7 @@ from app.db.contract.models import (  # noqa: F401
     Warning,
     WhitelistEntry,
 )
-from app.db.schema import IMMUNITIES_CRUD, SQLITE, Crud
+from app.db.schema import CHAT_FILTERS_CRUD, IMMUNITIES_CRUD, SQLITE, Crud, quote
 
 
 def _now(now: int | None) -> int:
@@ -107,6 +107,8 @@ class ChatRepository:
 
 
 class FilterRepository:
+    _CRUD = Crud(CHAT_FILTERS_CRUD, dialect=SQLITE)
+
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self.conn = conn
 
@@ -122,18 +124,16 @@ class FilterRepository:
     ) -> ChatFilter:
         if options is not None and not isinstance(options, dict):
             raise TypeError("options должен быть словарём")
-        payload = json.dumps(options or {}, ensure_ascii=False, sort_keys=True)
-        await self.conn.execute(
-            """
-            INSERT INTO chat_filters(chat_id, detector, enabled, weight, threshold, options_json)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(chat_id, detector) DO UPDATE SET
-                enabled = excluded.enabled,
-                weight = excluded.weight,
-                threshold = excluded.threshold,
-                options_json = excluded.options_json
-            """,
-            (chat_id, detector, int(bool(enabled)), weight, threshold, payload),
+        await self._CRUD.upsert(
+            self.conn,
+            {
+                "chat_id": chat_id,
+                "detector": detector,
+                "enabled": enabled,
+                "weight": weight,
+                "threshold": threshold,
+                "options_json": options or {},
+            },
         )
         await self.conn.commit()
         result = await self.get(chat_id, detector)
@@ -141,29 +141,25 @@ class FilterRepository:
         return result
 
     async def get(self, chat_id: int, detector: str) -> ChatFilter | None:
-        async with self.conn.execute(
-            "SELECT * FROM chat_filters WHERE chat_id = ? AND detector = ?",
-            (chat_id, detector),
-        ) as cur:
+        statement = self._CRUD.get_sql({"chat_id": chat_id, "detector": detector})
+        # JSON оставляем текстом: его разбирает общий DTO, как и на PG.
+        async with self.conn.execute(statement.sql, statement.params) as cur:
             row = await cur.fetchone()
         return ChatFilter.from_row(row) if row else None
 
     async def list(self, chat_id: int) -> list[ChatFilter]:
         async with self.conn.execute(
-            "SELECT * FROM chat_filters WHERE chat_id = ? ORDER BY detector",
+            f"SELECT {self._CRUD.select_columns} FROM {quote(self._CRUD.table.name)}"
+            " WHERE chat_id = ? ORDER BY detector",
             (chat_id,),
         ) as cur:
             rows = await cur.fetchall()
         return [ChatFilter.from_row(row) for row in rows]
 
     async def delete(self, chat_id: int, detector: str) -> bool:
-        async with self.conn.execute(
-            "DELETE FROM chat_filters WHERE chat_id = ? AND detector = ?",
-            (chat_id, detector),
-        ) as cur:
-            deleted = cur.rowcount
+        deleted = await self._CRUD.delete(self.conn, {"chat_id": chat_id, "detector": detector})
         await self.conn.commit()
-        return bool(deleted)
+        return deleted
 
 
 class WhitelistRepository:

@@ -1,4 +1,4 @@
-"""Metadata + SQL builder + ``immunities`` pilot (``app/db/schema``).
+"""Metadata, SQL builder and repository pilots (``app/db/schema``).
 
 Three kinds of proof, in this order:
 
@@ -17,10 +17,15 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+import asyncpg
 import pytest
 
-from app.db.database import MIGRATIONS_DIR, _split_statements, connect
+from app.db.contract.errors import Conflict
+from app.db.database import MIGRATIONS_DIR, _split_statements, connect, init_db
+from app.db.pg.moderation import FilterFacet, ImmunityFacet
+from app.db.repositories import ChatRepository, FilterRepository
 from app.db.schema import (
+    CHAT_FILTERS,
     IMMUNITIES,
     IMMUNITIES_CRUD,
     PG,
@@ -30,6 +35,7 @@ from app.db.schema import (
     Crud,
     CrudSpec,
     Index,
+    Ref,
     Registry,
     Scalar,
     SchemaError,
@@ -254,7 +260,6 @@ def test_second_description_is_data_only() -> None:
     registry = Registry(DEMO_NOTES)
     assert registry.names == ("demo_notes",)
     assert "demo_notes" not in REGISTRY
-    assert len(REGISTRY) == 1
 
     sqlite_ddl = SQLITE.ddl(DEMO_NOTES)
     assert '"pinned" INTEGER NOT NULL DEFAULT 0 CHECK ("pinned" IN (0, 1))' in sqlite_ddl[0]
@@ -407,7 +412,13 @@ class _FakePgConn:
 
     async def fetchrow(self, sql: str, *params: Any) -> Any:
         self.calls.append((sql, params))
+        if isinstance(self.row, Exception):
+            raise self.row
         return self.row
+
+    async def fetch(self, sql: str, *params: Any) -> list[Any]:
+        self.calls.append((sql, params))
+        return [self.row] if self.row is not None else []
 
     async def fetchval(self, sql: str, *params: Any) -> Any:
         self.calls.append((sql, params))
@@ -434,8 +445,6 @@ class _FakeStore:
 
 
 async def test_pg_facet_wiring_uses_builder_sql() -> None:
-    from app.db.pg.moderation import ImmunityFacet
-
     conn = _FakePgConn(
         row={"chat_id": 1, "user_id": 2, "until": 500, "granted_by": None, "created_at": 100}
     )
@@ -470,3 +479,149 @@ async def test_pg_facet_wiring_uses_builder_sql() -> None:
     purge_sql, purge_params = conn.calls[0]
     assert purge_sql.startswith('WITH purged AS (DELETE FROM "immunities"')
     assert purge_sql.endswith("RETURNING 1) SELECT COUNT(*) FROM purged")
+
+
+def test_chat_filter_ref_validation() -> None:
+    with pytest.raises(SchemaError, match="идентификатор"):
+        Ref("chats\n", ("chat_id",), ("chat_id",))
+    with pytest.raises(SchemaError, match="несовпадающие колонки"):
+        Ref("chats", ("chat_id",), ())
+    with pytest.raises(SchemaError, match="ON DELETE"):
+        Ref("chats", ("chat_id",), ("chat_id",), on_delete="INVALID")
+    with pytest.raises(SchemaError, match="неизвестная колонка внешнего ключа"):
+        Table("child", CHAT_FILTERS.columns, refs=(Ref("chats", ("missing",), ("chat_id",)),))
+
+
+async def test_chat_filter_sqlite_ddl_matches_migration(tmp_path: Path) -> None:
+    assert REGISTRY.get("chat_filters") is CHAT_FILTERS
+    script = (MIGRATIONS_DIR / "001_init.sql").read_text(encoding="utf-8")
+    chats, filters = _split_statements(script)[:2]
+    shapes = []
+    for name, ddl in (("reference", filters), ("generated", SQLITE.create_table(CHAT_FILTERS))):
+        conn = await connect(tmp_path / f"{name}.db")
+        try:
+            await conn.execute(chats)
+            await conn.execute(ddl)
+            shapes.append(await _schema_shape(conn, "chat_filters"))
+            await conn.execute(
+                "INSERT INTO chats(chat_id, created_at, updated_at) VALUES (1, 0, 0)"
+            )
+            await conn.execute("INSERT INTO chat_filters(chat_id, detector) VALUES (1, 'a')")
+            await conn.commit()
+            for assignment in ("enabled = 2", "weight = -1", "threshold = 101"):
+                with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                    await conn.execute(f"UPDATE chat_filters SET {assignment}")
+        finally:
+            await conn.close()
+    assert shapes[0] == shapes[1]
+
+
+async def test_chat_filter_sqlite_repository_preserves_behavior(tmp_path: Path) -> None:
+    conn = await connect(tmp_path / "filters.db")
+    try:
+        await init_db(conn)
+        chats = ChatRepository(conn)
+        filters = FilterRepository(conn)
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            await filters.upsert(1, "z")
+        await conn.rollback()
+        await chats.get_or_create(1)
+        await chats.get_or_create(2)
+        with pytest.raises(TypeError, match="словарём"):
+            await filters.upsert(1, "z", options=[])
+
+        options = {"я": "значение", "a": {"x": [1, False]}}
+        created = await filters.upsert(
+            1, "z", enabled=False, weight=2.5, threshold=100, options=options
+        )
+        assert await filters.get(1, "z") == created
+        assert (created.enabled, created.weight, created.threshold, created.options) == (
+            False,
+            2.5,
+            100,
+            options,
+        )
+        async with conn.execute("SELECT enabled, options_json FROM chat_filters") as cursor:
+            assert tuple(await cursor.fetchone()) == (
+                0,
+                '{"a": {"x": [1, false]}, "я": "значение"}',
+            )
+        await filters.upsert(2, "z")
+        await filters.upsert(1, "a")
+        updated = await filters.upsert(1, "z", options={"new": []})
+        assert (updated.enabled, updated.weight, updated.threshold, updated.options) == (
+            True,
+            1.0,
+            None,
+            {"new": []},
+        )
+        assert [item.detector for item in await filters.list(1)] == ["a", "z"]
+        assert await filters.delete(1, "a") is True
+        assert await filters.delete(1, "a") is False
+        await conn.execute("DELETE FROM chats WHERE chat_id = 1")
+        await conn.commit()
+        assert await filters.list(1) == []
+        assert await filters.get(2, "z") is not None
+    finally:
+        await conn.close()
+
+
+def test_chat_filter_pg_ddl() -> None:
+    ddl = PG.create_table(CHAT_FILTERS)
+    assert '"enabled" BOOLEAN NOT NULL DEFAULT true' in ddl
+    assert '"weight" DOUBLE PRECISION NOT NULL DEFAULT 1.0 CHECK (weight >= 0)' in ddl
+    assert '"threshold" INTEGER CHECK (threshold IS NULL OR threshold BETWEEN 0 AND 100)' in ddl
+    assert "\"options_json\" JSONB NOT NULL DEFAULT '{}'::jsonb" in ddl
+    assert 'PRIMARY KEY ("chat_id", "detector")' in ddl
+    assert 'FOREIGN KEY ("chat_id") REFERENCES "chats" ("chat_id") ON DELETE CASCADE' in ddl
+
+
+async def test_chat_filter_pg_facet_sql_and_params() -> None:
+    detector = "custom ' detector"
+    payload = '{"a": [true], "z": "тест"}'
+    conn = _FakePgConn(
+        row={
+            "chat_id": -5,
+            "detector": detector,
+            "enabled": False,
+            "weight": 2.0,
+            "threshold": None,
+            "options_json": payload,
+        },
+        scalar=1,
+    )
+    facet = FilterFacet(_FakeStore(conn))
+    dto = await facet.upsert(
+        -5, detector, enabled=False, weight=2, options={"z": "тест", "a": [True]}
+    )
+    sql, params = conn.calls[-1]
+    assert detector not in sql
+    assert params == (-5, detector, False, 2.0, None, payload)
+    assert params[2] is False and type(params[3]) is float
+    assert "VALUES ($1, $2, $3, $4, $5, $6::jsonb)" in sql
+    assert 'ON CONFLICT ("chat_id", "detector") DO UPDATE SET' in sql
+    assert '"options_json" = excluded."options_json"' in sql
+    assert sql.endswith('"options_json"::text AS "options_json"')
+    assert dto.enabled is False and dto.options == {"a": [True], "z": "тест"}
+    assert await facet.get(-5, detector) == dto
+    sql, params = conn.calls[-1]
+    assert '"options_json"::text AS "options_json"' in sql
+    assert sql.endswith('WHERE "chat_id" = $1 AND "detector" = $2')
+    assert params == (-5, detector)
+    assert await facet.list(-5) == [dto]
+    assert conn.calls[-1][0].endswith("WHERE chat_id = $1 ORDER BY detector")
+    assert conn.calls[-1][1] == (-5,)
+    assert await facet.delete(-5, detector) is True
+    assert conn.calls[-1] == (
+        'DELETE FROM "chat_filters" WHERE "chat_id" = $1 AND "detector" = $2 RETURNING 1',
+        (-5, detector),
+    )
+    conn.scalar = conn.row = None
+    assert await facet.get(-5, detector) is None
+    assert await facet.delete(-5, detector) is False
+    with pytest.raises(TypeError, match="словарём"):
+        await facet.upsert(-5, detector, options=[])
+    conn.row = asyncpg.ForeignKeyViolationError("missing chat")
+    with pytest.raises(Conflict, match="missing chat"):
+        await facet.upsert(-5, detector)
+    assert conn.calls[-1][1] == (-5, detector, True, 1.0, None, "{}")

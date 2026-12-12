@@ -22,9 +22,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.db.schema.dialects import SQLITE, Dialect, quote
-from app.db.schema.tables import IMMUNITIES, Column, Scalar, SchemaError, Table
+from app.db.schema.tables import CHAT_FILTERS, IMMUNITIES, Column, Scalar, SchemaError, Table
 
-__all__ = ["IMMUNITIES_CRUD", "Crud", "CrudSpec", "Statement"]
+__all__ = ["CHAT_FILTERS_CRUD", "IMMUNITIES_CRUD", "Crud", "CrudSpec", "Statement"]
 
 _CONFLICT_MODES = frozenset({"update", "nothing"})
 
@@ -127,7 +127,9 @@ class Crud:
         missing = [column.name for column in pk if column.name not in values]
         if missing:
             raise SchemaError(f"{self._table.name}: в ключе не хватает {missing}")
-        now_value = int(time.time()) if now is None else int(now)
+        now_value = (
+            (int(time.time()) if now is None else int(now)) if self._spec.now_fields else None
+        )
         columns = list(pk)
         params = [self._dialect.encode(column, values[column.name]) for column in pk]
         for name in self._spec.fields:
@@ -153,10 +155,13 @@ class Crud:
         return columns, params
 
     # -------------------------------------------------------- statements ---
+    @property
+    def select_columns(self) -> str:
+        return ", ".join(self._dialect.select_column(column) for column in self._table.columns)
+
     def get_sql(self, key: Mapping[str, Any]) -> Statement:
         where, params = self._where(self._key_params(key))
-        columns = ", ".join(quote(column.name) for column in self._table.columns)
-        sql = f"SELECT {columns} FROM {quote(self._table.name)} WHERE {where}"
+        sql = f"SELECT {self.select_columns} FROM {quote(self._table.name)} WHERE {where}"
         return Statement(sql, tuple(params))
 
     def upsert_sql(self, values: Mapping[str, Any], *, now: int | None = None) -> Statement:
@@ -172,7 +177,8 @@ class Crud:
         target = ", ".join(quote(column.name) for column in pk)
         names = ", ".join(quote(column.name) for column in columns)
         values_sql = ", ".join(
-            self._dialect.placeholder(position + 1) for position in range(len(columns))
+            self._dialect.insert_placeholder(column, position)
+            for position, column in enumerate(columns, start=1)
         )
         sql = f"INSERT INTO {quote(self._table.name)} ({names}) VALUES ({values_sql})"
         updates = [column for column in columns if not column.pk]
@@ -262,4 +268,10 @@ IMMUNITIES_CRUD = CrudSpec(
     table=IMMUNITIES,
     fields=("until", "granted_by", "created_at"),
     now_fields=("created_at",),
+)
+
+CHAT_FILTERS_CRUD = CrudSpec(
+    table=CHAT_FILTERS,
+    fields=tuple(column.name for column in CHAT_FILTERS.field_columns),
+    json_fields=("options_json",),
 )

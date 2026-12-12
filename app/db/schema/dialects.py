@@ -10,13 +10,13 @@ Rules:
 * identifiers come from :class:`~app.db.schema.tables.Column`/:class:`Table`
   objects and are always double-quoted; values are always bind parameters;
 * ``IF NOT EXISTS`` everywhere - the foundation is additive only;
-* ``create_table`` assumes the order of ``Table.columns`` (no FK yet, so no
-  dependency sorting).
+* ``create_table`` preserves column order; callers create FK parents first.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -50,12 +50,21 @@ class Dialect(ABC):
     def placeholder(self, position: int) -> str:
         """Bind placeholder for 1-based ``position``."""
 
+    def insert_placeholder(self, column: Column, position: int) -> str:
+        return self.placeholder(position)
+
+    def select_column(self, column: Column) -> str:
+        """Проекция в строковом формате существующих DTO."""
+        return quote(column.name)
+
     def literal(self, value: object) -> str:
         """Render a manifest value as a SQL literal (defaults, enum members)."""
         if isinstance(value, bool):
             return _bool_literal(value)
         if isinstance(value, int):
             return str(value)
+        if isinstance(value, float) and math.isfinite(value):
+            return repr(value)
         if isinstance(value, str):
             return "'" + value.replace("'", "''") + "'"
         raise SchemaError(f"недопустимый литерал {value!r}")
@@ -97,6 +106,8 @@ class Dialect(ABC):
         if column.enum:
             allowed = ", ".join(self.literal(value) for value in column.enum)
             checks.append(f"{quote(column.name)} IN ({allowed})")
+        if column.check is not None:
+            checks.append(column.check)
         return checks
 
     def column_sql(self, column: Column) -> str:
@@ -115,6 +126,13 @@ class Dialect(ABC):
         if pk:
             names = ", ".join(quote(column.name) for column in pk)
             lines.append(f"PRIMARY KEY ({names})")
+        for ref in table.refs:
+            columns = ", ".join(map(quote, ref.columns))
+            target = ", ".join(map(quote, ref.target))
+            lines.append(
+                f"FOREIGN KEY ({columns}) REFERENCES {quote(ref.table)} ({target})"
+                f" ON DELETE {ref.on_delete}"
+            )
         body = ",\n    ".join(lines)
         return f"CREATE TABLE IF NOT EXISTS {quote(table.name)} (\n    {body}\n);"
 
@@ -141,6 +159,7 @@ class SqliteDialect(Dialect):
     executable = True
     types = {
         Scalar.INT: "INTEGER",
+        Scalar.INT32: "INTEGER",
         Scalar.EPOCH: "INTEGER",
         Scalar.REAL: "REAL",
         Scalar.TEXT: "TEXT",
@@ -163,6 +182,7 @@ class PgDialect(Dialect):
     executable = False
     types = {
         Scalar.INT: "BIGINT",
+        Scalar.INT32: "INTEGER",
         Scalar.EPOCH: "BIGINT",
         Scalar.REAL: "DOUBLE PRECISION",
         Scalar.TEXT: "TEXT",
@@ -173,12 +193,19 @@ class PgDialect(Dialect):
     def placeholder(self, position: int) -> str:
         return f"${position}"
 
+    def insert_placeholder(self, column: Column, position: int) -> str:
+        placeholder = self.placeholder(position)
+        return f"{placeholder}::jsonb" if column.is_json else placeholder
+
+    def select_column(self, column: Column) -> str:
+        name = super().select_column(column)
+        return f"{name}::text AS {name}" if column.is_json else name
+
     def encode(self, column: Column, value: Any) -> Any:
-        if value is None:
-            return None
-        if column.scalar is Scalar.BOOL:
+        if value is not None and column.scalar is Scalar.BOOL:
             return bool(value)
-        return value  # asyncpg knows JSONB natively
+        # Стандартный кодек asyncpg принимает JSONB как JSON-текст, не dict.
+        return super().encode(column, value)
 
     def literal(self, value: object) -> str:
         if isinstance(value, bool):

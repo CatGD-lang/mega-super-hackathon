@@ -49,7 +49,7 @@ from app.db.contract.models import (
     now_ts,
 )
 from app.db.event_provenance import DeleteTarget, positive_bot_id
-from app.db.schema import IMMUNITIES_CRUD, PG, Crud
+from app.db.schema import CHAT_FILTERS_CRUD, IMMUNITIES_CRUD, PG, Crud, quote
 
 #: Колонки строк «как в SQLite» (row-конвенция контракта: те же имена, что у
 #: ``SELECT *`` в SQLite-эталоне, поэтому один ``from_row`` читает оба бэкенда).
@@ -58,7 +58,6 @@ CHAT_COLUMNS = (
     "mute_duration, ban_duration, log_channel_id, first_message_action, edit_policy, "
     "limit_action, limit_duration, org_id, added_by, created_at, updated_at"
 )
-FILTER_COLUMNS = "chat_id, detector, enabled, weight, threshold, options_json::text AS options_json"
 WHITELIST_COLUMNS = "chat_id, user_id, added_by, reason, created_at"
 WARNING_COLUMNS = (
     "id, chat_id, user_id, moderator_id, rule_id, reason, created_at, expires_at, revoked_at"
@@ -215,6 +214,8 @@ class ChatFacet(_Facet):
 class FilterFacet(_Facet):
     """Переопределения детекторов по чату (``chat_filters``)."""
 
+    _CRUD = Crud(CHAT_FILTERS_CRUD, dialect=PG)
+
     async def upsert(
         self,
         chat_id: int,
@@ -228,56 +229,42 @@ class FilterFacet(_Facet):
         if options is not None and not isinstance(options, dict):
             raise TypeError("options должен быть словарём")
         # options заменяются целиком (не мержатся): пустой словарь — валидное значение.
-        payload = json.dumps(options or {}, ensure_ascii=False, sort_keys=True)
+        statement = self._CRUD.upsert_sql(
+            {
+                "chat_id": chat_id,
+                "detector": detector,
+                "enabled": enabled,
+                "weight": float(weight),
+                "threshold": threshold,
+                "options_json": options or {},
+            }
+        )
         async with self._store.connection() as conn:
             row = await conn.fetchrow(
-                f"""
-                INSERT INTO chat_filters(chat_id, detector, enabled, weight, threshold,
-                                         options_json)
-                VALUES ($1, $2, $3, $4, $5, $6::jsonb)
-                ON CONFLICT (chat_id, detector) DO UPDATE SET
-                    enabled = EXCLUDED.enabled,
-                    weight = EXCLUDED.weight,
-                    threshold = EXCLUDED.threshold,
-                    options_json = EXCLUDED.options_json
-                RETURNING {FILTER_COLUMNS}
-                """,
-                chat_id,
-                detector,
-                bool(enabled),
-                float(weight),
-                threshold,
-                payload,
+                f"{statement.sql} RETURNING {self._CRUD.select_columns}", *statement.params
             )
         assert row is not None
         return ChatFilter.from_row(row)
 
     async def get(self, chat_id: int, detector: str) -> ChatFilter | None:
+        statement = self._CRUD.get_sql({"chat_id": chat_id, "detector": detector})
         async with self._store.connection() as conn:
-            row = await conn.fetchrow(
-                f"SELECT {FILTER_COLUMNS} FROM chat_filters WHERE chat_id = $1 AND detector = $2",
-                chat_id,
-                detector,
-            )
+            row = await conn.fetchrow(statement.sql, *statement.params)
         return ChatFilter.from_row(row) if row else None
 
     async def list(self, chat_id: int) -> list[ChatFilter]:
         async with self._store.connection() as conn:
             rows = await conn.fetch(
-                f"SELECT {FILTER_COLUMNS} FROM chat_filters WHERE chat_id = $1 ORDER BY detector",
+                f"SELECT {self._CRUD.select_columns} FROM {quote(self._CRUD.table.name)}"
+                " WHERE chat_id = $1 ORDER BY detector",
                 chat_id,
             )
         return [ChatFilter.from_row(row) for row in rows]
 
     async def delete(self, chat_id: int, detector: str) -> bool:
+        statement = self._CRUD.delete_sql({"chat_id": chat_id, "detector": detector})
         async with self._store.connection() as conn:
-            row = await conn.fetchval(
-                """
-                DELETE FROM chat_filters WHERE chat_id = $1 AND detector = $2 RETURNING 1
-                """,
-                chat_id,
-                detector,
-            )
+            row = await conn.fetchval(f"{statement.sql} RETURNING 1", *statement.params)
         return row is not None
 
 
