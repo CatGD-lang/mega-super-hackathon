@@ -240,11 +240,11 @@ class SqliteAnalyticsStore:
         return payload
 
     async def list_quarantine(self, *, limit=100, cursor=None, org_id=None):
-        payload = await self._api().list_quarantine(self.conn, limit=limit, org_id=org_id)
-        page, next_cursor = _slice(payload.get("items") or [], cursor, limit)
-        payload["items"] = page
-        payload["next_cursor"] = next_cursor
-        return payload
+        # Курсор отдаётся и принимается keyset-ом (как в PG-аналитике), поэтому
+        # страницы не «съезжают» при закрытии карантина между запросами.
+        return await self._api().list_quarantine(
+            self.conn, limit=limit, after=cursor, org_id=org_id
+        )
 
     async def dashboard_stats(self, *, days=14, now=None, org_id=None):
         return await self._api().dashboard_stats(self.conn, days=days, now=now, org_id=org_id)
@@ -256,22 +256,14 @@ class SqliteAnalyticsStore:
         return await self._api().link_graph(self.conn, chat_id=chat_id, limit=limit, org_id=org_id)
 
     async def list_users(self, *, chat_id=None, limit=200, cursor=None, org_id=None):
-        payload = await self._api().list_users(
-            self.conn, chat_id=chat_id, limit=limit, org_id=org_id
+        return await self._api().list_users(
+            self.conn, chat_id=chat_id, limit=limit, after=cursor, org_id=org_id
         )
-        page, next_cursor = _slice(payload.get("items") or [], cursor, limit)
-        payload["items"] = page
-        payload["next_cursor"] = next_cursor
-        return payload
 
     async def list_punishments(self, *, chat_id=None, limit=100, cursor=None, org_id=None):
-        payload = await self._api().list_punishments(
-            self.conn, chat_id=chat_id, limit=limit, org_id=org_id
+        return await self._api().list_punishments(
+            self.conn, chat_id=chat_id, limit=limit, after=cursor, org_id=org_id
         )
-        page, next_cursor = _slice(payload.get("items") or [], cursor, limit)
-        payload["items"] = page
-        payload["next_cursor"] = next_cursor
-        return payload
 
     async def ping(self) -> bool:
         try:

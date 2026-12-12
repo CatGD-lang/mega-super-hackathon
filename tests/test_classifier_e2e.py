@@ -22,6 +22,7 @@ from app.analysis.rules import load_ruleset
 from app.db.repositories import Repositories
 from app.services.actions import ActionKind
 from app.services.moderation import ModerationOutcome, ModerationRequest, ModerationService
+from app.services.strikes import Punishment
 
 URL = "http://127.0.0.1:8080/classify"
 RULESET = load_ruleset()
@@ -67,7 +68,7 @@ def _kinds(outcome: ModerationOutcome) -> list[ActionKind]:
     return [action.kind for action in outcome.actions]
 
 
-async def test_service_down_moderation_keeps_regex_verdict_and_breaker_opens(
+async def test_service_down_fails_closed_and_breaker_opens(
     db: aiosqlite.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     attempts: list[tuple[urllib.request.Request, float]] = []
@@ -90,14 +91,17 @@ async def test_service_down_moderation_keeps_regex_verdict_and_breaker_opens(
     assert not attempts  # без CLASSIFIER_URL бот в сеть не ходит
     actual = await _run(hybrid, HYBRID_CHAT, DOWN_TEXTS)
 
-    # Модерация продолжается на regex-вердикте: те же вердикты, действия и наказания.
+    # Fail-closed: отказ модели не ослабляет вердикт и не наказывает участника.
+    # Regex-находки при этом не теряются — score/findings совпадают с чистым прогоном.
     for text, want, got in zip(DOWN_TEXTS, expected, actual, strict=True):
-        assert got.verdict == want.verdict, text
-        assert _kinds(got) == _kinds(want), text
-        assert got.punishment == want.punishment, text
-    assert actual[0].verdict.action is VerdictAction.BLOCK  # type: ignore[union-attr]
-    assert _kinds(actual[0])[:2] == [ActionKind.DELETE, ActionKind.WARN]
-    assert actual[2].actions == ()
+        assert got.verdict.findings == want.verdict.findings, text
+        assert got.verdict.score == want.verdict.score, text
+        assert got.verdict.degraded is True, text
+        assert got.verdict.action is VerdictAction.REVIEW, text
+        assert _kinds(got) == [ActionKind.NOTIFY_ADMINS], text
+        assert got.punishment is Punishment.NONE, text
+    assert actual[0].verdict.score == 80  # block по regex сохранил оценку
+    assert actual[2].verdict.score == 0  # «чистый» текст тоже уходит в карантин
 
     # Запросы шли через настоящий транспорт адаптера: URL, JSON-тело, таймаут из настроек.
     request, timeout = attempts[0]

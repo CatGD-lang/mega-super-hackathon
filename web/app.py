@@ -517,6 +517,7 @@ def create_app(
         rule_id: str | None = None,
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
+        after: str | None = None,
     ) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
             org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["events"])
@@ -527,17 +528,27 @@ def create_app(
                 rule_id=rule_id,
                 limit=limit,
                 offset=offset,
+                after=after,
                 org_id=org_id if scoped else None,
             )
 
         return await _fetch(call)
 
     @app.get("/api/quarantine")
-    async def quarantine(request: Request, limit: int = Query(default=100, ge=1, le=500)):
+    async def quarantine(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        after: str | None = None,
+    ):
         async def call(conn: Any) -> dict[str, Any]:
             org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["quarantine"])
             return await db_api.list_quarantine(
-                conn, limit=limit, org_id=org_id if scoped else None
+                conn,
+                limit=limit,
+                offset=offset,
+                after=after,
+                org_id=org_id if scoped else None,
             )
 
         return await _fetch(call)
@@ -582,11 +593,16 @@ def create_app(
         request: Request,
         chat_id: int | None = None,
         limit: int = Query(default=200, ge=1, le=1000),
+        after: str | None = None,
     ) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
             org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["users"])
             return await db_api.list_users(
-                conn, chat_id=chat_id, limit=limit, org_id=org_id if scoped else None
+                conn,
+                chat_id=chat_id,
+                limit=limit,
+                after=after,
+                org_id=org_id if scoped else None,
             )
 
         return await _fetch(call)
@@ -596,11 +612,16 @@ def create_app(
         request: Request,
         chat_id: int | None = None,
         limit: int = Query(default=100, ge=1, le=500),
+        after: str | None = None,
     ) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
             org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["punishments"])
             return await db_api.list_punishments(
-                conn, chat_id=chat_id, limit=limit, org_id=org_id if scoped else None
+                conn,
+                chat_id=chat_id,
+                limit=limit,
+                after=after,
+                org_id=org_id if scoped else None,
             )
 
         return await _fetch(call)

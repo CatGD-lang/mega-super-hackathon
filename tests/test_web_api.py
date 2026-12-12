@@ -197,6 +197,72 @@ def test_users_and_punishments(client) -> None:
     assert puns["items"][0]["source"] == "auto"
 
 
+@pytest.fixture
+async def paged(seeded, db) -> TestClient:
+    """Вторые review-событие, участник и наказание: есть что листать курсором."""
+    repos = Repositories.from_connection(db)
+    base = int(time.time())
+    await repos.seen_users.touch(CHAT_ID, 777, username="petr", full_name="Пётр", now=base - 300)
+    await repos.events.add(
+        CHAT_ID,
+        verdict="review",
+        score=50,
+        findings=[{"rule_id": "flood", "category": "FLOOD", "score": 50}],
+        rule_id="flood",
+        now=base - 200,
+    )
+    await repos.punishments.add(CHAT_ID, 777, "ban", source="manual", now=base - 100)
+    await db.commit()
+    return TestClient(create_app(seeded["path"]))
+
+
+def test_events_cursor_pagination(paged) -> None:
+    first = paged.get("/api/events", params={"limit": 2}).json()
+    assert len(first["items"]) == 2
+    assert first["next_cursor"]
+
+    second = paged.get("/api/events", params={"limit": 2, "after": first["next_cursor"]}).json()
+    assert len(second["items"]) == 2
+    assert second["next_cursor"] is None
+
+    ids = [item["id"] for item in first["items"] + second["items"]]
+    assert len(ids) == 4 and len(set(ids)) == 4
+
+
+def test_events_garbage_cursor_means_first_page(paged) -> None:
+    page = paged.get("/api/events", params={"after": "not-a-cursor"}).json()
+    assert len(page["items"]) == 4
+
+
+def test_quarantine_cursor_keeps_queue_size(paged) -> None:
+    first = paged.get("/api/quarantine", params={"limit": 1}).json()
+    assert len(first["items"]) == 1
+    assert first["open"] == 2  # размер очереди, а не размер страницы
+    assert first["next_cursor"]
+
+    second = paged.get("/api/quarantine", params={"limit": 1, "after": first["next_cursor"]}).json()
+    assert len(second["items"]) == 1
+    assert second["open"] == 2
+    assert second["next_cursor"] is None
+    assert first["items"][0]["id"] != second["items"][0]["id"]
+
+
+def test_users_cursor_pagination(paged) -> None:
+    first = paged.get("/api/users", params={"limit": 1}).json()
+    second = paged.get("/api/users", params={"limit": 1, "after": first["next_cursor"]}).json()
+    assert first["items"][0]["user_id"] != second["items"][0]["user_id"]
+    assert second["next_cursor"] is None
+
+
+def test_punishments_cursor_pagination(paged) -> None:
+    first = paged.get("/api/punishments", params={"limit": 1}).json()
+    second = paged.get(
+        "/api/punishments", params={"limit": 1, "after": first["next_cursor"]}
+    ).json()
+    assert first["items"][0]["id"] != second["items"][0]["id"]
+    assert second["next_cursor"] is None
+
+
 def test_missing_database_returns_503(tmp_path) -> None:
     missing = TestClient(create_app(tmp_path / "absent.db"))
     assert missing.get("/api/health").status_code == 503

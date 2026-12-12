@@ -23,6 +23,7 @@ from typing import Any
 
 import aiosqlite
 
+from app.db.cursor import decode_after, encode_after
 from app.db.database import DEFAULT_DB_PATH
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -252,9 +253,15 @@ async def list_events(
     rule_id: str | None = None,
     limit: int = 100,
     offset: int = 0,
+    after: str | None = None,
     org_id: int | None = None,
 ) -> dict[str, Any]:
-    """Журнал инцидентов с фильтрами и пагинацией (join на текст инцидента)."""
+    """Журнал инцидентов с фильтрами и пагинацией (join на текст инцидента).
+
+    Два режима: legacy ``offset`` и keyset ``after`` (opaque-курсор из
+    ``next_cursor`` предыдущего ответа). Курсор важнее offset: он переживает
+    вставки новых строк и не требует дорогого ``OFFSET`` на больших журналах.
+    """
     where: list[str] = []
     params: list[Any] = []
     if org_id is not None:
@@ -269,12 +276,23 @@ async def list_events(
     if rule_id:
         where.append("e.rule_id = ?")
         params.append(rule_id)
+    keyset = decode_after(after)
+    if (
+        keyset is not None
+        and len(keyset) == 2
+        and isinstance(keyset[0], int)
+        and isinstance(keyset[1], int)
+    ):
+        where.append("(e.created_at < ? OR (e.created_at = ? AND e.id < ?))")
+        params.extend([keyset[0], keyset[0], keyset[1]])
+        offset = 0
     clause = f"WHERE {' AND '.join(where)}" if where else ""
 
     cur = await conn.execute(f"SELECT COUNT(*) AS n FROM events e {clause}", params)
     total_row = await cur.fetchone()
     await cur.close()
 
+    limit = _clamp(limit, 1, 500)
     cur = await conn.execute(
         f"""
         SELECT e.*, t.text AS incident_text
@@ -284,32 +302,78 @@ async def list_events(
         ORDER BY e.created_at DESC, e.id DESC
         LIMIT ? OFFSET ?
         """,
-        (*params, _clamp(limit, 1, 500), max(0, int(offset))),
+        (*params, limit + 1, max(0, int(offset))),
     )
-    items = [_event_row(row) for row in await cur.fetchall()]
+    rows = await cur.fetchall()
     await cur.close()
-    return {"total": int(total_row["n"]) if total_row else 0, "items": items}
+    has_more = len(rows) > limit
+    items = [_event_row(row) for row in rows[:limit]]
+    next_cursor = None
+    if has_more and items:
+        last = items[-1]
+        next_cursor = encode_after([last["created_at"], last["id"]])
+    return {
+        "total": int(total_row["n"]) if total_row else 0,
+        "items": items,
+        "next_cursor": next_cursor,
+    }
 
 
 async def list_quarantine(
-    conn: aiosqlite.Connection, *, limit: int = 100, org_id: int | None = None
+    conn: aiosqlite.Connection,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+    after: str | None = None,
+    org_id: int | None = None,
 ) -> dict[str, Any]:
-    """Очередь ручной проверки: review-события, ещё не закрытые модератором."""
+    """Очередь ручной проверки: review-события, ещё не закрытые модератором.
+
+    Поддерживает и legacy ``offset``, и keyset ``after``; при непустом
+    курсоре offset игнорируется.
+    """
     org_clause, org_params = _org_filter("e.chat_id", org_id, await _org_chat_ids(conn, org_id))
+    base = f"e.verdict = 'review' AND e.action NOT LIKE 'manual:%'{org_clause}"
+    cur = await conn.execute(f"SELECT COUNT(*) AS n FROM events e WHERE {base}", org_params)
+    open_row = await cur.fetchone()
+    await cur.close()
+    where = [base]
+    params: list[Any] = list(org_params)
+    keyset = decode_after(after)
+    if (
+        keyset is not None
+        and len(keyset) == 2
+        and isinstance(keyset[0], int)
+        and isinstance(keyset[1], int)
+    ):
+        where.append("(e.created_at < ? OR (e.created_at = ? AND e.id < ?))")
+        params.extend([keyset[0], keyset[0], keyset[1]])
+        offset = 0
+    limit = _clamp(limit, 1, 500)
     cur = await conn.execute(
         f"""
         SELECT e.*, t.text AS incident_text
         FROM events e
         LEFT JOIN incident_texts t ON t.event_id = e.id
-        WHERE e.verdict = 'review' AND e.action NOT LIKE 'manual:%'{org_clause}
+        WHERE {" AND ".join(where)}
         ORDER BY e.created_at DESC, e.id DESC
-        LIMIT ?
+        LIMIT ? OFFSET ?
         """,
-        (*org_params, _clamp(limit, 1, 500)),
+        (*params, limit + 1, max(0, int(offset))),
     )
-    items = [_event_row(row) for row in await cur.fetchall()]
+    rows = await cur.fetchall()
     await cur.close()
-    return {"open": len(items), "items": items}
+    has_more = len(rows) > limit
+    items = [_event_row(row) for row in rows[:limit]]
+    next_cursor = None
+    if has_more and items:
+        last = items[-1]
+        next_cursor = encode_after([last["created_at"], last["id"]])
+    return {
+        "open": int(open_row["n"]) if open_row else 0,
+        "items": items,
+        "next_cursor": next_cursor,
+    }
 
 
 async def dashboard_stats(
@@ -600,9 +664,15 @@ async def list_users(
     *,
     chat_id: int | None = None,
     limit: int = 200,
+    after: str | None = None,
     org_id: int | None = None,
 ) -> dict[str, Any]:
-    """Участники (seen_users) + активные наказания и роль в штате."""
+    """Участники (seen_users) + активные наказания и роль в штате.
+
+    Keyset-курсор ``after`` строится по ``(last_seen, chat_id, user_id)`` —
+    это полный ключ сортировки, поэтому страницы не перекрываются при
+    одинаковых ``last_seen`` у разных людей.
+    """
     where_parts: list[str] = []
     params: list[Any] = []
     if org_id is not None:
@@ -611,8 +681,16 @@ async def list_users(
     if chat_id is not None:
         where_parts.append("u.chat_id = ?")
         params.append(chat_id)
+    keyset = decode_after(after)
+    if keyset is not None and len(keyset) == 3 and all(isinstance(value, int) for value in keyset):
+        where_parts.append(
+            "(u.last_seen < ? OR (u.last_seen = ? AND (u.chat_id < ? OR "
+            "(u.chat_id = ? AND u.user_id < ?))))"
+        )
+        params.extend([keyset[0], keyset[0], keyset[1], keyset[1], keyset[2]])
     where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
     timestamp = _now()
+    limit = _clamp(limit, 1, 1000)
     cur = await conn.execute(
         f"""
         SELECT u.chat_id, u.user_id, u.username, u.full_name,
@@ -628,14 +706,20 @@ async def list_users(
         FROM seen_users u
         LEFT JOIN staff s ON s.chat_id = u.chat_id AND s.user_id = u.user_id
         {where}
-        ORDER BY u.last_seen DESC
+        ORDER BY u.last_seen DESC, u.chat_id DESC, u.user_id DESC
         LIMIT ?
         """,
-        (timestamp, timestamp, *params, _clamp(limit, 1, 1000)),
+        (timestamp, timestamp, *params, limit + 1),
     )
-    items = _rows(await cur.fetchall())
+    rows = await cur.fetchall()
     await cur.close()
-    return {"total": len(items), "items": items}
+    has_more = len(rows) > limit
+    items = _rows(rows[:limit])
+    next_cursor = None
+    if has_more and items:
+        last = items[-1]
+        next_cursor = encode_after([last["last_seen"], last["chat_id"], last["user_id"]])
+    return {"total": len(items), "items": items, "next_cursor": next_cursor}
 
 
 async def list_punishments(
@@ -643,25 +727,42 @@ async def list_punishments(
     *,
     chat_id: int | None = None,
     limit: int = 100,
+    after: str | None = None,
     org_id: int | None = None,
 ) -> dict[str, Any]:
     """Реестр наказаний (авто и ручных), сначала новые."""
     where_parts: list[str] = []
     params: list[Any] = []
     if org_id is not None:
-        where_parts.append("chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
+        where_parts.append("p.chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
         params.append(org_id)
     if chat_id is not None:
-        where_parts.append("chat_id = ?")
+        where_parts.append("p.chat_id = ?")
         params.append(chat_id)
+    keyset = decode_after(after)
+    if (
+        keyset is not None
+        and len(keyset) == 2
+        and isinstance(keyset[0], int)
+        and isinstance(keyset[1], int)
+    ):
+        where_parts.append("(p.created_at < ? OR (p.created_at = ? AND p.id < ?))")
+        params.extend([keyset[0], keyset[0], keyset[1]])
     where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    limit = _clamp(limit, 1, 500)
     cur = await conn.execute(
-        f"SELECT * FROM punishments {where} ORDER BY created_at DESC, id DESC LIMIT ?",
-        (*params, _clamp(limit, 1, 500)),
+        f"SELECT p.* FROM punishments p {where} ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
+        (*params, limit + 1),
     )
-    items = _rows(await cur.fetchall())
+    rows = await cur.fetchall()
     await cur.close()
-    return {"total": len(items), "items": items}
+    has_more = len(rows) > limit
+    items = _rows(rows[:limit])
+    next_cursor = None
+    if has_more and items:
+        last = items[-1]
+        next_cursor = encode_after([last["created_at"], last["id"]])
+    return {"total": len(items), "items": items, "next_cursor": next_cursor}
 
 
 # === END ===
