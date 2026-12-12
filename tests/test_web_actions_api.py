@@ -163,6 +163,9 @@ async def call(
     json: dict[str, Any] | None = None,
 ) -> Response:
     transport = ASGITransport(app=app)
+    if method == "POST":
+        cookies = {"portal_csrf": "csrf-token", **(cookies or {})}
+        headers = {"X-CSRF-Token": "csrf-token", **(headers or {})}
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         return await client.request(method, path, cookies=cookies, headers=headers, json=json)
 
@@ -296,13 +299,15 @@ async def test_post_maps_unavailable_to_503() -> None:
     assert response.status_code == 503
 
 
-async def test_post_requires_csrf_when_enabled() -> None:
+async def test_post_requires_csrf_even_when_globally_disabled() -> None:
     queue = FakeQueue(result=EnqueueResult(True, Action()))
-    app = build_app(queue, portal_store=allowed_portal(), csrf=True)
+    app = build_app(queue, portal_store=allowed_portal())
     path = f"/api/orgs/{ORG}/actions/delete-message"
     body = {"event_id": 1, "event_created_at": NOW}
 
-    denied = await call(app, "POST", path, cookies=auth_cookies(), json=body)
+    denied = await call(
+        app, "POST", path, cookies=auth_cookies(), headers={"X-CSRF-Token": ""}, json=body
+    )
     assert denied.status_code == 403
     assert queue.calls == []
 

@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Awaitable
 from typing import Any, TypeVar
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.db.contract.errors import Unavailable
@@ -38,6 +38,15 @@ ACTION_PERMISSION = portal.PERM_MODERATE
 
 #: Коды, которые публично считаются потенциально повторяемыми.
 RETRYABLE_CODES = frozenset({"network", "timeout", "flood_wait", "unconfirmed"})
+PUBLIC_ERROR_CODES = RETRYABLE_CODES | {
+    "forbidden",
+    "no_rights",
+    "chat_moved",
+    "internal",
+    "rejected",
+}
+PUBLIC_OUTCOMES = frozenset({"deleted", "already_absent"})
+MAX_BIGINT = 2**63 - 1
 
 #: Безопасный текст 503, когда очередь не подключена или БД недоступна.
 DISABLED_DETAIL = "очередь действий не подключена: нужен безопасный воркер"
@@ -51,8 +60,8 @@ class DeleteMessageBody(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    event_id: int = Field(gt=0)
-    event_created_at: int = Field(gt=0)
+    event_id: int = Field(strict=True, gt=0, le=MAX_BIGINT)
+    event_created_at: int = Field(strict=True, ge=0, le=MAX_BIGINT)
 
 
 def set_sync_actions_queue(app: Any, queue: Any | None) -> None:
@@ -104,14 +113,8 @@ def _request_id(request: Request) -> str | None:
     return getattr(request.state, "request_id", None)
 
 
-async def _require_csrf(request: Request) -> None:
-    """Double-submit CSRF для POST, если он включён настройкой приложения.
-
-    Middleware ``CrossOriginGuard`` делает то же самое; проверка в роутере
-    оставляет модуль самодостаточным при отдельном монтаже в тестах.
-    """
-    if not getattr(request.app.state, "csrf_required", False):
-        return
+def _require_csrf(request: Request) -> None:
+    """Destructive actions require CSRF even if global enforcement is off."""
     if not csrf_verify(request.cookies.get(CSRF_COOKIE), request.headers.get(CSRF_HEADER)):
         raise HTTPException(status_code=403, detail="нужен CSRF-токен")
 
@@ -130,6 +133,8 @@ def _error(action: Any) -> dict[str, Any] | None:
     code = action.last_error_code
     if code is None:
         return None
+    if code not in PUBLIC_ERROR_CODES:
+        code = "internal"
     return {"code": code, "retryable": code in RETRYABLE_CODES}
 
 
@@ -153,7 +158,7 @@ def _status(action: Any) -> dict[str, Any]:
         "updated_at": action.updated_at,
         "finished_at": action.finished_at,
     }
-    if action.result is not None:
+    if action.result in PUBLIC_OUTCOMES:
         data["outcome"] = action.result
     error = _error(action)
     if error is not None:
@@ -182,16 +187,16 @@ def actions_router(*, queue: Any | None = None) -> APIRouter:
 
     @router.post("/delete-message", status_code=202)
     async def enqueue_delete(
-        org_id: int,
         body: DeleteMessageBody,
         request: Request,
         response: Response,
-        _csrf: None = Depends(_require_csrf),  # noqa: B008
+        org_id: int = Path(gt=0, le=MAX_BIGINT),  # noqa: B008
         store: Any = Depends(_queue),  # noqa: B008
         bundle: Any = Depends(_bundle),  # noqa: B008
     ) -> dict[str, Any]:
         """Поставить удаление события в очередь; 202 — принято, не исполнено."""
         session = await _authorize(bundle, request, org_id)
+        _require_csrf(request)
         try:
             result = await store.enqueue(
                 org_id=org_id,
@@ -215,9 +220,9 @@ def actions_router(*, queue: Any | None = None) -> APIRouter:
 
     @router.get("/{action_id}")
     async def action_status(
-        org_id: int,
-        action_id: int,
         request: Request,
+        org_id: int = Path(gt=0, le=MAX_BIGINT),  # noqa: B008
+        action_id: int = Path(gt=0, le=MAX_BIGINT),  # noqa: B008
         store: Any = Depends(_queue),  # noqa: B008
         bundle: Any = Depends(_bundle),  # noqa: B008
     ) -> dict[str, Any]:
