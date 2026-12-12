@@ -234,7 +234,7 @@ async def test_report_command_uses_atomic_store_without_sqlite(monkeypatch) -> N
     msg = message()
     await cmd_report(msg, **kwargs)
 
-    assert pg.committed == ["claim", "chat", "event", "attach"]
+    assert pg.committed == ["claim", "chat", "event", "bump", "attach"]
     assert mod.review.get(EVENT) is not None
     assert [action.text for action in mod.executor.notices] == [ru.REPORT_ACCEPTED]
     assert bot.deleted == [(CHAT, msg.message_id)]
@@ -242,7 +242,7 @@ async def test_report_command_uses_atomic_store_without_sqlite(monkeypatch) -> N
 
     await cmd_report(message(), **kwargs)
 
-    assert pg.committed == ["claim", "chat", "event", "attach"]
+    assert pg.committed == ["claim", "chat", "event", "bump", "attach"]
     assert mod.executor.notices[-1].text == ru.REPORT_DUPLICATE
     assert len(mod.executor.cards) == 1
 
