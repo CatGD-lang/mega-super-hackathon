@@ -62,7 +62,7 @@ async def _event(
         await conn.fetchval(
             """
             INSERT INTO events (chat_id, org_id, bot_id, message_id, verdict, created_at)
-            VALUES ($1, $2, $3, $4, 'allow', $5)
+            VALUES ($1, $2, $3, $4, 'review', $5)
             RETURNING id
             """,
             chat_id,

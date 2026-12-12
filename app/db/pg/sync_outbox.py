@@ -75,6 +75,11 @@ _EVENT_SQL = """
 SELECT bot_id, chat_id, message_id
 FROM events
 WHERE id = $1 AND created_at = $2 AND org_id = $3
+  AND verdict = 'review' AND action NOT ILIKE 'manual:%'
+  AND NOT ('send_help' = ANY(string_to_array(action, '+')))
+  AND NOT findings @> '[{"category":"SELF_HARM"}]'::jsonb
+  AND NOT findings @> '[{"action_hint":"review_no_punish"}]'::jsonb
+  AND NOT findings @> '[{"sensitive":true}]'::jsonb
 """
 _CHAT_SQL = "SELECT org_id FROM chats WHERE chat_id = $1 FOR SHARE"
 # Одной блокировки строки мало: перенос со старым снимком не увидит hold.

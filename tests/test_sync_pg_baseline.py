@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 
@@ -20,11 +22,13 @@ from app.analysis.manager import create_manager  # noqa: E402
 from app.analysis.rules import load_ruleset  # noqa: E402
 from app.db.pg.incident_texts import PgIncidentTextStore  # noqa: E402
 from app.db.pg.store import open_pg_bundle  # noqa: E402
+from app.db.pg.sync_outbox import PgSyncDeleteStore  # noqa: E402
 from app.handlers import moderation  # noqa: E402
 from app.middlewares.context import ContextMiddleware  # noqa: E402
 from app.middlewares.seen_users import SeenUsersMiddleware  # noqa: E402
 from app.services.actions import ActionKind  # noqa: E402
 from app.services.moderation import ModerationService  # noqa: E402
+from app.services.sync_delete_worker import SyncDeleteWorker  # noqa: E402
 from app.utils.settings import Settings  # noqa: E402
 from tests.pg_support import PG_DSN, available  # noqa: E402
 from tests.test_sync_sqlite_baseline import (  # noqa: E402
@@ -34,6 +38,7 @@ from tests.test_sync_sqlite_baseline import (  # noqa: E402
     RecordingExecutor,
     _make_update,
 )
+from web.actions_api import actions_router, set_sync_actions_queue  # noqa: E402
 from web.app import create_app  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not available(), reason="SHIELD_PG_DSN не задан")
@@ -159,4 +164,94 @@ async def test_pg_bot_event_is_visible_only_to_its_org(
     finally:
         await worker.close()
 
+    assert not sqlite_path.exists()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
+    isolated_dsn: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmed: bool
+) -> None:
+    monkeypatch.setenv("SHIELD_PG_POOL", "2")
+    monkeypatch.setenv("SHIELD_CSRF", "0")
+    sqlite_path = tmp_path / "must-not-exist.db"
+    bot_id = 987654
+    origin = SimpleNamespace(id=bot_id, delete_message=AsyncMock(return_value=confirmed))
+    other = SimpleNamespace(id=bot_id + 1, delete_message=AsyncMock())
+    worker = await open_pg_bundle(isolated_dsn, pool_size=2)
+    try:
+        await worker.store.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+        for owner in (OWNER, FOREIGN_OWNER):
+            await worker.portal.register_account(owner, PASSWORD)
+            await worker.portal.create_org(owner, name=f"Организация {owner}")
+        await worker.portal.link_chat(CHAT_ID, OWNER)
+        event_id = await worker.store.events.add(
+            CHAT_ID, message_id=73, verdict="review", bot_id=bot_id
+        )
+        event = await worker.store.events.get(event_id)
+        assert event is not None
+        org_id = await worker.pool.fetchval("SELECT org_id FROM chats WHERE chat_id = $1", CHAT_ID)
+        foreign_org = await worker.pool.fetchval(
+            "SELECT id FROM portal_orgs WHERE owner_telegram_id = $1", FOREIGN_OWNER
+        )
+        app = create_app(
+            sqlite_path, backend="pg", pg_dsn=isolated_dsn, secure_cookies=False, serve_site=False
+        )
+        app.include_router(actions_router())
+        async with app.router.lifespan_context(app):
+            set_sync_actions_queue(app, PgSyncDeleteStore(app.state.bundle.pool))
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                await _login(client, OWNER)
+                client.cookies.set("portal_csrf", "test-token")
+                prefix = f"/api/orgs/{org_id}/actions"
+                key = {"event_id": event.id, "event_created_at": event.created_at}
+                headers = {"X-CSRF-Token": "test-token"}
+                protected_id = await worker.store.events.add(
+                    CHAT_ID,
+                    message_id=74,
+                    verdict="review",
+                    bot_id=bot_id,
+                    action="notify_admins+send_help",
+                    now=event.created_at,
+                )
+                assert (
+                    await client.post(
+                        f"{prefix}/delete-message",
+                        json={**key, "event_id": protected_id},
+                        headers=headers,
+                    )
+                ).status_code == 404
+                queued = await client.post(f"{prefix}/delete-message", json=key, headers=headers)
+                assert queued.status_code == 202, queued.text
+                action_id = queued.json()["action_id"]
+                status_url = f"{prefix}/{action_id}"
+                assert (await client.get(status_url)).json()["status"] == "queued"
+                assert not await SyncDeleteWorker(other, PgSyncDeleteStore(worker.pool)).run_once()
+                other.delete_message.assert_not_awaited()
+                assert await SyncDeleteWorker(origin, PgSyncDeleteStore(worker.pool)).run_once()
+                origin.delete_message.assert_awaited_once_with(chat_id=CHAT_ID, message_id=73)
+                status = (await client.get(status_url)).raise_for_status().json()
+                if confirmed:
+                    assert (status["status"], status["outcome"]) == ("succeeded", "deleted")
+                else:
+                    assert status["status"] == "failed"
+                    assert status["error"] == {"code": "unconfirmed", "retryable": False}
+                    assert "outcome" not in status
+                duplicate = await client.post(f"{prefix}/delete-message", json=key, headers=headers)
+                assert duplicate.status_code == 200 and duplicate.json()["action_id"] == action_id
+                assert not await SyncDeleteWorker(origin, PgSyncDeleteStore(worker.pool)).run_once()
+
+                client.cookies.clear()
+                await _login(client, FOREIGN_OWNER)
+                client.cookies.set("portal_csrf", "test-token")
+                foreign_prefix = f"/api/orgs/{foreign_org}/actions"
+                assert (await client.get(f"{foreign_prefix}/{action_id}")).status_code == 404
+                foreign = await client.post(
+                    f"{foreign_prefix}/delete-message", json=key, headers=headers
+                )
+                assert foreign.status_code == 404
+    finally:
+        await worker.close()
     assert not sqlite_path.exists()

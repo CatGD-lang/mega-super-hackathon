@@ -36,9 +36,12 @@ QUEUE_STATE = "sync_actions_queue"
 #: Право на постановку и чтение действий (не ``PERM_QUARANTINE``).
 ACTION_PERMISSION = portal.PERM_MODERATE
 
-#: Коды, которые публично считаются потенциально повторяемыми.
-RETRYABLE_CODES = frozenset({"network", "timeout", "flood_wait", "unconfirmed"})
+# Неопределённый результат не допускает повторной отправки.
+RETRYABLE_CODES = frozenset({"flood_wait"})
 PUBLIC_ERROR_CODES = RETRYABLE_CODES | {
+    "network",
+    "timeout",
+    "unconfirmed",
     "forbidden",
     "no_rights",
     "chat_moved",
@@ -135,7 +138,7 @@ def _error(action: Any) -> dict[str, Any] | None:
         return None
     if code not in PUBLIC_ERROR_CODES:
         code = "internal"
-    return {"code": code, "retryable": code in RETRYABLE_CODES}
+    return {"code": code, "retryable": code in RETRYABLE_CODES and action.status == "pending"}
 
 
 def _accepted(action: Any) -> dict[str, Any]:
