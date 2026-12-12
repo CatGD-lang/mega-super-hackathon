@@ -584,8 +584,15 @@ async def pg_conn() -> Any:
 
 
 async def _pg_versions(conn: Any) -> list[str]:
-    rows = await conn.fetch("SELECT version FROM schema_migrations ORDER BY version")
+    rows = await conn.fetch(
+        f"SELECT version FROM {PROBE_SCHEMA}.schema_migrations ORDER BY version"
+    )
     return [row["version"] for row in rows]
+
+
+async def _ledger_relation(conn: Any) -> str | None:
+    """Учёт именно тестовой схемы: ``public.schema_migrations`` не должен подменять ответ."""
+    return await conn.fetchval("SELECT to_regclass($1)::text", f"{PROBE_SCHEMA}.schema_migrations")
 
 
 @pg_only
@@ -597,7 +604,8 @@ async def test_pg_apply_is_transactional_and_idempotent(pg_conn: Any) -> None:
     assert first.schema == PROBE_SCHEMA and first.ledger_created
 
     rows = await pg_conn.fetch(
-        "SELECT version, applied_at, checksum FROM schema_migrations ORDER BY version"
+        f"SELECT version, applied_at, checksum FROM {PROBE_SCHEMA}.schema_migrations"
+        " ORDER BY version"
     )
     assert [row["version"] for row in rows] == list(registry.versions)
     assert [row["checksum"] for row in rows] == [item.checksum for item in registry.migrations]
@@ -626,11 +634,41 @@ async def test_pg_failed_migration_rolls_back_whole_batch(pg_conn: Any) -> None:
     with pytest.raises(asyncpg.PostgresError):
         await asyncio.wait_for(apply_registry(pg_conn, registry), PG_TIMEOUT)
 
-    assert await _pg_versions(pg_conn) == []
+    # ledger создавался внутри batch и откатился: спрашиваем relation схемы, не search_path
+    assert await _ledger_relation(pg_conn) is None
     assert await pg_conn.fetchval("SELECT to_regclass('sv_probe_broken')::text") is None
     assert await pg_conn.fetchval("SELECT to_regclass('sv_probe_a')::text") is None
     # лок снят откатом: следующий вызов с пустым реестром не зависает
     assert (await asyncio.wait_for(apply_registry(pg_conn, _registry(1)), PG_TIMEOUT)).applied
+
+
+@pg_only
+async def test_pg_failed_batch_keeps_already_applied_versions(pg_conn: Any) -> None:
+    """Существующий ledger: откат batch-а не стирает ранее применённые версии."""
+    import asyncpg
+
+    first = _registry(1)
+    assert (await asyncio.wait_for(apply_registry(pg_conn, first), PG_TIMEOUT)).applied
+
+    broken = MigrationRegistry(
+        (
+            _migration("001_probe_a", SQL_A),
+            Migration(
+                version="002_probe_broken",
+                sql="CREATE TABLE sv_probe_broken (id INT);\nSELECT 1 / 0;",
+            ),
+        )
+    )
+    with pytest.raises(asyncpg.PostgresError):
+        await asyncio.wait_for(apply_registry(pg_conn, broken), PG_TIMEOUT)
+
+    rows = await pg_conn.fetch(
+        f"SELECT version, checksum FROM {PROBE_SCHEMA}.schema_migrations ORDER BY version"
+    )
+    assert [row["version"] for row in rows] == ["001_probe_a"]
+    assert rows[0]["checksum"] == first.migrations[0].checksum
+    assert await pg_conn.fetchval("SELECT to_regclass('sv_probe_a')::text") == "sv_probe_a"
+    assert await pg_conn.fetchval("SELECT to_regclass('sv_probe_broken')::text") is None
 
 
 @pg_only
