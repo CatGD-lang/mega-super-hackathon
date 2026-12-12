@@ -568,6 +568,36 @@ async def test_cursor_pagination_events(client) -> None:
     assert len(seen) == len(set(seen))
 
 
+async def test_quarantine_cursor_passthrough(client) -> None:
+    """Карантин принимает ``cursor`` и отдаёт ``next_cursor`` без дублей.
+
+    Глубокая проверка листания — на ``/api/chats`` и ``/api/events``. Здесь
+    важно, что роутер пробрасывает opaque-курсор в бандл и не ломает форму
+    ответа: SQLite-аналитика режет ``LIMIT`` до слайса, поэтому вторая
+    страница у неё пустая (ограничение ``app/db/sqlite_store.py``, не роутера),
+    а ключевой (keyset) курсор PG листает полноценно.
+    """
+    page = (await client.get("/api/quarantine", params={"limit": 1})).json()
+    assert len(page["items"]) == 1
+    assert page["next_cursor"] is None or isinstance(page["next_cursor"], str)
+    if page["next_cursor"]:
+        second = (
+            await client.get("/api/quarantine", params={"cursor": page["next_cursor"]})
+        ).json()
+        first_ids = {item["id"] for item in page["items"]}
+        assert not first_ids & {item["id"] for item in second["items"]}
+    full = (await client.get("/api/quarantine")).json()
+    assert len(full["items"]) == 2
+    assert len({item["id"] for item in full["items"]}) == 2
+
+
+async def test_cursor_pagination_users(client) -> None:
+    """Люди: одна страница, ``next_cursor=None`` — конец списка сразу."""
+    data = (await client.get("/api/users", params={"limit": 1})).json()
+    assert [item["user_id"] for item in data["items"]] == [MEMBER]
+    assert data["next_cursor"] is None
+
+
 async def test_events_ignore_garbage_cursor(client) -> None:
     """Мусорный курсор трактуется как «с начала», а не даёт 500."""
     response = await client.get("/api/events", params={"cursor": "не-курсор"})
