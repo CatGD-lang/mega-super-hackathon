@@ -2,8 +2,13 @@
 
 Один модуль на двоих: его используют и бот (создание организации, выдача
 кода в ЛС), и read-write API сайта (регистрация, вход, ввод кода, роли).
-Ни aiogram, ни FastAPI здесь нет — только ``aiosqlite`` и стандартная
-библиотека, поэтому логика тестируется на временной БД без сети.
+Ни aiogram, ни FastAPI здесь нет — только ``aiosqlite``, стандартная
+библиотека и ``app.services.auth`` (Argon2id, хэш токена, TTL сессии),
+поэтому логика тестируется на временной БД без сети.
+
+Пароли хранятся в Argon2id (старый PBKDF2-формат читается и перехэшируется
+при входе), в ``portal_sessions.token`` лежит SHA-256 от токена сессии —
+так же, как в эталонном ``app/db/pg/portal.py``.
 
 Термины:
   * аккаунт — пара ``telegram_id`` + пароль; телеграм-id бот присылает в ЛС;
@@ -26,12 +31,21 @@ from typing import Any
 
 import aiosqlite
 
+from app.services import auth
+
 MAX_ORGS_PER_OWNER = 10
 CONNECT_CODE_TTL = 5 * 60
 INVITE_CODE_TTL = 7 * 24 * 60 * 60
-SESSION_TTL = 30 * 24 * 60 * 60
-MIN_PASSWORD_LENGTH = 8
+# TTL сессии — один источник истины: ``app.services.auth``. Раньше здесь было
+# 30 суток против 12 часов у ``auth``, и вход на сайт жил дольше, чем бот
+# считал сессию актуальной. Константа остаётся публичной: её читает
+# ``web/app.py`` в ``max_age`` cookie.
+SESSION_TTL = auth.SESSION_TTL_SECONDS
+MIN_PASSWORD_LENGTH = auth.MIN_PASSWORD_LENGTH
+# Итерации старого PBKDF2-формата: нужны только для проверки уже
+# сохранённых хэшей, новый пароль считается Argon2id.
 PBKDF2_ITERATIONS = 120_000
+_LEGACY_PREFIX = "pbkdf2_sha256$"
 
 # Права панели. Используются и пресетами, и кастомными ролями.
 PERM_DASHBOARD = "dashboard"
@@ -109,16 +123,45 @@ def _now(now: int | None) -> int:
 
 
 # --- Пароли -------------------------------------------------------------------
+#
+# Хэширование живёт в ``app.services.auth``: Argon2id с параметрами из констант
+# модуля. Здесь остаются обёртки в прежних именах (их зовут ``web/app.py``,
+# ``app/db/pg/portal.py`` и бот) плюс проверка старых PBKDF2-хэшей.
 
 
 def hash_password(password: str) -> str:
-    """PBKDF2-SHA256 с солью; формат ``pbkdf2_sha256$iters$salt$hash``."""
-    salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
-    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+    """Argon2id-хэш пароля; соль и параметры — внутри строки ``$argon2id$...``."""
+    return auth.hash_password(password)
 
 
 def verify_password(password: str, stored: str) -> bool:
+    """Проверить пароль по Argon2id- или старому PBKDF2-хэшу.
+
+    Возвращает ``bool`` (не ``VerifyResult``): по этому значению принимают
+    решение ``authenticate`` и ``app/db/pg/portal.py``.
+    """
+    if not isinstance(stored, str) or not stored:
+        return False
+    if stored.startswith(_LEGACY_PREFIX):
+        return _verify_legacy_password(password, stored)
+    return auth.verify_password(password, stored).ok
+
+
+def password_needs_rehash(stored: str) -> bool:
+    """True, если хэш устарел и его надо пересчитать при входе.
+
+    Старый PBKDF2-формат считается устаревшим всегда; для Argon2id решает
+    ``auth.needs_rehash`` (сменились ``m``/``t``/``p``). Битый хэш — False.
+    """
+    if not isinstance(stored, str) or not stored:
+        return False
+    if stored.startswith(_LEGACY_PREFIX):
+        return True
+    return auth.needs_rehash(stored)
+
+
+def _verify_legacy_password(password: str, stored: str) -> bool:
+    """Проверка PBKDF2-хэша прежнего формата ``pbkdf2_sha256$iters$salt$hash``."""
     try:
         algorithm, iterations, salt_hex, digest_hex = stored.split("$")
         if algorithm != "pbkdf2_sha256":
@@ -135,13 +178,14 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def check_password_strength(password: str) -> None:
-    """Минимум 8 символов, хотя бы одна буква и одна цифра."""
-    if len(password) < MIN_PASSWORD_LENGTH:
-        raise PortalError("weak_password", "пароль короче 8 символов")
-    if not any(ch.isalpha() for ch in password):
-        raise PortalError("weak_password", "в пароле нужна хотя бы одна буква")
-    if not any(ch.isdigit() for ch in password):
-        raise PortalError("weak_password", "в пароле нужна хотя бы одна цифра")
+    """Требования к паролю из ``auth.password_strength``.
+
+    Минимум 8 символов и запрет паролей из списка утечек — раньше здесь
+    проверялись только длина и состав, поэтому ``12345678`` проходил.
+    """
+    ok, reason = auth.password_strength(password)
+    if not ok:
+        raise PortalError("weak_password", reason)
 
 
 def normalize_telegram_id(raw: Any) -> int:
@@ -175,8 +219,8 @@ async def register_account(
         "INSERT INTO portal_accounts(telegram_id, password_hash, created_at) VALUES (?, ?, ?)",
         (
             telegram_id,
-            # PBKDF2 на 120k итераций — десятки миллисекунд; в event loop
-            # это блокирует обработку всех остальных запросов.
+            # Argon2id намеренно «дорогой» (64 МиБ, 3 прохода): десятки
+            # миллисекунд в event loop заблокировали бы остальные запросы.
             await asyncio.to_thread(hash_password, password),
             _now(now),
         ),
@@ -190,8 +234,21 @@ async def authenticate(conn: aiosqlite.Connection, telegram_id: int, password: s
         "SELECT password_hash FROM portal_accounts WHERE telegram_id = ?", (telegram_id,)
     ) as cur:
         row = await cur.fetchone()
-    if row is None or not await asyncio.to_thread(verify_password, password, row["password_hash"]):
+    if row is None:
         raise PortalError("bad_credentials", "неверный id или пароль")
+    stored = str(row["password_hash"])
+    if not await asyncio.to_thread(verify_password, password, stored):
+        raise PortalError("bad_credentials", "неверный id или пароль")
+    # Перехэширование при входе: только здесь пароль есть в открытом виде.
+    # Старый PBKDF2-хэш (или Argon2 с устаревшими параметрами) заменяется на
+    # актуальный Argon2id — постепенная миграция без сброса паролей.
+    if await asyncio.to_thread(password_needs_rehash, stored):
+        fresh = await asyncio.to_thread(hash_password, password)
+        await conn.execute(
+            "UPDATE portal_accounts SET password_hash = ? WHERE telegram_id = ?",
+            (fresh, telegram_id),
+        )
+        await conn.commit()
     return telegram_id
 
 
@@ -532,6 +589,17 @@ async def redeem_code(
 # --- Сессии -------------------------------------------------------------------
 
 
+def _token_digest(token: str) -> str:
+    """SHA-256 (hex) токена сессии: в БД лежит только дайджест.
+
+    Совпадает байт-в-байт с ``app/db/pg/portal.py:57-59`` (hex sha256 от
+    utf-8), поэтому ``scripts/migrate_to_pg.py`` переносит ``portal_sessions``
+    как есть, а сессия, созданная на SQLite, читается на PostgreSQL.
+    Наружу (в cookie) по-прежнему уходит сырой токен: дайджест не даёт войти.
+    """
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 async def create_session(
     conn: aiosqlite.Connection,
     telegram_id: int,
@@ -547,7 +615,13 @@ async def create_session(
     await conn.execute(
         "INSERT INTO portal_sessions(token, telegram_id, active_org_id, created_at, expires_at) "
         "VALUES (?, ?, ?, ?, ?)",
-        (token, int(telegram_id), active_org_id, timestamp, timestamp + SESSION_TTL),
+        (
+            _token_digest(token),
+            int(telegram_id),
+            active_org_id,
+            timestamp,
+            timestamp + SESSION_TTL,
+        ),
     )
     await conn.commit()
     return token
@@ -565,12 +639,17 @@ async def resolve_session(
     if not token:
         return None
     timestamp = _now(now)
-    async with conn.execute("SELECT * FROM portal_sessions WHERE token = ?", (token,)) as cur:
+    async with conn.execute(
+        "SELECT telegram_id, active_org_id, expires_at FROM portal_sessions WHERE token = ?",
+        (_token_digest(token),),
+    ) as cur:
         row = await cur.fetchone()
     if row is None or int(row["expires_at"]) <= timestamp:
         return None
+    # Наружу отдаём исходный (сырой) токен: по нему ``web/app.py`` вызывает
+    # ``select_org``/``destroy_session``, как и в PG-бэкенде.
     return {
-        "token": row["token"],
+        "token": token,
         "telegram_id": int(row["telegram_id"]),
         "active_org_id": row["active_org_id"],
     }
@@ -586,7 +665,7 @@ async def purge_expired_sessions(conn: aiosqlite.Connection, *, now: int | None 
 
 
 async def destroy_session(conn: aiosqlite.Connection, token: str) -> None:
-    await conn.execute("DELETE FROM portal_sessions WHERE token = ?", (token,))
+    await conn.execute("DELETE FROM portal_sessions WHERE token = ?", (_token_digest(token),))
     await conn.commit()
 
 
@@ -594,7 +673,8 @@ async def select_org(conn: aiosqlite.Connection, token: str, org_id: int, telegr
     if await get_membership(conn, org_id, telegram_id) is None:
         raise PortalError("forbidden", "нет доступа к организации")
     await conn.execute(
-        "UPDATE portal_sessions SET active_org_id = ? WHERE token = ?", (org_id, token)
+        "UPDATE portal_sessions SET active_org_id = ? WHERE token = ?",
+        (org_id, _token_digest(token)),
     )
     await conn.commit()
 
