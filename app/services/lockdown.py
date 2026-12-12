@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import aiosqlite
 from aiogram.exceptions import TelegramAPIError
@@ -85,8 +85,47 @@ class Lockdown:
         return self.until is not None and self.until <= now
 
 
-class LockdownRepository:
-    """Таблица ``lockdowns``: одна строка на (чат, вид режима)."""
+@runtime_checkable
+class LockdownStore(Protocol):
+    """Нейтральный порт хранения режимов чата (таблица ``lockdowns``).
+
+    Только эти пять операций нужны сервису; SQL-диалект (SQLite ``?`` /
+    PostgreSQL ``$n``) и тип соединения скрыты за реализацией. Контракт
+    одинаков для обоих бэкендов:
+
+    * ``get``/``due`` отдают DTO :class:`Lockdown`, где ``permissions_json`` —
+      JSON-строка (семантика важна, а не байт-в-байт форматирование: PG-``jsonb``
+      нормализует пробелы и порядок ключей);
+    * ``put`` при повторе меняет только срок (``until``), сохраняя прежние
+      ``permissions_json``/``created_by``/``created_at``;
+    * ``now`` всегда передаётся аргументом — ``time.time()`` внутри не вызывается.
+
+    Порт намеренно не описывает транзакции: каждая операция самодостаточна и
+    не держит соединение, пока сервис ходит в сеть Telegram.
+    """
+
+    async def get(self, chat_id: int, kind: str) -> Lockdown | None: ...
+
+    async def put(
+        self,
+        chat_id: int,
+        kind: str,
+        *,
+        until: int | None,
+        now: int,
+        permissions_json: str | None = None,
+        created_by: int | None = None,
+    ) -> None: ...
+
+    async def remove(self, chat_id: int, kind: str) -> bool: ...
+
+    async def add_kicked(self, chat_id: int) -> int: ...
+
+    async def due(self, now: int) -> list[Lockdown]: ...
+
+
+class SqliteLockdownStore:
+    """SQLite-реализация порта: таблица ``lockdowns``, одна строка на (чат, вид)."""
 
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self.conn = conn
@@ -149,6 +188,11 @@ class LockdownRepository:
         return [Lockdown(*tuple(row)) for row in rows]
 
 
+#: Прежнее имя класса: тесты и внешний код продолжают импортировать
+#: ``LockdownRepository`` — это та же SQLite-реализация порта.
+LockdownRepository = SqliteLockdownStore
+
+
 def format_until(until: int) -> str:
     return datetime.fromtimestamp(until, tz=UTC).strftime("%d.%m %H:%M UTC")
 
@@ -170,19 +214,33 @@ class LockdownService:
     def __init__(
         self,
         bot: Any,
-        conn: aiosqlite.Connection,
+        store: LockdownStore | aiosqlite.Connection,
         *,
         clock: Callable[[], float] = time.time,
+        events: EventRepository | None = None,
     ) -> None:
+        """``store`` — либо готовый порт ``LockdownStore`` (например,
+        ``PgLockdownStore``), либо живое SQLite-соединение (обратная
+        совместимость: боевые хендлеры передают ``db`` как раньше).
+        ``events`` нужен только для PG-пути: журнал пока не входит в порт, и
+        при соединении он строится сам."""
         self.bot = bot
-        self.repo = LockdownRepository(conn)
-        self.events = EventRepository(conn)
         self.clock = clock
+        if isinstance(store, aiosqlite.Connection):
+            self.repo: LockdownStore = SqliteLockdownStore(store)
+            self.events: EventRepository | None = EventRepository(store)
+        else:
+            self.repo = store
+            self.events = events
 
     def _now(self) -> int:
         return int(self.clock())
 
     async def _journal(self, chat_id: int, kind: str, user_id: int | None, **extra: Any) -> None:
+        if self.events is None:
+            # PG-путь без подключённого журнала: основную операцию не ломаем.
+            logger.debug("журнал lockdown недоступен: пропускаю %s в чате %s", kind, chat_id)
+            return
         try:
             await self.events.add(
                 chat_id,
@@ -340,9 +398,20 @@ class LockdownService:
         return JoinResult(kicked=True, text=texts.RAID_KICKED.format(user=name, kicked=kicked))
 
     async def expire_due(self) -> list[tuple[int, str]]:
-        """Снять просроченные режимы (при старте): ro — открыть чат, raid — выключить."""
+        """Снять просроченные режимы (при старте): ro — открыть чат, raid — выключить.
+
+        Между чтением ``due`` и действием режим могли продлить (``put``) или
+        снять. Перечитываем строку перед действием: если срок уже сдвинут вперёд
+        или записи нет — не трогаем (иначе снесли бы свежий lockdown). Полностью
+        атомарно с вызовом Telegram это невозможно без смены контракта
+        (условное снятие по снимку ``until``) — остаточное окно см. в отчёте.
+        """
+        now = self._now()
         results: list[tuple[int, str]] = []
-        for state in await self.repo.due(self._now()):
+        for state in await self.repo.due(now):
+            fresh = await self.repo.get(state.chat_id, state.kind)
+            if fresh is None or not fresh.expired(now):
+                continue
             if state.kind == RO:
                 text = await self.open_chat(state.chat_id, moderator_id=None, expired=True)
             else:
