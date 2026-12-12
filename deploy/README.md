@@ -11,6 +11,8 @@ deploy/
 ├── nginx.conf               # TLS, /tg/ -> webhook, лимиты, security-заголовки, gzip
 ├── shield-site.service      # systemd: uvicorn web.app:app
 ├── shield-webhook.service   # systemd: scripts/run_webhook.py
+├── shield-maintenance.service # systemd oneshot: партиции events + ретеншен
+├── shield-maintenance.timer   # systemd timer: ночной запуск обслуживания
 └── README.md                # этот файл: runbook
 ```
 
@@ -81,6 +83,43 @@ systemctl status shield-site.service --no-pager
 Юниты уже содержат `Restart=always`, `EnvironmentFile=/etc/shield/shield.env`,
 `NoNewPrivileges=true`, `ProtectSystem=strict` (запись разрешена только в
 `/opt/shield/data` и `/var/log/shield`).
+
+## 2.1 Обслуживание партиций и ретеншен (после cutover — обязательно)
+
+`events` партиционирована по месяцам, но `db/pg/schema.sql` создаёт только
+`events_default`: без регулярного обслуживания вся история копится в
+catch-all-партиции, а старые месяцы не удаляются. Обслуживание — отдельный
+cron-джоб (`scripts/maintain_partitions.py`, реализация —
+`app/db/pg/partitions.py`):
+
+```bash
+# посмотреть, что будет удалено, ничего не меняя
+sudo -u shield /opt/shield/.venv/bin/python scripts/maintain_partitions.py --dry-run
+
+# боевой прогон: добить месяцы (-1…+3), снести партиции старше 12 месяцев,
+# почистить update_dedup / терминальный action_outbox / portal_sessions
+sudo -u shield /opt/shield/.venv/bin/python scripts/maintain_partitions.py --purge
+```
+
+Скрипт печатает JSON `{"skipped": …, "created": […], "dropped": […], "purged": {…}}`
+и возвращает `0`, в том числе при `skipped: true` — это значит, что лок
+обслуживания занят другим прогоном (два cron-процесса не мешают друг другу).
+
+Расписание — systemd-таймер (03:20 UTC, `Persistent=true`):
+
+```bash
+sudo cp deploy/shield-maintenance.service deploy/shield-maintenance.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now shield-maintenance.timer
+systemctl list-timers shield-maintenance.timer --no-pager
+journalctl -u shield-maintenance.service -n 20 --no-pager   # JSON-отчёт прошлого прогона
+```
+
+Параметры хранения (месяцы, TTL) задаются аргументами: `--months-back`,
+`--months-ahead`, `--keep-months`; `--dry-run` отключает удаление и чистку,
+создание недостающих партиций остаётся идемпотентным. `chat_counters` и
+`stats_daily` — агрегаты «за всё время», удаление старых партиций `events` их
+не трогает.
 
 ## 3. Cutover: порядок действий (не переставлять)
 
@@ -220,4 +259,6 @@ sudo systemctl restart shield-site.service shield-webhook.service
 4. `python scripts/check_cutover.py` — `ИТОГ: можно переключать`, код `0`.
 5. `SHIELD_STORE=pg` + `SHIELD_PG_DSN` в env, рестарт сервисов.
 6. Smoke: `/api/health`, `/api/dashboard`, `select count(*) from events`.
-7. Откат всегда доступен: убрать `SHIELD_STORE` (дефолт `sqlite`) и перезапустить.
+7. `systemctl enable --now shield-maintenance.timer` — иначе история копится в
+   `events_default`, партиции не создаются, ретеншен не работает (§2.1).
+8. Откат всегда доступен: убрать `SHIELD_STORE` (дефолт `sqlite`) и перезапустить.

@@ -1,0 +1,35 @@
+[Unit]
+Description=Shield-Contour PG maintenance (partitions + retention, scripts/maintain_partitions.py)
+Documentation=file:/opt/shield/deploy/README.md
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+User=shield
+Group=shield
+WorkingDirectory=/opt/shield
+EnvironmentFile=/etc/shield/shield.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+# --purge дочищает update_dedup / терминальный action_outbox / portal_sessions.
+# DSN берётся из SHIELD_PG_DSN (EnvironmentFile); код возврата 0 и при
+# skipped=true (advisory-lock занят другим прогоном).
+ExecStart=/opt/shield/.venv/bin/python scripts/maintain_partitions.py --purge
+TimeoutStartSec=1800
+
+# --- изоляция ---
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/opt/shield/data /var/log/shield
+
+[Install]
+WantedBy=multi-user.target

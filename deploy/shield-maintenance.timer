@@ -1,0 +1,15 @@
+[Unit]
+Description=Nightly PG maintenance for Shield-Contour (partitions + retention)
+Documentation=file:/opt/shield/deploy/README.md
+Requires=shield-maintenance.service
+
+[Timer]
+# Ночью в 03:20 UTC: до пика нагрузки и после ночных бэкапов.
+OnCalendar=*-*-* 03:20:00 UTC
+# Если хост был выключен в это время — догнать при включении.
+Persistent=true
+# Разброс, чтобы десяток инстансов не били в один и тот же момент.
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target
