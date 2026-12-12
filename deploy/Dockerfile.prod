@@ -1,0 +1,69 @@
+# Многостадийная сборка прод-образа «Щит-Контур» (webhook + site + worker в одном образе).
+#
+# Корневой ./Dockerfile — минимальный образ только для бота (демо), его не трогаем.
+# Сборка:  docker build -f deploy/Dockerfile.prod -t shield-app:latest .
+# Запуск:  см. deploy/docker-compose.yml (разные command для webhook/site/worker).
+
+# ---------------------------------------------------------------------------
+# Стадия 1: зависимости в отдельном venv, без компиляторов в рантайме.
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /build
+
+# git нужен части зависимостей при сборке колёс (в рантайм не попадает).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY requirements.txt requirements-dev.txt ./
+COPY web/requirements.txt web/requirements.txt
+
+# asyncpg нужен приложению для PostgreSQL, но пока не закреплён в requirements.txt.
+RUN pip install --upgrade pip \
+    && pip install -r requirements.txt -r web/requirements.txt asyncpg==0.32.0
+
+# ---------------------------------------------------------------------------
+# Стадия 2: компактный рантайм, non-root, healthcheck.
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONIOENCODING=utf-8 \
+    PATH="/opt/venv/bin:$PATH" \
+    SHIELD_ENV=production \
+    TZ=UTC
+
+# Отдельный непривилегированный пользователь: контейнер не работает от root.
+RUN groupadd --gid 10001 shield \
+    && useradd --uid 10001 --gid shield --no-create-home --shell /usr/sbin/nologin shield
+
+WORKDIR /app
+
+COPY --from=builder /opt/venv /opt/venv
+COPY app/ app/
+COPY web/ web/
+COPY scripts/ scripts/
+COPY migrations/ migrations/
+COPY db/ db/
+COPY main.py ./
+
+# Каталог данных (SQLite-демо и логи) — монтируется volume в compose.
+RUN mkdir -p /app/data && chown -R shield:shield /app/data
+
+USER shield
+EXPOSE 8090 8081
+
+# Проверяем живой HTTP-эндпоинт сайта; для webhook-контейнера задан свой healthcheck.
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=20s \
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/api/health', timeout=3).status == 200 else 1)"
+
+CMD ["python", "main.py"]
