@@ -19,11 +19,13 @@ from aiogram.filters import CommandObject
 from aiogram.types import Message
 
 from app.commands import Access, get_spec, handler
+from app.db.contract.protocol import Store
 from app.db.event_provenance import trusted_bot_id
 from app.db.repositories import Repositories
 from app.filters.roles import ensure_allowed, user_access
 from app.handlers.manual import _say
 from app.services import reports
+from app.services.staff import StaffStore
 from app.texts import ru
 
 logger = logging.getLogger(__name__)
@@ -37,7 +39,9 @@ async def _forget_command(message: Message, bot: Bot) -> None:
         logger.debug("не удалось удалить команду жалобы в чате %s", message.chat.id)
 
 
-async def _refusal(message: Message, bot: Bot, db: aiosqlite.Connection | None) -> str | None:
+async def _refusal(
+    message: Message, bot: Bot, staff: StaffStore | aiosqlite.Connection | None
+) -> str | None:
     """Почему на это сообщение жаловаться нельзя; None — можно."""
     reply = getattr(message, "reply_to_message", None)
     if reply is None or getattr(reply, "forum_topic_created", None) is not None:
@@ -55,7 +59,7 @@ async def _refusal(message: Message, bot: Bot, db: aiosqlite.Connection | None) 
         return ru.REPORT_BOT
     if message.from_user is not None and author.id == message.from_user.id:
         return ru.REPORT_SELF
-    if await user_access(bot, chat_id, author.id, db) > Access.ALL:
+    if await user_access(bot, chat_id, author.id, staff) > Access.ALL:
         return ru.REPORT_STAFF
     return None
 
@@ -65,18 +69,23 @@ async def cmd_report(
     message: Message,
     command: CommandObject,
     bot: Bot,
-    repos: Repositories,
-    db: aiosqlite.Connection,
+    repos: Repositories | Store,
+    db: aiosqlite.Connection | None = None,
     moderation: Any = None,
     access: Access | None = None,
+    *,
+    report_store: reports.ReportStore | None = None,
+    staff_store: StaffStore | None = None,
 ) -> None:
-    """``report [причина]`` ответом: пожаловаться админам на сообщение."""
-    if not await ensure_allowed(message, bot, get_spec("report"), access, db):
+    """Принять жалобу через ``report_store``; старые вызовы передают SQLite ``db``."""
+    staff = staff_store if staff_store is not None else getattr(repos, "staff", None)
+    staff_source = staff if staff is not None else db
+    if not await ensure_allowed(message, bot, get_spec("report"), access, staff_source):
         return
     reporter = message.from_user
     if reporter is None:
         return
-    refusal = await _refusal(message, bot, db)
+    refusal = await _refusal(message, bot, staff_source)
     if refusal is not None:
         await _say(message, moderation, refusal)
         return
@@ -96,6 +105,7 @@ async def cmd_report(
         excerpt=getattr(reply, "text", None) or getattr(reply, "caption", None) or "",
         executor=getattr(moderation, "executor", None),
         review=getattr(moderation, "review", None),
+        store=report_store,
     )
     if result.status == reports.OK:
         text = ru.REPORT_ACCEPTED

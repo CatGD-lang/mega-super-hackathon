@@ -5,15 +5,23 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from aiogram.filters import CommandObject
 
+from app.commands import Access
 from app.db.pg.moderation import PgStore
 from app.db.pg.reports import PgReportStore
+from app.db.pg.staff import PgStaffStore
+from app.handlers.reports import cmd_report
 from app.services import reports
 from app.services.actions import ActionKind, ModerationAction
 from app.services.review import ReviewQueue
+from app.services.staff import AUDITOR, MODERATOR
+from app.texts import ru
+from tests.test_reports import FakeBot, FakeMessage, moderation, user
 
 CHAT, MESSAGE, REPORTER, TARGET, BOT = -100, 40, 10, 5, 123
 NOW, REPORT, EVENT = 1000, 13, 37
@@ -25,6 +33,7 @@ class FakePg:
         self.pending: list[str] | None = None
         self.committed: list[str] = []
         self.trace: list[str] = []
+        self.roles: dict[tuple[int, int], str] = {}
         self.fail_at: str | None = None
         self.rejected: str | None = None
 
@@ -73,7 +82,11 @@ class FakePg:
         self._step("attach", writes=True)
         return "UPDATE 1"
 
-    async def fetchval(self, sql: str, *args: Any) -> int | None:
+    async def fetchval(self, sql: str, *args: Any) -> int | str | None:
+        if "SELECT role FROM staff" in sql:
+            assert self.leased and not self.is_in_transaction()
+            self.trace.append("staff")
+            return self.roles.get(args)
         if "INSERT INTO reports" in sql:
             assert args == (CHAT, MESSAGE, REPORTER, TARGET, NOW, NOW - reports.REPORT_COOLDOWN)
             self._step("claim", writes=self.rejection is None)
@@ -164,6 +177,69 @@ async def test_pg_report_commits_once_before_notify() -> None:
     assert review.get(EVENT) is not None
     assert await submit(pg) == reports.ReportResult(reports.DUPLICATE)
     assert pg.trace.count("event") == pg.trace.count("notify") == 1
+
+
+async def test_report_command_uses_atomic_store_without_sqlite(monkeypatch) -> None:
+    monkeypatch.setattr(reports, "time", SimpleNamespace(time=lambda: NOW))
+    pg = FakePg()
+    pool = FakePool(pg)
+    bot, mod = FakeBot(), moderation()
+    bot.id = BOT
+
+    def message() -> FakeMessage:
+        msg = FakeMessage(reply_user=user(TARGET), reply_id=MESSAGE, reporter=REPORTER)
+        msg.chat.id = CHAT
+        return msg
+
+    kwargs = dict(
+        command=CommandObject(args="спам"),
+        bot=bot,
+        repos=PgStore(pool),
+        moderation=mod,
+        access=Access.ALL,
+        report_store=PgReportStore(pool),
+        staff_store=PgStaffStore(pool),
+    )
+    msg = message()
+    await cmd_report(msg, **kwargs)
+
+    assert pg.committed == ["claim", "chat", "event", "attach"]
+    assert mod.review.get(EVENT) is not None
+    assert [action.text for action in mod.executor.notices] == [ru.REPORT_ACCEPTED]
+    assert bot.deleted == [(CHAT, msg.message_id)]
+    assert len(mod.executor.cards) == 1
+
+    await cmd_report(message(), **kwargs)
+
+    assert pg.committed == ["claim", "chat", "event", "attach"]
+    assert mod.executor.notices[-1].text == ru.REPORT_DUPLICATE
+    assert len(mod.executor.cards) == 1
+
+
+@pytest.mark.parametrize("role, from_repos", [(MODERATOR, False), (AUDITOR, True)])
+async def test_report_command_rejects_staff_before_claim(role: str, from_repos: bool) -> None:
+    pg = FakePg()
+    pool = FakePool(pg)
+    staff = PgStaffStore(pool)
+    pg.roles[CHAT, TARGET] = role
+    bot, mod = FakeBot(), moderation()
+    msg = FakeMessage(reply_user=user(TARGET))
+    msg.chat.id = CHAT
+
+    await cmd_report(
+        msg,
+        CommandObject(),
+        bot,
+        SimpleNamespace(staff=staff) if from_repos else PgStore(pool),
+        moderation=mod,
+        access=Access.ALL,
+        report_store=PgReportStore(pool),
+        staff_store=None if from_repos else staff,
+    )
+
+    assert pg.trace == ["staff"]
+    assert not pg.committed and not mod.executor.cards and not bot.deleted
+    assert [action.text for action in mod.executor.notices] == [ru.REPORT_STAFF]
 
 
 @pytest.mark.parametrize("status, retry_after", [(reports.DUPLICATE, 0), (reports.COOLDOWN, 55)])
