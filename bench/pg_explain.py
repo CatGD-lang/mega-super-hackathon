@@ -641,6 +641,20 @@ def violations(results: Sequence[ExplainResult]) -> list[ExplainResult]:
 # ------------------------------------------------------- подготовка данных ----
 
 
+async def _ensure_schema(conn: Any) -> None:
+    """Довести базу до версии, которую ждёт роллап (baseline + миграции).
+
+    Аудит может прийти на базу, созданную до ``004``: там ещё старый ключ
+    ``stats_daily``, и upsert в ``refresh_stats_daily`` упадёт. Подготовка
+    явно прогоняет мигратор; на уже мигрированной базе это no-op.
+    """
+    from app.db.pg.migrate import MIGRATIONS_DIR, apply_schema
+    from app.db.schema.versions import apply_registry, load_migrations
+
+    await apply_schema(conn)
+    await apply_registry(conn, load_migrations(MIGRATIONS_DIR))
+
+
 def month_bounds(year: int, month: int) -> tuple[int, int]:
     """Unix-границы месяца UTC: ``(начало месяца, начало следующего)``."""
     start = dt.datetime(year, month, 1, tzinfo=dt.timezone.utc)
@@ -753,15 +767,14 @@ async def refresh_stats_daily(conn: Any) -> int:
     rows = await conn.fetch(
         """
         INSERT INTO stats_daily (chat_id, org_id, day, verdict, cnt)
-        SELECT e.chat_id, MAX(e.org_id),
+        SELECT e.chat_id, e.org_id,
                DATE '1970-01-01' + ((e.created_at / 86400)::int),
                e.verdict,
                count(*)::bigint
         FROM events e
-        GROUP BY e.chat_id, (e.created_at / 86400)::int, e.verdict
-        ON CONFLICT (chat_id, day, verdict) DO UPDATE SET
-            cnt = EXCLUDED.cnt,
-            org_id = COALESCE(EXCLUDED.org_id, stats_daily.org_id)
+        GROUP BY e.chat_id, e.org_id, (e.created_at / 86400)::int, e.verdict
+        ON CONFLICT ON CONSTRAINT stats_daily_chat_org_day_verdict_key DO UPDATE SET
+            cnt = EXCLUDED.cnt
         RETURNING 1
         """
     )
@@ -849,6 +862,7 @@ async def prepare_dataset(
     Возвращает сводку (полезно и в тестах, и в отчёте).
     """
     moment = int(now) if now is not None else int(time.time())
+    await _ensure_schema(conn)
     if truncate:
         await truncate_tables(conn)
     window_start = moment - int(days) * DAY_SECONDS

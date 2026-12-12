@@ -4,8 +4,8 @@
 ----
 Дашборд не должен считать ``COUNT(*)`` по всей истории ``events``. Дорогая
 агрегация выполняется один раз за сутки (``rollup_day``) и складывается в
-``stats_daily`` (PK ``chat_id, day, verdict``). Дальше все экраны читают
-несколько десятков готовых строк (``read_dashboard``).
+``stats_daily`` (уникальный ключ ``chat_id, org_id, day, verdict``). Дальше все
+экраны читают несколько десятков готовых строк (``read_dashboard``).
 
 Что здесь есть
 --------------
@@ -84,13 +84,16 @@ def window_days(days: int) -> int:
 
 # ------------------------------------------------------------------- sql -----
 
-# Пересчёт одного дня: группировка по (chat, verdict) внутри диапазона суток.
-# org_id берётся из событий (денормализован), чтобы дашборд фильтровал без join.
+# Пересчёт одного дня: группировка по (chat, org, verdict) внутри диапазона
+# суток. org_id берётся из каждого события (денормализован) и входит в ключ,
+# поэтому события разных организаций дают разные строки, а NULL — отдельную
+# строку «не назначено». UNIQUE NULLS NOT DISTINCT не даёт NULL-строке
+# задублироваться при повторном прогоне.
 _ROLLUP_DAY_SQL = """
 INSERT INTO stats_daily (chat_id, org_id, day, verdict, cnt)
 SELECT
     e.chat_id,
-    COALESCE(MAX(e.org_id), $4::bigint),
+    e.org_id,
     $1::date,
     e.verdict,
     COUNT(*)::bigint
@@ -98,15 +101,17 @@ FROM events e
 WHERE e.created_at >= $2::bigint
   AND e.created_at < $3::bigint
   AND ($4::bigint IS NULL OR e.org_id = $4::bigint)
-GROUP BY e.chat_id, e.verdict
-ON CONFLICT (chat_id, day, verdict) DO UPDATE SET
-    cnt = EXCLUDED.cnt,
-    org_id = COALESCE(EXCLUDED.org_id, stats_daily.org_id)
+GROUP BY e.chat_id, e.org_id, e.verdict
+ON CONFLICT ON CONSTRAINT stats_daily_chat_org_day_verdict_key DO UPDATE SET
+    cnt = EXCLUDED.cnt
 RETURNING 1
 """
 
 # Самоочистка: строки дня, для которых в events больше нет исходных данных
-# (например, после retention), удаляются — иначе ``cnt`` остался бы «вечным».
+# (например, после retention или переезда события в другую организацию/день),
+# удаляются — иначе ``cnt`` остался бы «вечным». Сверка идёт по тому же
+# org-снимку, что и upsert: в org-scoped прогоне удаляются только строки этой
+# организации, а NULL-организация сравнивается как отдельное значение.
 _PRUNE_DAY_SQL = """
 DELETE FROM stats_daily s
 WHERE s.day = $1::date
@@ -115,6 +120,7 @@ WHERE s.day = $1::date
       SELECT 1
       FROM events e
       WHERE e.chat_id = s.chat_id
+        AND e.org_id IS NOT DISTINCT FROM s.org_id
         AND e.verdict = s.verdict
         AND e.created_at >= $2::bigint
         AND e.created_at < $3::bigint
@@ -179,14 +185,25 @@ async def rollup_day(
 ) -> int:
     """Пересчитать ``stats_daily`` за сутки UTC из ``events``.
 
-    Группировка идёт по ``(chat_id, verdict)``, результат кладётся через
-    ``ON CONFLICT (chat_id, day, verdict) DO UPDATE SET cnt = EXCLUDED.cnt``,
-    поэтому повторный прогон за тот же день даёт тот же ``cnt`` (идемпотентно)
-    и не задваивает числа.
+    Группировка идёт по ``(chat_id, org_id, verdict)``: события разных
+    организаций больше не складываются в одну строку с произвольным
+    ``MAX(org_id)``, а ``org_id = NULL`` («не назначено») — отдельный снимок.
+    Результат кладётся через ``ON CONFLICT`` по уникальному ключу
+    ``(chat_id, org_id, day, verdict)`` с ``NULLS NOT DISTINCT``, поэтому
+    повторный прогон за тот же день даёт те же ``cnt`` (идемпотентно) и не
+    задваивает числа.
+
+    ``prune`` удаляет строки этого дня, только если для той же комбинации
+    ``(chat_id, org_id, verdict)`` не осталось событий. Поэтому переезд
+    события в другую организацию или день не оставляет двойного счёта: при
+    повторном роллапе исходного дня старая строка исчезает. В org-scoped
+    прогоне (``org_id`` задан) upsert и prune касаются только этой
+    организации — строки соседних организаций и NULL не трогаются.
 
     :param conn: соединение (или пул) asyncpg.
     :param day: календарный день UTC.
-    :param org_id: считать только события организации (``None`` — все).
+    :param org_id: считать только события организации (``None`` — все, включая
+        не назначенные; ``NULL`` не означает «только NULL»).
     :param prune: удалить строки дня, для которых в ``events`` не осталось данных.
     :return: количество записанных строк ``stats_daily``.
     """
@@ -203,7 +220,9 @@ async def backfill_stats(conn: Any, *, since: dt.date, until: dt.date) -> int:
     """Пересчитать ``stats_daily`` за диапазон дней включительно.
 
     Дни обрабатываются по одному: так на длинном бэкфилле не держится одна
-    огромная транзакция, а повторный запуск безопасен.
+    огромная транзакция, а повторный запуск безопасен. Это же свойство
+    используется для ограниченной пересборки после миграции ``004``: окно
+    можно разбить на куски и продолжать с любого дня.
 
     :return: суммарное количество строк по всем дням.
     """

@@ -180,7 +180,7 @@ _COUNTERS_SQL: Final = """
     ) s ON s.chat_id = c.chat_id
 """
 
-#: Суточный роллап ``(chat, day, verdict) -> cnt`` для ``dashboard_stats``.
+#: Суточный роллап ``(chat, org, day, verdict) -> cnt`` для ``dashboard_stats``.
 _DAILY_SQL: Final = """
     INSERT INTO stats_daily (chat_id, org_id, day, verdict, cnt)
     SELECT chat_id, org_id,
@@ -235,6 +235,20 @@ async def _clear_synthetic(conn: Any) -> None:
         await conn.execute(f"DELETE FROM {table} WHERE chat_id <= $1", _SYNTHETIC_CHAT_ID)
 
 
+async def _ensure_schema(conn: Any) -> None:
+    """Довести базу до версии, которую ждёт роллап (baseline + миграции).
+
+    Harness может прийти на базу, созданную до ``004``: там ещё старый ключ
+    ``stats_daily``, и upsert роллапа упадёт. Явный прогон мигратора делает
+    подготовку детерминированной; на уже мигрированной базе это no-op.
+    """
+    from app.db.pg.migrate import MIGRATIONS_DIR, apply_schema
+    from app.db.schema.versions import apply_registry, load_migrations
+
+    await apply_schema(conn)
+    await apply_registry(conn, load_migrations(MIGRATIONS_DIR))
+
+
 async def _rebuild_rollups(conn: Any, *, rollups: str, now: int) -> dict[str, int]:
     """Пересобрать (``build``) или очистить (``drop``) роллапы дашборда."""
     await conn.execute("DELETE FROM chat_counters")
@@ -274,6 +288,8 @@ async def prepare_data(
         "profile": None,
     }
     prepare_started = time.perf_counter()
+
+    await _ensure_schema(conn)
 
     step = time.perf_counter()
     info["events_before"] = int(await conn.fetchval("SELECT count(*) FROM events"))

@@ -32,6 +32,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from app.db.pg.migrate import MIGRATIONS_DIR
 from app.db.pg.rollups import (
     MAX_DASHBOARD_DAYS,
     backfill_stats,
@@ -44,6 +45,7 @@ from app.db.pg.rollups import (
     rollup_day,
     window_days,
 )
+from app.db.schema.versions import apply_registry, load_migrations
 from app.services.counters import (
     COUNTER_FIELDS,
     CounterDelta,
@@ -85,13 +87,19 @@ pytestmark = pytest.mark.asyncio(loop_scope="session")
 
 
 async def _apply_schema() -> None:
-    """Накатить ``db/pg/schema.sql`` (идемпотентно, множественные стейтменты)."""
+    """Накатить ``db/pg/schema.sql`` и версионные миграции (идемпотентно).
+
+    Одна только базовая схема недостаточна: legacy-база может хранить старую
+    сетку ``stats_daily`` без организации. ``apply_registry`` доводит её до
+    текущей версии так же, как ``migrate()`` в приложении.
+    """
     import asyncpg
 
     sql = SCHEMA_PATH.read_text(encoding="utf-8")
     conn = await asyncpg.connect(PG_DSN, timeout=30)
     try:
         await asyncio.wait_for(conn.execute(sql), timeout=180)
+        await apply_registry(conn, load_migrations(MIGRATIONS_DIR))
     finally:
         await conn.close()
 
@@ -233,6 +241,27 @@ async def _stats_rows(pool: Any) -> list[tuple[int, Any, str, int]]:
         "SELECT chat_id, day, verdict, cnt FROM stats_daily ORDER BY chat_id, day, verdict"
     )
     return [(int(row["chat_id"]), row["day"], str(row["verdict"]), int(row["cnt"])) for row in rows]
+
+
+async def _stats_rows_with_org(pool: Any) -> list[tuple[int, int | None, Any, str, int]]:
+    """Строки с организацией: ``(chat, org, day, verdict, cnt)``, NULL-org первым."""
+    rows = await pool.fetch(
+        """
+        SELECT chat_id, org_id, day, verdict, cnt
+        FROM stats_daily
+        ORDER BY chat_id, org_id NULLS FIRST, day, verdict
+        """
+    )
+    return [
+        (
+            int(row["chat_id"]),
+            None if row["org_id"] is None else int(row["org_id"]),
+            row["day"],
+            str(row["verdict"]),
+            int(row["cnt"]),
+        )
+        for row in rows
+    ]
 
 
 def _non_zero(delta: CounterDelta) -> dict[str, int]:
@@ -775,6 +804,97 @@ async def test_rollup_day_filters_by_org(pool: Any) -> None:
         (CHAT_B, DAY1, "block", 1),
         (CHAT, DAY1, "block", 2),
     ]
+
+
+@requires_pg
+async def test_rollup_day_keeps_orgs_separate_and_is_idempotent(pool: Any) -> None:
+    """События одного чата/дня/вердикта в разных организациях — разные строки.
+
+    Старый роллап брал ``MAX(org_id)`` и складывал всё в одну строку; повторный
+    прогон должен обновлять те же две строки, а не задваивать их.
+    """
+    await _insert_event(pool, chat_id=CHAT, verdict="block", created_at=START1 + 5, org_id=ORG)
+    await _insert_event(pool, chat_id=CHAT, verdict="block", created_at=START1 + 6, org_id=ORG)
+    await _insert_event(pool, chat_id=CHAT, verdict="block", created_at=START1 + 7, org_id=ORG_B)
+
+    first = await rollup_day(pool, day=DAY1)
+    snapshot = await _stats_rows_with_org(pool)
+    second = await rollup_day(pool, day=DAY1)
+
+    assert (first, second) == (2, 2)
+    assert (
+        await _stats_rows_with_org(pool)
+        == snapshot
+        == [
+            (CHAT, ORG, DAY1, "block", 2),
+            (CHAT, ORG_B, DAY1, "block", 1),
+        ]
+    )
+
+
+@requires_pg
+async def test_rollup_day_keeps_unassigned_org_as_its_own_bucket(pool: Any) -> None:
+    """``org_id IS NULL`` — отдельный снимок «не назначено», а не чужая организация."""
+    await _insert_event(pool, chat_id=CHAT, verdict="allow", created_at=START1 + 1, org_id=None)
+    await _insert_event(pool, chat_id=CHAT, verdict="allow", created_at=START1 + 2, org_id=None)
+    await _insert_event(pool, chat_id=CHAT, verdict="allow", created_at=START1 + 3, org_id=ORG)
+
+    assert await rollup_day(pool, day=DAY1) == 2
+    assert await rollup_day(pool, day=DAY1) == 2
+
+    assert await _stats_rows_with_org(pool) == [
+        (CHAT, None, DAY1, "allow", 2),
+        (CHAT, ORG, DAY1, "allow", 1),
+    ]
+
+
+@requires_pg
+async def test_rollup_day_prunes_source_day_after_event_moves(pool: Any) -> None:
+    """Переезд события в другой день: исходный день чистится, новый считается один раз."""
+    await _insert_event(pool, chat_id=CHAT, verdict="block", created_at=START1 + 5, org_id=ORG)
+    assert await rollup_day(pool, day=DAY1) == 1
+
+    start2, _end2 = day_bounds(DAY2)
+    await pool.execute(
+        "UPDATE events SET created_at = $1::bigint WHERE created_at = $2::bigint",
+        start2 + 5,
+        START1 + 5,
+    )
+
+    assert await rollup_day(pool, day=DAY1) == 0
+    assert await rollup_day(pool, day=DAY2) == 1
+    assert await _stats_rows_with_org(pool) == [(CHAT, ORG, DAY2, "block", 1)]
+
+
+@requires_pg
+async def test_rollup_day_follows_org_snapshot_on_move(pool: Any) -> None:
+    """Событие переехало в другую организацию: старая строка удаляется, новая — одна."""
+    await _insert_event(pool, chat_id=CHAT, verdict="block", created_at=START1 + 5, org_id=ORG)
+    await _insert_event(pool, chat_id=CHAT, verdict="block", created_at=START1 + 6, org_id=ORG_B)
+    assert await rollup_day(pool, day=DAY1) == 2
+
+    await pool.execute(
+        "UPDATE events SET org_id = $1::bigint WHERE org_id = $2::bigint", ORG_B, ORG
+    )
+
+    assert await rollup_day(pool, day=DAY1) == 1
+    assert await _stats_rows_with_org(pool) == [(CHAT, ORG_B, DAY1, "block", 2)]
+
+
+@requires_pg
+async def test_rollup_day_scoped_prune_leaves_other_orgs_untouched(pool: Any) -> None:
+    """Prune организации не удаляет строку соседней организации с теми же chat/verdict."""
+    await _insert_event(pool, chat_id=CHAT, verdict="block", created_at=START1 + 5, org_id=ORG)
+    await _insert_event(pool, chat_id=CHAT, verdict="block", created_at=START1 + 6, org_id=ORG_B)
+    assert await rollup_day(pool, day=DAY1) == 2
+
+    await pool.execute("DELETE FROM events WHERE org_id = $1::bigint", ORG)
+
+    assert await rollup_day(pool, day=DAY1, org_id=ORG) == 0
+    assert await _stats_rows_with_org(pool) == [(CHAT, ORG_B, DAY1, "block", 1)]
+
+    assert await rollup_day(pool, day=DAY1) == 1
+    assert await _stats_rows_with_org(pool) == [(CHAT, ORG_B, DAY1, "block", 1)]
 
 
 # ------------------------------------------------------ backfill_stats -------
