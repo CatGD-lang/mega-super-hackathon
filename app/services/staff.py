@@ -3,12 +3,29 @@
 Администраторы Telegram в таблице не нужны: у них полный доступ всегда
 (см. ``app.filters.roles.resolve_access``). Роль привязана к чату.
 Модуль не знает про Telegram: только БД и соответствие роли уровню доступа.
+
+Сервис не содержит SQL наружу: :class:`StaffRepository` — SQLite-эталон,
+который структурно реализует узкий backend-neutral порт :class:`StaffStore`.
+Поэтому существующие вызовы ``StaffRepository(conn)`` работают без изменений,
+а PostgreSQL-реализация ``app.db.pg.staff.PgStaffStore`` инъектируется
+напрямую как готовый порт (без SQLite-фасада).
+
+Точки монтажа (пока не подключены — это hot-файлы, их правит оркестратор):
+
+* ``app.filters.roles.staff_access`` / ``user_access`` — вместо
+  ``aiosqlite.Connection`` передать ``StaffStore``; ``staff_access`` порт уже
+  принимает, осталось прокинуть PG-реализацию из store-пути;
+* ``app.handlers.staffcmds`` — передавать ``StaffStore`` (SQLite-соединение
+  по-прежнему работает через ``StaffRepository(conn)``);
+* ``app.db.pg.store.open_pg_bundle`` — добавить фасет ``PgStore.staff``
+  (``PgStaffStore(pool)``).
 """
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 
 import aiosqlite
 
@@ -50,8 +67,39 @@ class StaffMember:
     created_at: int
 
 
+def timestamp(now: int | None = None) -> int:
+    """Unix-секунды; ``now`` прокидывается явно, чтобы тесты морозили время."""
+    return int(time.time()) if now is None else int(now)
+
+
+@runtime_checkable
+class StaffStore(Protocol):
+    """Узкий порт хранения сотрудников: ровно то, что нужно обработчикам."""
+
+    async def get_role(self, chat_id: int, user_id: int) -> str | None: ...
+
+    async def set_role(
+        self,
+        chat_id: int,
+        user_id: int,
+        role: str,
+        *,
+        added_by: int | None = None,
+        now: int | None = None,
+    ) -> str: ...
+
+    async def remove(self, chat_id: int, user_id: int) -> bool: ...
+
+    async def list(self, chat_id: int) -> list[StaffMember]: ...
+
+
 class StaffRepository:
-    """Таблица ``staff`` на общем соединении."""
+    """SQLite-эталон порта: таблица ``staff`` на общем соединении.
+
+    Структурно реализует :class:`StaffStore` (``get_role``/``set_role``/
+    ``remove``/``list``), поэтому PG-реализацию можно инъектировать напрямую.
+    Соединением владеет вызывающий, ``commit`` — здесь.
+    """
 
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self.conn = conn
@@ -60,7 +108,7 @@ class StaffRepository:
         """Роль пользователя в чате — один запрос, по первичному ключу."""
         async with self.conn.execute(
             "SELECT role FROM staff WHERE chat_id = ? AND user_id = ?",
-            (chat_id, user_id),
+            (int(chat_id), int(user_id)),
         ) as cur:
             row = await cur.fetchone()
         return row["role"] if row else None
@@ -88,7 +136,7 @@ class StaffRepository:
                 role = excluded.role,
                 added_by = excluded.added_by
             """,
-            (chat_id, user_id, role, added_by, int(time.time()) if now is None else int(now)),
+            (int(chat_id), int(user_id), role, added_by, timestamp(now)),
         )
         await self.conn.commit()
         return "added" if previous is None else "changed"
@@ -96,7 +144,7 @@ class StaffRepository:
     async def remove(self, chat_id: int, user_id: int) -> bool:
         async with self.conn.execute(
             "DELETE FROM staff WHERE chat_id = ? AND user_id = ?",
-            (chat_id, user_id),
+            (int(chat_id), int(user_id)),
         ) as cur:
             deleted = cur.rowcount
         await self.conn.commit()
@@ -108,15 +156,39 @@ class StaffRepository:
             SELECT chat_id, user_id, role, added_by, created_at FROM staff
             WHERE chat_id = ? ORDER BY role, created_at, user_id
             """,
-            (chat_id,),
+            (int(chat_id),),
         ) as cur:
             rows = await cur.fetchall()
         return [StaffMember(**dict(row)) for row in rows]
 
 
-async def staff_access(conn: aiosqlite.Connection | None, chat_id: int, user_id: int) -> Access:
-    """Уровень по роли из БД (ALL, если роли нет); один запрос."""
-    if conn is None:
+async def staff_access(
+    source: StaffStore | aiosqlite.Connection | None,
+    chat_id: int,
+    user_id: int,
+) -> Access:
+    """Уровень по роли из БД (ALL, если роли нет); один запрос.
+
+    ``source`` — готовый порт (например, ``PgStaffStore``) или SQLite-соединение,
+    которое оборачивается в :class:`StaffRepository`.
+    """
+    if source is None:
         return Access.ALL
-    role = await StaffRepository(conn).get_role(chat_id, user_id)
+    store: StaffStore = source if isinstance(source, StaffStore) else StaffRepository(source)
+    role = await store.get_role(chat_id, user_id)
     return ROLE_ACCESS.get(role or "", Access.ALL)
+
+
+__all__ = [
+    "AUDITOR",
+    "MODERATOR",
+    "ROLE_ACCESS",
+    "ROLE_ALIASES",
+    "ROLES",
+    "StaffMember",
+    "StaffRepository",
+    "StaffStore",
+    "parse_role",
+    "staff_access",
+    "timestamp",
+]
