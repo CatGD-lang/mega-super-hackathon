@@ -12,7 +12,8 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Message
 
 from app.commands import Access, CommandSpec, Scope
-from app.services.staff import staff_access
+from app.db.contract.errors import Unavailable
+from app.services.staff import StaffStore, staff_access
 from app.texts import ru
 
 logger = logging.getLogger(__name__)
@@ -42,18 +43,19 @@ async def user_access(
     bot: Bot,
     chat_id: int,
     user_id: int,
-    db: aiosqlite.Connection | None = None,
+    db: StaffStore | aiosqlite.Connection | None = None,
 ) -> Access:
     """Уровень пользователя в группе: админ Telegram, иначе роль из БД, иначе ALL.
 
     Для админов Telegram запроса к БД нет; для остальных — один запрос по
     первичному ключу ``staff``. Сбой БД не повышает права: уровень ALL.
+    ``db`` может быть готовым фасетом или старым SQLite-соединением.
     """
     if await is_chat_admin(bot, chat_id, user_id):
         return Access.ADMIN
     try:
         return await staff_access(db, chat_id, user_id)
-    except aiosqlite.Error:
+    except (aiosqlite.Error, Unavailable):
         logger.exception("не удалось прочитать роль сотрудника %s в чате %s", user_id, chat_id)
         return Access.ALL
 
@@ -61,7 +63,7 @@ async def user_access(
 async def resolve_access(
     bot: Bot,
     message: Message,
-    db: aiosqlite.Connection | None = None,
+    db: StaffStore | aiosqlite.Connection | None = None,
 ) -> Access:
     """Уровень автора сообщения — единая точка определения прав на команды.
 
@@ -99,7 +101,7 @@ async def ensure_allowed(
     bot: Any,
     spec: CommandSpec,
     access: Access | None = None,
-    db: aiosqlite.Connection | None = None,
+    db: StaffStore | aiosqlite.Connection | None = None,
 ) -> bool:
     """Проверка внутри хендлера для прямых вызовов (тесты, переиспользование).
 

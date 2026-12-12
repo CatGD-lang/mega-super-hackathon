@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiosqlite
+import pytest
 
 from app.analysis.manager import create_manager
 from app.analysis.rules import load_ruleset
@@ -13,6 +15,7 @@ from app.handlers.admin import on_review_callback
 from app.keyboards.admin import parse_review_callback, review_keyboard
 from app.services.actions import ActionKind, ModerationAction
 from app.services.moderation import ModerationRequest, ModerationService
+from app.services.staff import AUDITOR, MODERATOR
 from app.texts import ru
 
 RULESET = load_ruleset()
@@ -264,6 +267,31 @@ async def test_callback_requires_chat_admin(db: aiosqlite.Connection) -> None:
     assert recorder.actions == []
     assert len(service.review) == 1
     assert callback.answers[-1] == (ru.ADMIN_ONLY, True)
+
+
+@pytest.mark.parametrize("role", [MODERATOR, AUDITOR])
+async def test_callback_uses_staff_facet_without_db(role: str) -> None:
+    callback = FakeCallback("review:delete:1")
+    staff = SimpleNamespace(
+        get_role=AsyncMock(return_value=role),
+        set_role=AsyncMock(),
+        remove=AsyncMock(),
+        list=AsyncMock(),
+    )
+    repos = SimpleNamespace(
+        staff=staff,
+        events=SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(chat_id=CHAT_ID))),
+    )
+    service = SimpleNamespace(resolve_review=AsyncMock(return_value=None))
+
+    await on_review_callback(callback, FakeBot(status="member"), service, repos)
+
+    staff.get_role.assert_awaited_once_with(CHAT_ID, ADMIN_ID)
+    if role == MODERATOR:
+        service.resolve_review.assert_awaited_once_with(1, "delete", moderator_id=ADMIN_ID)
+    else:
+        service.resolve_review.assert_not_awaited()
+        assert callback.answers == [(ru.ADMIN_ONLY, True)]
 
 
 async def test_callback_for_stale_event(db: aiosqlite.Connection) -> None:

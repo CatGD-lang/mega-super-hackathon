@@ -26,12 +26,14 @@ read-modify-write двумя шагами):
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import asyncpg
 
+from app.db.contract.errors import Unavailable
 from app.services.staff import ROLES, StaffMember, timestamp
 
 __all__ = ["PgStaffStore"]
@@ -70,12 +72,20 @@ class PgStaffStore:
             yield conn
 
     async def get_role(self, chat_id: int, user_id: int) -> str | None:
-        async with self.connection() as conn:
-            role = await conn.fetchval(
-                "SELECT role FROM staff WHERE chat_id = $1 AND user_id = $2",
-                int(chat_id),
-                int(user_id),
-            )
+        try:
+            async with self.connection() as conn:
+                role = await conn.fetchval(
+                    "SELECT role FROM staff WHERE chat_id = $1 AND user_id = $2",
+                    int(chat_id),
+                    int(user_id),
+                )
+        except (
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+            OSError,
+            asyncio.TimeoutError,
+        ) as exc:
+            raise Unavailable("не удалось прочитать роль сотрудника") from exc
         return None if role is None else str(role)
 
     async def set_role(

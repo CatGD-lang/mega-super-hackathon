@@ -6,7 +6,7 @@
   ``data["repos"]`` — ``Repositories`` на этом же соединении;
 * ``ContextMiddleware(settings=..., store=..., moderation=...)`` — ``data["repos"] = store``,
   ``data["db"]`` отсутствует, SQLite не открывается;
-* ровно один источник; ``store`` обязан иметь 10 фасетов, сырое соединение — ``TypeError``.
+* ровно один источник; ``store`` обязан иметь все фасеты, сырое соединение — ``TypeError``.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ class Handler:
 
 
 class FakeStore:
-    """``Store`` из 10 фасетов: не открывает и не имитирует SQL."""
+    """``Store`` с необходимыми фасетами: не открывает и не имитирует SQL."""
 
     def __init__(self) -> None:
         for name in STORE_FACETS:

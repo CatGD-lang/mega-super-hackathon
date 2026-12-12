@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import ANY, AsyncMock
 
 import aiosqlite
+import asyncpg
 import pytest
+from aiogram import Bot, Dispatcher, Router
 from aiogram.filters import CommandObject
+from aiogram.types import Chat, Message, Update, User
 
-from app.commands import Access, get_spec
+from app.commands import SPEC_FLAG, Access, get_spec
+from app.db.pg.moderation import PgStore
 from app.db.repositories import Repositories
 from app.filters.roles import resolve_access
 from app.handlers.manual import cmd_ban
 from app.handlers.staffcmds import cmd_staff, cmd_staffadd, cmd_staffdel
+from app.middlewares.command_gate import CommandGate
+from app.middlewares.context import ContextMiddleware
+from app.middlewares.throttle import ThrottleMiddleware
 from app.services.staff import AUDITOR, MODERATOR, StaffRepository
 from app.texts import ru
+from app.utils.settings import Settings
 
 CHAT_ID = -1001
 OTHER_CHAT = -1002
@@ -323,3 +334,95 @@ async def test_staff_role_in_other_chat_gives_no_access_here(db: aiosqlite.Conne
     await StaffRepository(db).set_role(OTHER_CHAT, 20, MODERATOR)
 
     assert await _access_of(db, 20) is Access.ALL
+
+
+async def test_dispatcher_staff_commands_and_gate_on_pg_store(monkeypatch) -> None:
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    # Реальный PgStaffStore поверх имитации asyncpg (без соединений и SQLite).
+    conn = SimpleNamespace(fetchval=AsyncMock(), fetch=AsyncMock(), transaction=transaction)
+    conn.fetchval.side_effect = [None, 1, AUDITOR, AUDITOR, 1, None]
+    conn.fetch.return_value = [
+        {"chat_id": CHAT_ID, "user_id": USER, "role": AUDITOR, "added_by": ADMIN, "created_at": 1}
+    ]
+    store = PgStore(conn)
+    seen = SimpleNamespace(user_id=USER, username="bob", full_name="Боб")
+    store.seen_users.find_by_username = AsyncMock(return_value=seen)
+    store.seen_users.get = AsyncMock(return_value=seen)
+    store.events.add = AsyncMock()
+    settings = Settings(bot_token=f"{BOT_ID}:" + "A" * 35, allowed_chat_ids=())
+    dispatcher = Dispatcher()
+    dispatcher.update.outer_middleware(ContextMiddleware(settings=settings, store=store))
+    router = Router()
+    router.message.middleware(CommandGate(ThrottleMiddleware(interval=0)))
+
+    answers: list[str] = []
+    checked: list[Access] = []
+
+    async def answer(self: Message, text: str) -> None:
+        answers.append(text)
+
+    async def check(message: Message, access: Access, **data: Any) -> None:
+        checked.append(access)
+        assert data["repos"] is store
+        assert "db" not in data
+
+    monkeypatch.setattr(Message, "answer", answer)
+    monkeypatch.setattr(Bot, "get_chat_member", AsyncMock(side_effect=FakeBot().get_chat_member))
+    for name, handler in {**HANDLERS, "check": check}.items():
+        spec = get_spec(name)
+        router.message.register(handler, spec.build_filter(), flags={SPEC_FLAG: spec})
+    dispatcher.include_router(router)
+
+    updates = [
+        (ADMIN, "/staffadd auditor @bob"),
+        (ADMIN, "/staff"),
+        (USER, "/check текст"),
+        (USER, "/staff"),
+        (ADMIN, "/staffdel @bob"),
+        (USER, "/check текст"),
+    ]
+    async with Bot(settings.bot_token) as bot:
+        for i, (sender, text) in enumerate(updates, 1):
+            await dispatcher.feed_update(
+                bot,
+                Update(
+                    update_id=i,
+                    message=Message(
+                        message_id=i,
+                        date=datetime.now(timezone.utc),
+                        chat=Chat(id=CHAT_ID, type="supergroup"),
+                        from_user=User(id=sender, first_name="Тест", is_bot=False),
+                        text=text,
+                    ),
+                ),
+            )
+
+    assert checked == [Access.AUDITOR]
+    assert answers == [
+        ru.STAFF_ADDED.format(who="@bob", role=ru.ROLE_AUDITOR),
+        ru.STAFF_LIST.format(members=ru.STAFF_ENTRY.format(who="@bob", role=ru.ROLE_AUDITOR)),
+        ru.ADMIN_ONLY,
+        ru.STAFF_REMOVED.format(who="@bob"),
+        ru.ADMIN_ONLY,
+    ]
+    assert [call.kwargs["action"] for call in store.events.add.await_args_list] == [
+        "staff:added",
+        "staff:remove",
+    ]
+    assert [call.args[1:] for call in conn.fetchval.await_args_list] == [
+        (CHAT_ID, USER),
+        (CHAT_ID, USER, AUDITOR, ADMIN, ANY),
+        (CHAT_ID, USER),
+        (CHAT_ID, USER),
+        (CHAT_ID, USER),
+        (CHAT_ID, USER),
+    ]
+
+
+async def test_pg_staff_lookup_failure_does_not_grant_access() -> None:
+    conn = SimpleNamespace(fetchval=AsyncMock(side_effect=asyncpg.InterfaceError("pool closed")))
+    bot, message = FakeBot(), FakeMessage("/check текст", sender=USER)
+    assert await resolve_access(bot, message, PgStore(conn).staff) is Access.ALL

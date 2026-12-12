@@ -5,7 +5,7 @@ instead of at 3am in production:
 
 * ``Store``      -- the bot's own data (chats, filters, whitelist, warnings,
                     events, settings, pending deletes, seen users, punishments,
-                    immunities). ``app.db.repositories.Repositories`` (SQLite) is
+                    immunities, staff). ``app.db.repositories.Repositories`` (SQLite) is
                     the reference implementation and matches these signatures
                     exactly, including which arguments are keyword-only.
 * ``PortalStore`` -- accounts, organisations, roles, invite codes, sessions.
@@ -27,7 +27,7 @@ Implementation rules for a backend:
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from app.db.contract.models import (
     Chat,
@@ -40,6 +40,9 @@ from app.db.contract.models import (
     Warning,
     WhitelistEntry,
 )
+
+if TYPE_CHECKING:
+    from app.services.staff import StaffStore
 
 
 @runtime_checkable
@@ -288,6 +291,9 @@ class Store(Protocol):
     seen_users: SeenUserStore
     punishments: PunishmentStore
     immunities: ImmunityStore
+
+    @property
+    def staff(self) -> StaffStore: ...
 
     async def ping(self) -> bool:
         """Cheap liveness probe (``SELECT 1``); False instead of raising."""

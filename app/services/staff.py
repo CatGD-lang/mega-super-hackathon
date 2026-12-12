@@ -10,15 +10,8 @@
 а PostgreSQL-реализация ``app.db.pg.staff.PgStaffStore`` инъектируется
 напрямую как готовый порт (без SQLite-фасада).
 
-Точки монтажа (пока не подключены — это hot-файлы, их правит оркестратор):
-
-* ``app.filters.roles.staff_access`` / ``user_access`` — вместо
-  ``aiosqlite.Connection`` передать ``StaffStore``; ``staff_access`` порт уже
-  принимает, осталось прокинуть PG-реализацию из store-пути;
-* ``app.handlers.staffcmds`` — передавать ``StaffStore`` (SQLite-соединение
-  по-прежнему работает через ``StaffRepository(conn)``);
-* ``app.db.pg.store.open_pg_bundle`` — добавить фасет ``PgStore.staff``
-  (``PgStaffStore(pool)``).
+Диспетчер использует фасет ``repos.staff`` на выбранном бэкенде. Прямые
+вызовы проверок доступа по SQLite-соединению также поддерживаются.
 """
 
 from __future__ import annotations
@@ -162,6 +155,14 @@ class StaffRepository:
         return [StaffMember(**dict(row)) for row in rows]
 
 
+def staff_for(repos: object | None, db: aiosqlite.Connection | None = None) -> StaffStore | None:
+    """Взять готовый фасет, иначе адаптировать SQLite для старого вызова."""
+    staff: StaffStore | None = getattr(repos, "staff", None)
+    if staff is not None:
+        return staff
+    return StaffRepository(db) if db is not None else None
+
+
 async def staff_access(
     source: StaffStore | aiosqlite.Connection | None,
     chat_id: int,
@@ -190,5 +191,6 @@ __all__ = [
     "StaffStore",
     "parse_role",
     "staff_access",
+    "staff_for",
     "timestamp",
 ]

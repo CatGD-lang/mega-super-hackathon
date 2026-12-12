@@ -36,6 +36,7 @@ from aiogram.types import Message, TelegramObject
 from app.commands import SPEC_FLAG, Access, CommandSpec
 from app.filters.roles import denial_text, resolve_access
 from app.middlewares.throttle import ThrottleMiddleware, event_key
+from app.services.staff import staff_for
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +53,9 @@ class CommandGate(BaseMiddleware):
         resolver: AccessResolver | None = None,
     ) -> None:
         self.throttle = throttle if throttle is not None else ThrottleMiddleware()
-        # Свой резолвер (тесты) получает (bot, message); штатный ещё и БД — для ролей staff.
+        # Свой резолвер (тесты) получает (bot, message); штатный ещё и фасет staff.
         self.resolver = resolver if resolver is not None else resolve_access
-        self._pass_db = resolver is None
+        self._pass_staff = resolver is None
         # Последний уровень по паре (чат, автор): нужен только для повторов в окне.
         self._recent: dict[tuple[int | None, int | None], Access] = {}
 
@@ -74,8 +75,9 @@ class CommandGate(BaseMiddleware):
                 return None
             raise SkipHandler
 
-        if self._pass_db:
-            access = await self.resolver(data["bot"], event, data.get("db"))  # type: ignore[call-arg]
+        if self._pass_staff:
+            staff = staff_for(data.get("repos"), data.get("db"))
+            access = await self.resolver(data["bot"], event, staff)  # type: ignore[call-arg]
         else:
             access = await self.resolver(data["bot"], event)
         self._remember(key, access)

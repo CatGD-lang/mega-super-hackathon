@@ -49,6 +49,7 @@ from app.db.contract.models import (
     now_ts,
 )
 from app.db.event_provenance import DeleteTarget, positive_bot_id
+from app.db.pg.staff import PgStaffStore
 from app.db.schema import CHAT_FILTERS_CRUD, IMMUNITIES_CRUD, PG, Crud, quote
 
 #: Колонки строк «как в SQLite» (row-конвенция контракта: те же имена, что у
@@ -983,6 +984,7 @@ class PgStore:
         self.seen_users = SeenUserFacet(self)
         self.punishments = PunishmentFacet(self)
         self.immunities = ImmunityFacet(self)
+        self.staff = PgStaffStore(pool)
 
     @asynccontextmanager
     async def connection(self) -> AsyncIterator[Any]:

@@ -23,6 +23,7 @@ from app.db import repositories as repos
 from app.db.contract.errors import Unavailable
 from app.db.contract.models import Chat, ChatFilter, Event, Page  # noqa: F401  (re-exported for typing)
 from app.services import portal
+from app.services.staff import StaffRepository
 
 
 def _decode_offset(cursor: str | None) -> int:
@@ -99,6 +100,10 @@ class SqliteStore:
     @property
     def immunities(self) -> repos.ImmunityRepository:
         return self._repos.immunities
+
+    @property
+    def staff(self) -> StaffRepository:
+        return self._repos.staff
 
     # -- lifecycle ---------------------------------------------------------
     async def ping(self) -> bool:

@@ -22,6 +22,7 @@ from app.db.contract.models import (  # noqa: F401
     WhitelistEntry,
 )
 from app.db.schema import CHAT_FILTERS_CRUD, IMMUNITIES_CRUD, SQLITE, Crud, quote
+from app.services.staff import StaffRepository
 
 
 def _now(now: int | None) -> int:
@@ -554,6 +555,7 @@ class Repositories:
     seen_users: SeenUsersRepository
     punishments: PunishmentRepository
     immunities: ImmunityRepository
+    staff: StaffRepository
 
     @classmethod
     def from_connection(cls, conn: aiosqlite.Connection) -> Repositories:
@@ -568,6 +570,7 @@ class Repositories:
             seen_users=SeenUsersRepository(conn),
             punishments=PunishmentRepository(conn),
             immunities=ImmunityRepository(conn),
+            staff=StaffRepository(conn),
         )
 
 

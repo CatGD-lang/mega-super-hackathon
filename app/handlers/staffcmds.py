@@ -4,6 +4,7 @@
 находится так же, как у ручных санкций (реплай, @ник, id). Каждое изменение
 пишется в журнал событий (``events``, действие ``staff:*``).
 Хендлеры вешаются на реестр командой ``@handler`` (роутера у модуля нет).
+Данные берутся из ``repos``; аргумент ``db`` оставлен для старых вызовов.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from aiogram.filters import CommandObject
 from aiogram.types import Message
 
 from app.commands import Access, get_spec, handler
+from app.db.contract.protocol import Store
 from app.db.repositories import Repositories
 from app.filters.roles import ensure_allowed
 from app.handlers.manual import _moderator_id, _say
@@ -27,7 +29,7 @@ from app.services.manual import (
     parse_args,
     resolve_target,
 )
-from app.services.staff import AUDITOR, MODERATOR, StaffRepository, parse_role
+from app.services.staff import AUDITOR, MODERATOR, parse_role
 from app.texts import ru
 
 ROLE_LABELS = {MODERATOR: ru.ROLE_MODERATOR, AUDITOR: ru.ROLE_AUDITOR}
@@ -43,7 +45,7 @@ def _has_reply(message: Message) -> bool:
 
 
 async def _journal(
-    repos: Repositories,
+    repos: Repositories | Store,
     chat_id: int,
     target: Target,
     *,
@@ -74,7 +76,7 @@ async def _journal(
 
 async def _target(
     message: Message,
-    repos: Repositories,
+    repos: Repositories | Store,
     moderation: Any,
     ref_text: str,
     mention: Any,
@@ -92,15 +94,15 @@ async def _target(
 async def cmd_staff(
     message: Message,
     bot: Bot,
-    repos: Repositories,
-    db: aiosqlite.Connection,
+    repos: Repositories | Store,
+    db: aiosqlite.Connection | None = None,
     moderation: Any = None,
     access: Access | None = None,
 ) -> None:
     """``staff``: сотрудники чата и их роли."""
-    if not await ensure_allowed(message, bot, get_spec("staff"), access, db):
+    if not await ensure_allowed(message, bot, get_spec("staff"), access, repos.staff):
         return
-    members = await StaffRepository(db).list(message.chat.id)
+    members = await repos.staff.list(message.chat.id)
     if not members:
         await message.answer(ru.STAFF_EMPTY)
         return
@@ -120,13 +122,13 @@ async def cmd_staffadd(
     message: Message,
     command: CommandObject,
     bot: Bot,
-    repos: Repositories,
-    db: aiosqlite.Connection,
+    repos: Repositories | Store,
+    db: aiosqlite.Connection | None = None,
     moderation: Any = None,
     access: Access | None = None,
 ) -> None:
     """``staffadd <moderator|auditor> [цель]``: назначить или сменить роль."""
-    if not await ensure_allowed(message, bot, get_spec("staffadd"), access, db):
+    if not await ensure_allowed(message, bot, get_spec("staffadd"), access, repos.staff):
         return
     args, mention = message_args(message, command.args)
     words = args.split()
@@ -146,9 +148,7 @@ async def cmd_staffadd(
 
     chat_id = message.chat.id
     moderator_id = _moderator_id(message)
-    result = await StaffRepository(db).set_role(
-        chat_id, target.user_id, role, added_by=moderator_id
-    )
+    result = await repos.staff.set_role(chat_id, target.user_id, role, added_by=moderator_id)
     label = ROLE_LABELS[role]
     if result == "same":
         text = ru.STAFF_SAME.format(who=target.mention, role=label)
@@ -164,13 +164,13 @@ async def cmd_staffdel(
     message: Message,
     command: CommandObject,
     bot: Bot,
-    repos: Repositories,
-    db: aiosqlite.Connection,
+    repos: Repositories | Store,
+    db: aiosqlite.Connection | None = None,
     moderation: Any = None,
     access: Access | None = None,
 ) -> None:
     """``staffdel [цель]``: снять роль сотрудника."""
-    if not await ensure_allowed(message, bot, get_spec("staffdel"), access, db):
+    if not await ensure_allowed(message, bot, get_spec("staffdel"), access, repos.staff):
         return
     args, mention = message_args(message, command.args)
     if not _has_reply(message) and mention is None and not args.strip():
@@ -180,7 +180,7 @@ async def cmd_staffdel(
     if target is None:
         return
     chat_id = message.chat.id
-    if not await StaffRepository(db).remove(chat_id, target.user_id):
+    if not await repos.staff.remove(chat_id, target.user_id):
         await _say(message, moderation, ru.STAFF_NOT_FOUND.format(who=target.mention))
         return
     await _journal(
