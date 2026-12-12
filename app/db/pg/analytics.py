@@ -33,11 +33,17 @@
 
 Мультитенантность
 -----------------
-Все методы, кроме ``get_health``, org-scoped: ``org_id=None`` означает «в сессии
-нет организации» и возвращает **пустой** ответ (требование контракта
-``AnalyticsStore``), а не данные всех арендаторов. ``events``/``warnings``/
-``punishments`` несут денормализованный ``org_id``, поэтому выборка организации
-не требует списка ``chat_id IN (...)``.
+Все методы, кроме ``get_health``, org-scoped, но трактовка ``org_id=None`` —
+**как у эталона** (``SqliteAnalyticsStore`` -> ``web.db_api``):
+
+* ``org_id=None`` — без ограничения по организации (гостевой обзор демо-сайта:
+  видны данные всех арендаторов, включая чаты без организации);
+* ``org_id=<id>`` — только строки этой организации (условие ``org_id = $n``);
+* ``org_id=0`` — обычное равенство: аккаунт без организации получает пусто
+  (``web/app.py`` подставляет ``0`` залогиненному пользователю без организации).
+
+``events``/``warnings``/``punishments`` несут денормализованный ``org_id``, поэтому
+выборка организации не требует списка ``chat_id IN (...)``.
 
 Запросы параметризованы (``$1..$n``); имена таблиц нигде не подставляются из
 ввода — только из белых списков модуля.
@@ -208,6 +214,16 @@ class _Where:
         return " AND ".join(self.clauses) if self.clauses else "TRUE"
 
 
+def _org_clause(where: _Where, clause: str, org_id: int | None) -> _Where:
+    """Добавить условие организации, только когда она известна.
+
+    ``org_id=None`` — гостевой обзор демо-сайта: фильтра нет (видны все
+    арендаторы), поэтому ``clause`` не добавляется вовсе. ``org_id=0`` —
+    аккаунт без организации: это обычное равенство, которое ничего не находит.
+    """
+    return where.add(clause, org_id) if org_id is not None else where
+
+
 class PgAnalyticsStore:
     """``AnalyticsStore`` на пуле ``asyncpg`` (или на одном соединении).
 
@@ -306,14 +322,14 @@ class PgAnalyticsStore:
 
         Ключ ``chat_id ASC``: PK, неизменяем, порядок совпадает с SQLite-эталоном
         (``ORDER BY c.chat_id``), а сам скан идёт по первичному ключу без сортировки.
+
+        ``org_id=None`` — все чаты (гостевой обзор демо); ``org_id=0`` — пусто.
         """
-        if org_id is None:
-            return _page([], None, 0)
         timestamp = now_ts(now)
         page_size = _clamp(limit, 1, _MAX_LIMIT)
         keys = _int_keys(cursor, 1)
 
-        where = _Where().add("c.org_id = ?", org_id)
+        where = _org_clause(_Where(), "c.org_id = ?", org_id)
         if keys is not None:
             where.add("c.chat_id > ?", keys[0])
         where.params.append(timestamp)
@@ -372,8 +388,13 @@ class PgAnalyticsStore:
         total = await self._chats_total(org_id)
         return _page(chats, next_cursor, total)
 
-    async def _chats_total(self, org_id: int) -> int:
-        """Число чатов организации: ``chats`` маленькая таблица, а не история."""
+    async def _chats_total(self, org_id: int | None) -> int:
+        """Число чатов: ``chats`` маленькая таблица, а не история событий.
+
+        ``org_id=None`` — все чаты (гостевой обзор демо), иначе — только свои.
+        """
+        if org_id is None:
+            return int(await self._fetchval("SELECT count(*) FROM chats") or 0)
         return int(
             await self._fetchval("SELECT count(*) FROM chats WHERE org_id = $1", org_id) or 0
         )
@@ -381,14 +402,22 @@ class PgAnalyticsStore:
     async def get_chat(
         self, chat_id: int, *, now: int | None = None, org_id: int | None = None
     ) -> dict[str, Any] | None:
-        """Один чат организации с фильтрами и правилом чата (форма ``db_api.get_chat``)."""
+        """Один чат организации с фильтрами и правилом чата (форма ``db_api.get_chat``).
+
+        ``org_id=None`` — чат ищется только по ``chat_id`` (гостевой обзор демо);
+        при известной организации к выборке добавляется ``org_id = $2``, поэтому
+        чужой чат не отдаётся.
+        """
         if org_id is None:
-            return None
-        row = await self._fetchrow(
-            f"SELECT {self._CHAT_COLUMNS} FROM chats c WHERE c.chat_id = $1 AND c.org_id = $2",
-            chat_id,
-            org_id,
-        )
+            row = await self._fetchrow(
+                f"SELECT {self._CHAT_COLUMNS} FROM chats c WHERE c.chat_id = $1", chat_id
+            )
+        else:
+            row = await self._fetchrow(
+                f"SELECT {self._CHAT_COLUMNS} FROM chats c WHERE c.chat_id = $1 AND c.org_id = $2",
+                chat_id,
+                org_id,
+            )
         if row is None:
             return None
         chat = dict(row)
@@ -435,11 +464,11 @@ class PgAnalyticsStore:
         ``(created_at, id) < ($c, $i)`` даёт «строго после последней строки» без
         ``OFFSET``: страницы не съезжают при вставках в начало и не дублируют
         строки, а равные ``created_at`` разрешаются по ``id``.
+
+        ``org_id=None`` — журнал всех организаций (гостевой обзор демо).
         """
-        if org_id is None:
-            return _page([], None, 0)
         page_size = _clamp(limit, 1, _MAX_LIMIT)
-        where = _Where().add("e.org_id = ?", org_id)
+        where = _org_clause(_Where(), "e.org_id = ?", org_id)
         if chat_id is not None:
             where.add("e.chat_id = ?", chat_id)
         if verdict:
@@ -465,39 +494,36 @@ class PgAnalyticsStore:
         return payload
 
     async def _events_total(
-        self, org_id: int, *, chat_id: int | None = None, verdict: str | None = None
+        self, org_id: int | None, *, chat_id: int | None = None, verdict: str | None = None
     ) -> tuple[int | None, str | None]:
         """``total`` для страницы событий **без** ``COUNT(*)`` по истории.
 
         * без фильтра вердикта — ``sum(chat_counters.events_total)``;
         * с вердиктом — ``sum(stats_daily.cnt)`` по этому вердикту (суточный роллап);
         * если счётчики пусты — честный ``COUNT(*)`` (fallback, ``source="count"``).
+
+        ``org_id=None`` — сумма по всем организациям (гостевой обзор демо).
         """
         counter = await self._fetchrow("SELECT count(*) AS rows FROM chat_counters")
         counters_ready = bool(counter and int(counter["rows"]) > 0)
         if counters_ready:
-            if verdict is None:
-                sql = (
-                    "SELECT COALESCE(sum(events_total), 0) AS n FROM chat_counters "
-                    "WHERE org_id = $1"
-                )
-                params: list[Any] = [org_id]
-                if chat_id is not None:
-                    sql += " AND chat_id = $2"
-                    params.append(chat_id)
-                return int(await self._fetchval(sql, *params) or 0), "chat_counters"
-            sql = (
-                "SELECT COALESCE(sum(cnt), 0) AS n FROM stats_daily "
-                "WHERE org_id = $1 AND verdict = $2"
+            table, column = (
+                ("chat_counters", "events_total") if verdict is None else ("stats_daily", "cnt")
             )
-            params = [org_id, verdict]
+            where = _org_clause(_Where(), "org_id = ?", org_id)
+            if verdict is not None:
+                where.add("verdict = ?", verdict)
             if chat_id is not None:
-                sql += " AND chat_id = $3"
-                params.append(chat_id)
-            return int(await self._fetchval(sql, *params) or 0), "stats_daily"
+                where.add("chat_id = ?", chat_id)
+            total = await self._fetchval(
+                f"SELECT COALESCE(sum({column}), 0) AS n FROM {table} WHERE {where.sql()}",
+                *where.params,
+            )
+            return int(total or 0), ("chat_counters" if verdict is None else "stats_daily")
 
         # Fallback: счётчики не ведутся (свежая база) — считаем напрямую.
-        where = _Where().add("e.org_id = ?", org_id)
+        where = _org_clause(_Where(), "e.org_id = ?", org_id)
+
         if chat_id is not None:
             where.add("e.chat_id = ?", chat_id)
         if verdict:
@@ -514,12 +540,10 @@ class PgAnalyticsStore:
 
         ``open`` — реальный размер очереди из ``chat_counters.reviews_open``
         (а не длина страницы, как в SQLite-эталоне): экран карантина показывает
-        его бейджем.
+        его бейджем. ``org_id=None`` — очередь всех организаций (гостевой обзор).
         """
-        if org_id is None:
-            return {"open": 0, "items": [], "next_cursor": None, "total": 0}
         page_size = _clamp(limit, 1, _MAX_LIMIT)
-        where = _Where().add("e.org_id = ?", org_id).add(_QUARANTINE_WHERE)
+        where = _org_clause(_Where(), "e.org_id = ?", org_id).add(_QUARANTINE_WHERE)
         keys = _int_keys(cursor, 2)
         if keys is not None:
             where.add("(e.created_at, e.id) < (?, ?)", keys[0], keys[1])
@@ -539,20 +563,25 @@ class PgAnalyticsStore:
         payload["total_source"] = source
         return payload
 
-    async def _quarantine_open(self, org_id: int) -> tuple[int, str]:
-        """Размер открытой очереди карантина: счётчик ``reviews_open`` или ``COUNT(*)``."""
+    async def _quarantine_open(self, org_id: int | None) -> tuple[int, str]:
+        """Размер открытой очереди карантина: счётчик ``reviews_open`` или ``COUNT(*)``.
+
+        ``org_id=None`` — очередь всех организаций (гостевой обзор демо).
+        """
+        counted = _org_clause(_Where(), "org_id = ?", org_id)
         counter = await self._fetchrow(
-            "SELECT count(*) AS rows FROM chat_counters WHERE org_id = $1", org_id
+            f"SELECT count(*) AS rows FROM chat_counters WHERE {counted.sql()}", *counted.params
         )
         if counter and int(counter["rows"]) > 0:
             total = await self._fetchval(
-                "SELECT COALESCE(sum(reviews_open), 0) AS n FROM chat_counters WHERE org_id = $1",
-                org_id,
+                "SELECT COALESCE(sum(reviews_open), 0) AS n "
+                f"FROM chat_counters WHERE {counted.sql()}",
+                *counted.params,
             )
             return int(total or 0), "chat_counters"
+        where = _org_clause(_Where(), "e.org_id = ?", org_id).add(_QUARANTINE_WHERE)
         total = await self._fetchval(
-            f"SELECT count(*) AS n FROM events e WHERE e.org_id = $1 AND {_QUARANTINE_WHERE}",
-            org_id,
+            f"SELECT count(*) AS n FROM events e WHERE {where.sql()}", *where.params
         )
         return int(total or 0), "count"
 
@@ -568,6 +597,9 @@ class PgAnalyticsStore:
         Категории нарушений из роллапа не выводятся (там только вердикты), поэтому
         они считаются по ``findings`` событий **за 7 дней** — это ограниченное окно
         с прунингом партиций, а не история целиком.
+
+        ``org_id=None`` — агрегаты по всем арендаторам (гостевой обзор демо);
+        ``org_id=0`` — нули (аккаунт без привязанных чатов).
         """
         timestamp = now_ts(now)
         window = _clamp(days, 1, _MAX_DAYS)
@@ -575,31 +607,20 @@ class PgAnalyticsStore:
         week_start = timestamp - 7 * 86400
         first_day = start // 86400
         today_day = timestamp // 86400
-        if org_id is None:
-            return {
-                "generated_at": timestamp,
-                "days": window,
-                "org_id": None,
-                "kpis": self._zero_kpis(),
-                "verdicts": {"allow": 0, "review": 0, "block": 0},
-                "daily": self._daily_series(first_day, today_day, {}),
-                "categories": [],
-                "chats": [],
-                "total_source": None,
-            }
 
         chats = (await self.list_chats(org_id=org_id, limit=_MAX_LIMIT))["items"]
         verdicts, daily_buckets, source = await self._daily(org_id, first_day, today_day)
         if source == "count":
             # Роллап пуст: считаем окно по событиям (ограничено `start`, не история).
+            where = _org_clause(_Where(), "e.org_id = ?", org_id)
+            where.add("e.created_at >= ?", start)
             rows = await self._fetch(
-                """
+                f"""
                 SELECT (e.created_at / 86400) AS day, e.verdict, count(*) AS cnt
-                FROM events e WHERE e.org_id = $1 AND e.created_at >= $2
+                FROM events e WHERE {where.sql()}
                 GROUP BY 1, 2
                 """,
-                org_id,
-                start,
+                *where.params,
             )
             for row in rows:
                 if int(row["day"]) < first_day:
@@ -658,40 +679,26 @@ class PgAnalyticsStore:
             "total_source": source,
         }
 
-    @staticmethod
-    def _zero_kpis() -> dict[str, int]:
-        """Нулевые KPI для «нет организации в сессии»."""
-        return {
-            "events_total": 0,
-            "chats_total": 0,
-            "chats_linked": 0,
-            "chats_enabled": 0,
-            "block_total": 0,
-            "review_total": 0,
-            "allow_total": 0,
-            "warnings_active": 0,
-            "punishments_active": 0,
-            "members_seen": 0,
-        }
-
     async def _daily(
-        self, org_id: int, first_day: int, today_day: int
+        self, org_id: int | None, first_day: int, today_day: int
     ) -> tuple[dict[str, int], dict[int, dict[str, int]], str]:
         """Суточные суммы из ``stats_daily`` -> вердикты + корзины графика.
 
         Источник ``"count"`` в ответе значит «роллап пуст» — вызывающий считает
         окно по событиям (fallback для свежей базы, где ``stats_daily`` не ведётся).
+        ``org_id=None`` — роллап всех организаций (гостевой обзор демо).
         """
+        where = _org_clause(_Where(), "sd.org_id = ?", org_id)
+        where.add("sd.day >= ?", _EPOCH_DATE + dt.timedelta(days=first_day))
+        where.add("sd.day <= ?", _EPOCH_DATE + dt.timedelta(days=today_day))
         rows = await self._fetch(
-            """
+            f"""
             SELECT (sd.day - DATE '1970-01-01') AS day, sd.verdict, sum(sd.cnt) AS cnt
             FROM stats_daily sd
-            WHERE sd.org_id = $1 AND sd.day >= $2 AND sd.day <= $3
+            WHERE {where.sql()}
             GROUP BY 1, 2
             """,
-            org_id,
-            _EPOCH_DATE + dt.timedelta(days=first_day),
-            _EPOCH_DATE + dt.timedelta(days=today_day),
+            *where.params,
         )
         if not rows:
             return {}, {}, "count"
@@ -735,16 +742,21 @@ class PgAnalyticsStore:
             )
         return series
 
-    async def _categories(self, org_id: int, week_start: int) -> list[dict[str, Any]]:
-        """Топ категорий нарушений за 7 дней по ``findings`` событий организации."""
+    async def _categories(self, org_id: int | None, week_start: int) -> list[dict[str, Any]]:
+        """Топ категорий нарушений за 7 дней по ``findings`` событий организации.
+
+        ``org_id=None`` — категории всех организаций (гостевой обзор демо).
+        """
+        where = _org_clause(_Where(), "e.org_id = ?", org_id)
+        where.add("e.created_at >= ?", week_start)
+        where.add("e.findings <> '[]'::jsonb")
         rows = await self._fetch(
-            """
+            f"""
             SELECT e.findings::text AS findings_json
             FROM events e
-            WHERE e.org_id = $1 AND e.created_at >= $2 AND e.findings <> '[]'::jsonb
+            WHERE {where.sql()}
             """,
-            org_id,
-            week_start,
+            *where.params,
         )
         counter: Counter[str] = Counter()
         for row in rows:
@@ -774,12 +786,14 @@ class PgAnalyticsStore:
         схеме нет роллапа «правило -> счётчик», поэтому читаем по индексу
         ``idx_events_org_created`` в пределах организации. Это долг: при росте
         истории нужен rollup ``stats_daily_rules`` (см. отчёт).
+
+        ``org_id=None`` — фильтры и топ правил по всем организациям (гостевой
+        обзор демо); проверка владения чатом делается только при известной
+        организации.
         """
         catalog = self._rules_catalog()
-        if org_id is None:
-            return {"chat_id": None, "filters": [], "top_rules": [], "catalog_size": len(catalog)}
         filters: list[dict[str, Any]] = []
-        if chat_id is not None:
+        if chat_id is not None and org_id is not None:
             owned = await self._fetchval(
                 "SELECT 1 FROM chats WHERE chat_id = $1 AND org_id = $2", chat_id, org_id
             )
@@ -801,14 +815,15 @@ class PgAnalyticsStore:
                 except (TypeError, ValueError):
                     item["options"] = {}
                 filters.append(item)
+        scope = _org_clause(_Where(), "e.org_id = ?", org_id).add("e.rule_id IS NOT NULL")
         rows = await self._fetch(
-            """
+            f"""
             SELECT e.rule_id, count(*) AS hits
             FROM events e
-            WHERE e.org_id = $1 AND e.rule_id IS NOT NULL
+            WHERE {scope.sql()}
             GROUP BY e.rule_id ORDER BY hits DESC, e.rule_id LIMIT 40
             """,
-            org_id,
+            *scope.params,
         )
         top_rules = [{"rule_id": row["rule_id"], "hits": int(row["hits"])} for row in rows]
         for item in top_rules:
@@ -843,16 +858,11 @@ class PgAnalyticsStore:
     async def link_graph(
         self, *, chat_id: int | None = None, limit: int = 60, org_id: int | None = None
     ) -> dict[str, Any]:
-        """Граф «правило -> категория» по последним ``limit`` событиям (keyset не нужен)."""
-        if org_id is None:
-            return {
-                "chat_id": None,
-                "nodes": [],
-                "edges": [],
-                "node_count": 0,
-                "edge_count": 0,
-            }
-        where = _Where().add("e.org_id = ?", org_id)
+        """Граф «правило -> категория» по последним ``limit`` событиям (keyset не нужен).
+
+        ``org_id=None`` — граф по всем организациям (гостевой обзор демо).
+        """
+        where = _org_clause(_Where(), "e.org_id = ?", org_id)
         if chat_id is not None:
             where.add("e.chat_id = ?", chat_id)
         limit_sql = where.placeholder(_clamp(limit, 1, _MAX_LIMIT))
@@ -910,13 +920,12 @@ class PgAnalyticsStore:
         ``last_seen`` не уникален, поэтому в ключ добавлена PK ``(chat_id, user_id)``
         — иначе страницы на «одинаково свежих» участниках дублировали бы строки.
         Форма строки совпадает с ``db_api.list_users`` (штат + активные меры).
+        ``org_id=None`` — участники всех организаций (гостевой обзор демо).
         """
-        if org_id is None:
-            return _page([], None, 0)
         page_size = _clamp(limit, 1, _MAX_USERS_LIMIT)
         timestamp = now_ts()
-        where = _Where().add(
-            "u.chat_id IN (SELECT c.chat_id FROM chats c WHERE c.org_id = ?)", org_id
+        where = _org_clause(
+            _Where(), "u.chat_id IN (SELECT c.chat_id FROM chats c WHERE c.org_id = ?)", org_id
         )
         if chat_id is not None:
             where.add("u.chat_id = ?", chat_id)
@@ -962,18 +971,24 @@ class PgAnalyticsStore:
         payload["total_source"] = source
         return payload
 
-    async def _users_total(self, org_id: int, chat_id: int | None) -> tuple[int, str]:
-        """Размер аудитории: сумма ``chat_counters.members_seen`` либо ``COUNT(*)``."""
+    async def _users_total(self, org_id: int | None, chat_id: int | None) -> tuple[int, str]:
+        """Размер аудитории: сумма ``chat_counters.members_seen`` либо ``COUNT(*)``.
+
+        ``org_id=None`` — сумма по всем организациям (гостевой обзор демо).
+        """
         counter = await self._fetchrow("SELECT count(*) AS rows FROM chat_counters")
         if counter and int(counter["rows"]) > 0:
-            sql = "SELECT COALESCE(sum(members_seen), 0) AS n FROM chat_counters WHERE org_id = $1"
-            params: list[Any] = [org_id]
+            where = _org_clause(_Where(), "org_id = ?", org_id)
             if chat_id is not None:
-                sql += " AND chat_id = $2"
-                params.append(chat_id)
-            return int(await self._fetchval(sql, *params) or 0), "chat_counters"
-        where = _Where().add(
-            "u.chat_id IN (SELECT c.chat_id FROM chats c WHERE c.org_id = ?)", org_id
+                where.add("chat_id = ?", chat_id)
+            total = await self._fetchval(
+                f"SELECT COALESCE(sum(members_seen), 0) AS n FROM chat_counters "
+                f"WHERE {where.sql()}",
+                *where.params,
+            )
+            return int(total or 0), "chat_counters"
+        where = _org_clause(
+            _Where(), "u.chat_id IN (SELECT c.chat_id FROM chats c WHERE c.org_id = ?)", org_id
         )
         if chat_id is not None:
             where.add("u.chat_id = ?", chat_id)
@@ -998,11 +1013,10 @@ class PgAnalyticsStore:
         (``chat_counters.punishments_active`` считает только активные), а честный
         ``COUNT(*)`` по истории наказаний противоречит цели keyset-страниц.
         Контракт разрешает ``total=None`` (best effort).
+        ``org_id=None`` — наказания всех организаций (гостевой обзор демо).
         """
-        if org_id is None:
-            return _page([], None, 0)
         page_size = _clamp(limit, 1, _MAX_LIMIT)
-        where = _Where().add("p.org_id = ?", org_id)
+        where = _org_clause(_Where(), "p.org_id = ?", org_id)
         if chat_id is not None:
             where.add("p.chat_id = ?", chat_id)
         keys = _int_keys(cursor, 2)
