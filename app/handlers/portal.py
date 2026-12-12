@@ -14,28 +14,63 @@
 
 from __future__ import annotations
 
-import aiosqlite
+from collections.abc import Awaitable, Callable
+from html import escape
+from typing import Any
+
 from aiogram import F, Router
+from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import (
     CallbackQuery,
+    InaccessibleMessage,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    Message,
 )
 
+from app.db.contract.protocol import PortalStore
+from app.db.sqlite_store import SqlitePortalStore
 from app.services import portal
 from app.texts import ru
 from app.utils.settings import Settings
 
 CALLBACK_PREFIX = "portal"
+MAX_ORG_ID = 2**63 - 1
 
 
 def build_router() -> Router:
     router = Router(name="portal")
+    router.callback_query.middleware(_inject_portal_store)
     router.callback_query.register(on_create, F.data == f"{CALLBACK_PREFIX}:create")
     router.callback_query.register(on_code, F.data == f"{CALLBACK_PREFIX}:code")
     router.callback_query.register(on_code_org, F.data.startswith(f"{CALLBACK_PREFIX}:code:"))
     return router
+
+
+async def _inject_portal_store(
+    handler: Callable[[CallbackQuery, dict[str, Any]], Awaitable[Any]],
+    callback: CallbackQuery,
+    data: dict[str, Any],
+) -> Any:
+    # Store-рантайм передаёт bundle.portal в контексте Dispatcher. Только старый
+    # SQLite-рантайм передаёт db; адаптер не открывает нового соединения.
+    if data.get("portal_store") is None and (conn := data.get("db")) is not None:
+        data["portal_store"] = SqlitePortalStore(conn)
+    return await handler(callback, data)
+
+
+def _private_message(callback: CallbackQuery) -> Message | None:
+    message = callback.message
+    if (
+        callback.from_user is not None
+        and message is not None
+        and not isinstance(message, InaccessibleMessage)
+        and message.chat.type == ChatType.PRIVATE
+        and message.chat.id == callback.from_user.id
+    ):
+        return message
+    return None
 
 
 def start_keyboard() -> InlineKeyboardMarkup:
@@ -59,13 +94,14 @@ def start_keyboard() -> InlineKeyboardMarkup:
 
 
 async def on_create(
-    callback: CallbackQuery, db: aiosqlite.Connection, app_settings: Settings
+    callback: CallbackQuery, portal_store: PortalStore, app_settings: Settings
 ) -> None:
-    if callback.from_user is None or callback.message is None:
+    message = _private_message(callback)
+    if message is None:
         await callback.answer()
         return
     try:
-        org = await portal.create_org(db, callback.from_user.id)
+        org = await portal_store.create_org(callback.from_user.id)
     except portal.PortalError as exc:
         if exc.code == "org_limit":
             await callback.answer(
@@ -79,9 +115,9 @@ async def on_create(
         return
     await callback.answer()
     try:
-        await callback.message.answer(
+        await message.answer(
             ru.PORTAL_ORG_CREATED.format(
-                name=org["name"], org_id=org["id"], site_url=app_settings.site_url
+                name=escape(org["name"]), org_id=org["id"], site_url=app_settings.site_url
             )
         )
     except TelegramAPIError:
@@ -89,17 +125,18 @@ async def on_create(
 
 
 async def on_code(
-    callback: CallbackQuery, db: aiosqlite.Connection, app_settings: Settings
+    callback: CallbackQuery, portal_store: PortalStore, app_settings: Settings
 ) -> None:
-    if callback.from_user is None or callback.message is None:
+    message = _private_message(callback)
+    if message is None:
         await callback.answer()
         return
-    orgs = await portal.list_orgs(db, callback.from_user.id)
+    orgs = [org for org in await portal_store.list_orgs(callback.from_user.id) if org["is_owner"]]
     if not orgs:
         await callback.answer(ru.PORTAL_NO_ORGS, show_alert=True)
         return
     if len(orgs) == 1:
-        await _send_code(callback, db, int(orgs[0]["id"]), app_settings)
+        await _send_code(callback, message, portal_store, int(orgs[0]["id"]), app_settings)
         return
     await callback.answer()
     buttons = [
@@ -112,7 +149,7 @@ async def on_code(
         for org in orgs
     ]
     try:
-        await callback.message.answer(
+        await message.answer(
             ru.PORTAL_CODE_CHOOSE,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
@@ -121,34 +158,42 @@ async def on_code(
 
 
 async def on_code_org(
-    callback: CallbackQuery, db: aiosqlite.Connection, app_settings: Settings
+    callback: CallbackQuery, portal_store: PortalStore, app_settings: Settings
 ) -> None:
-    parts = (callback.data or "").split(":")
-    if len(parts) != 3 or not parts[2].isdigit():
+    message = _private_message(callback)
+    prefix = f"{CALLBACK_PREFIX}:code:"
+    data = callback.data or ""
+    raw_id = data.removeprefix(prefix)
+    if (
+        message is None
+        or raw_id == data
+        or len(raw_id) > 19
+        or not raw_id.isascii()
+        or not raw_id.isdecimal()
+        or not 0 < (org_id := int(raw_id)) <= MAX_ORG_ID
+    ):
         await callback.answer()
         return
-    await _send_code(callback, db, int(parts[2]), app_settings)
+    await _send_code(callback, message, portal_store, org_id, app_settings)
 
 
 async def _send_code(
     callback: CallbackQuery,
-    db: aiosqlite.Connection,
+    message: Message,
+    portal_store: PortalStore,
     org_id: int,
     app_settings: Settings,
 ) -> None:
-    if callback.from_user is None or callback.message is None:
-        await callback.answer()
-        return
     try:
-        code = await portal.create_connect_code(db, org_id, callback.from_user.id)
-        org = await portal.get_org(db, org_id)
+        code = await portal_store.create_connect_code(org_id, callback.from_user.id)
+        org = await portal_store.get_org(org_id)
     except portal.PortalError as exc:
         await callback.answer(ru.PORTAL_CALLBACK_FAILED.format(reason=str(exc)), show_alert=True)
         return
     await callback.answer()
-    name = org["name"] if org else f"#{org_id}"
+    name = escape(org["name"]) if org else f"#{org_id}"
     try:
-        await callback.message.answer(
+        await message.answer(
             ru.PORTAL_CODE.format(
                 name=name,
                 code=code["code"],
