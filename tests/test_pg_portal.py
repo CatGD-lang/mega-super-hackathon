@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import asyncpg
@@ -43,25 +43,53 @@ def _schema_sql() -> str:
 
 
 #: Портал-таблицы плюс ``chats`` (её трогают ``create_org``/``link_chat``).
+#: Именно ``DELETE``, а не ``TRUNCATE``: сервер PG общий с другими наборами
+#: тестов, а ``TRUNCATE`` требует ``ACCESS EXCLUSIVE`` и под чужой нагрузкой
+#: может ждать блокировку минутами. ``DELETE`` берёт ``ROW EXCLUSIVE`` и
+#: укладывается в миллисекунды. Порядок — от зависимых таблиц к родителям.
 _RESET_SQL = (
-    "TRUNCATE chats, portal_sessions, portal_codes, portal_roles, "
-    "portal_members, portal_orgs, portal_accounts RESTART IDENTITY CASCADE"
+    "DELETE FROM portal_codes; "
+    "DELETE FROM portal_roles; "
+    "DELETE FROM portal_members; "
+    "DELETE FROM portal_sessions; "
+    "DELETE FROM chats; "
+    "DELETE FROM portal_orgs; "
+    "DELETE FROM portal_accounts"
 )
 
 
+async def _apply_schema() -> None:
+    """Накатить ``db/pg/schema.sql`` (идемпотентно, множественные стейтменты)."""
+    conn = await asyncpg.connect(PG_DSN, timeout=60)
+    try:
+        await asyncio.wait_for(conn.execute(_schema_sql()), timeout=300)
+    finally:
+        await conn.close()
+
+
+@pytest.fixture(scope="session")
+def pg_schema() -> Iterator[None]:
+    """Схема накатывается один раз за сессию: DDL на медленном диске дорог."""
+    asyncio.run(_apply_schema())
+    yield
+
+
 @pytest_asyncio.fixture
-async def pool() -> AsyncIterator[asyncpg.Pool]:
-    """Пул к тестовой БД; схема накатывается в фикстуре (она идемпотентна)."""
+async def pool(pg_schema: None) -> AsyncIterator[asyncpg.Pool]:
+    """Пул к тестовой БД; схема уже накатана сессионной фикстурой.
+
+    Таймауты с запасом: диск и сервер PG делят с другими наборами тестов,
+    поэтому сброс таблиц иногда ждёт десятки секунд.
+    """
     created = await asyncio.wait_for(
-        asyncpg.create_pool(PG_DSN, min_size=2, max_size=10), timeout=60
+        asyncpg.create_pool(PG_DSN, min_size=2, max_size=10, command_timeout=120), timeout=180
     )
     try:
         async with created.acquire() as conn:
-            await asyncio.wait_for(conn.execute(_schema_sql()), timeout=120)
-            await asyncio.wait_for(conn.execute(_RESET_SQL), timeout=60)
+            await asyncio.wait_for(conn.execute(_RESET_SQL), timeout=180)
         yield created
     finally:
-        await asyncio.wait_for(created.close(), timeout=60)
+        await asyncio.wait_for(created.close(), timeout=120)
 
 
 @pytest_asyncio.fixture
@@ -456,5 +484,7 @@ async def test_link_chat(portal: PgPortalStore, owner: int, pool: asyncpg.Pool) 
         row = await conn.fetchrow("SELECT org_id FROM chats WHERE chat_id = $1", CHAT + 1)
     assert row["org_id"] == org["id"]
 
+    # Оба чата остались в первой организации (второй — несмотря на повторный
+    # ``link_chat``), поэтому ``chats_total`` первой = 2, у новой — 0.
     listed = {row["id"]: row["chats_total"] for row in await portal.list_orgs(OWNER)}
-    assert listed == {org["id"]: 1, newer["id"]: 0}
+    assert listed == {org["id"]: 2, newer["id"]: 0}

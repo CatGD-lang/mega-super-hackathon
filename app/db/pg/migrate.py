@@ -36,6 +36,10 @@ MIGRATION_LOCK_KEY = int.from_bytes(b"SHIELD", "big")
 SCHEMA_VERSION = "schema"
 #: Сколько месяцев вперёд держим партиции ``events``.
 DEFAULT_MONTHS_AHEAD = 3
+#: Миграция ждёт advisory-лок и катит весь DDL: это дольше обычного запроса,
+#: поэтому дефолтных 30 с пула мало (на медленном диске/при конкуренции
+#: ``migrate()`` падал с ``TimeoutError`` вместо того, чтобы дождаться).
+MIGRATION_COMMAND_TIMEOUT = 180.0
 
 
 def read_schema(schema_path: str | Path | None = None) -> str:
@@ -134,7 +138,9 @@ async def migrate(dsn: str | None = None, *, pool: Any = None) -> dict[str, Any]
     own_pool = pool is None
     target = pool
     if target is None:
-        target = await open_pool(dsn or PgPoolConfig.from_env().dsn)
+        target = await open_pool(
+            dsn or PgPoolConfig.from_env().dsn, command_timeout=MIGRATION_COMMAND_TIMEOUT
+        )
     try:
         async with target.acquire() as conn:
             # Лок берётся на сессии пула и живёт до явного unlock в finally:
@@ -154,6 +160,7 @@ async def migrate(dsn: str | None = None, *, pool: Any = None) -> dict[str, Any]
 
 __all__ = [
     "DEFAULT_MONTHS_AHEAD",
+    "MIGRATION_COMMAND_TIMEOUT",
     "MIGRATION_LOCK_KEY",
     "SCHEMA_PATH",
     "SCHEMA_VERSION",

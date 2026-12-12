@@ -37,8 +37,13 @@ pytestmark = pytest.mark.skipif(not available(), reason="SHIELD_PG_DSN не за
 
 T = TypeVar("T")
 
-#: Диск медленный: PG-вызовы ограничиваем по времени, но не впритык.
-TIMEOUT = 60.0
+#: Диск медленный, а сервер PG общий с другими наборами тестов: одиночный DDL
+#: иногда ждёт десятки секунд (autovacuum системных каталогов). Ограничиваем
+#: вызовы по времени, но с запасом, иначе тест падает от чужой нагрузки.
+TIMEOUT = 120.0
+#: ``migrate`` ждёт advisory-лок и катит весь DDL — это дольше обычного запроса,
+#: поэтому пул теста не должен рвать ожидание дефолтным ``command_timeout=30``.
+COMMAND_TIMEOUT = 300.0
 #: Фиксированная «сегодня» — тесты партиций не зависят от календаря.
 FIXED_NOW = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc).timestamp()
 
@@ -87,7 +92,9 @@ async def _insert_event(conn: Any, created_at: int) -> str:
 @pytest_asyncio.fixture
 async def pool() -> AsyncIterator[Any]:
     """Пул на тестовую БД; партиции/миграции вычищены до и после теста."""
-    made = await _bounded(open_pool(PG_DSN, min_size=2, max_size=4))
+    made = await _bounded(
+        open_pool(PG_DSN, min_size=2, max_size=4, command_timeout=COMMAND_TIMEOUT)
+    )
     try:
         async with made.acquire() as conn:
             await _bounded(_reset_pg(conn))

@@ -139,10 +139,12 @@ class PgPortalStore:
         async with self.pool.acquire() as conn, conn.transaction():
             # Advisory-замок на владельца: параллельные заявки одного человека
             # выстраиваются в очередь, поэтому подсчёт ниже не устаревает.
+            # ``$2::text`` делает тип параметра текстовым, поэтому id передаём
+            # строкой: asyncpg не приводит int к text сам (DataError).
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1 || $2::bigint::text, 0))",
                 _ORG_LOCK_NAMESPACE,
-                owner_id,
+                str(owner_id),
             )
             count = int(
                 await conn.fetchval(
