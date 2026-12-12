@@ -236,7 +236,10 @@ DEMO_NOTES = Table(
         Column("options", Scalar.JSON, nullable=False),
         Column("created_at", Scalar.EPOCH, nullable=False),
     ),
-    indexes=(Index("idx_demo_notes_chat", ("chat_id", "created_at")),),
+    indexes=(
+        Index("idx_demo_notes_chat", ("chat_id", "created_at")),
+        Index("idx_demo_notes_pinned", ("chat_id",), where="pinned = 1"),
+    ),
 )
 
 DEMO_CRUD = CrudSpec(
@@ -258,15 +261,18 @@ def test_second_description_is_data_only() -> None:
     assert "\"kind\" TEXT NOT NULL DEFAULT 'note'" in sqlite_ddl[0]
     assert "CHECK (\"kind\" IN ('note', 'pin'))" in sqlite_ddl[0]
     assert '"weight" REAL NOT NULL DEFAULT 1' in sqlite_ddl[0]
-    assert sqlite_ddl[1] == (
-        'CREATE INDEX IF NOT EXISTS "idx_demo_notes_chat" '
-        'ON "demo_notes" ("chat_id", "created_at");'
+    assert 'CREATE INDEX IF NOT EXISTS "idx_demo_notes_chat" ON "demo_notes"' in sqlite_ddl[1]
+    assert sqlite_ddl[1].endswith('("chat_id", "created_at");')
+    assert sqlite_ddl[2] == (
+        'CREATE INDEX IF NOT EXISTS "idx_demo_notes_pinned" ON "demo_notes" ("chat_id") '
+        "WHERE pinned = 1;"
     )
 
     pg_ddl = PG.ddl(DEMO_NOTES)
     assert '"weight" DOUBLE PRECISION NOT NULL DEFAULT 1' in pg_ddl[0]
     assert '"pinned" BOOLEAN NOT NULL DEFAULT false' in pg_ddl[0]
     assert "\"options\" JSONB NOT NULL DEFAULT '{}'::jsonb" in pg_ddl[0]
+    assert pg_ddl[2] == sqlite_ddl[2]
 
 
 async def test_second_description_sqlite_roundtrip(tmp_path: Path) -> None:
@@ -374,3 +380,93 @@ async def test_upsert_is_idempotent_on_repeat(tmp_path: Path) -> None:
         assert row is not None and row[0] == 1
     finally:
         await conn.close()
+
+
+# --------------------------- PG-фасет без сервера: SQL/параметры на месте ---
+class _FakePgConn:
+    """Запоминает вызовы и отдаёт заранее заданный ответ (сервер не нужен)."""
+
+    def __init__(self, *, row: Any = None, scalar: Any = None) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.row = row
+        self.scalar = scalar
+
+    def transaction(self) -> Any:
+        class _Transaction:
+            async def __aenter__(self) -> None:
+                return None
+
+            async def __aexit__(self, *exc: Any) -> bool:
+                return False
+
+        return _Transaction()
+
+    async def execute(self, sql: str, *params: Any) -> str:
+        self.calls.append((sql, params))
+        return "OK"
+
+    async def fetchrow(self, sql: str, *params: Any) -> Any:
+        self.calls.append((sql, params))
+        return self.row
+
+    async def fetchval(self, sql: str, *params: Any) -> Any:
+        self.calls.append((sql, params))
+        return self.scalar
+
+
+class _FakeStore:
+    """Минимальный ``PgStore``-совместимый держатель соединения."""
+
+    def __init__(self, conn: _FakePgConn) -> None:
+        self.conn = conn
+
+    def connection(self) -> Any:
+        conn = self.conn
+
+        class _Connection:
+            async def __aenter__(self) -> _FakePgConn:
+                return conn
+
+            async def __aexit__(self, *exc: Any) -> bool:
+                return False
+
+        return _Connection()
+
+
+async def test_pg_facet_wiring_uses_builder_sql() -> None:
+    from app.db.pg.moderation import ImmunityFacet
+
+    conn = _FakePgConn(
+        row={"chat_id": 1, "user_id": 2, "until": 500, "granted_by": None, "created_at": 100}
+    )
+    facet = ImmunityFacet(_FakeStore(conn))
+
+    await facet.grant(1, 2, until=500, now=100)
+    assert conn.calls[0] == ('DELETE FROM "immunities" WHERE "until" <= $1', (100,))
+    insert_sql, insert_params = conn.calls[1]
+    assert insert_sql.startswith(
+        'INSERT INTO "immunities" ("chat_id", "user_id", "until", "granted_by", "created_at")'
+    )
+    assert (
+        'ON CONFLICT ("chat_id", "user_id") DO UPDATE SET "until" = excluded."until"' in insert_sql
+    )
+    assert insert_params == (1, 2, 500, None, 100)
+
+    conn.calls.clear()
+    assert await facet.until(1, 2, now=400) == 500
+    select_sql, select_params = conn.calls[0]
+    assert 'WHERE "chat_id" = $1 AND "user_id" = $2' in select_sql
+    assert select_params == (1, 2)
+    assert await facet.until(1, 2, now=500) is None
+
+    conn.calls.clear()
+    conn.scalar = None
+    assert await facet.revoke(1, 2) is False
+    assert conn.calls[0][0].endswith('WHERE "chat_id" = $1 AND "user_id" = $2 RETURNING 1')
+
+    conn.calls.clear()
+    conn.scalar = 2
+    assert await facet.purge_expired(now=100) == 2
+    purge_sql, purge_params = conn.calls[0]
+    assert purge_sql.startswith('WITH purged AS (DELETE FROM "immunities"')
+    assert purge_sql.endswith("RETURNING 1) SELECT COUNT(*) FROM purged")

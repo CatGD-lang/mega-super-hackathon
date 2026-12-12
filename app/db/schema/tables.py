@@ -73,9 +73,6 @@ class Column:
     default: int | bool | str | None = None
     enum: tuple[str, ...] = ()
     pk: int = 0
-    #: PostgreSQL column name when it differs from the SQLite one
-    #: (``findings_json`` -> ``findings``); row convention stays SQLite-side.
-    pg_name: str | None = None
 
     def __post_init__(self) -> None:
         check_name("column", self.name)
@@ -88,8 +85,6 @@ class Column:
         for value in self.enum:
             if not isinstance(value, str):
                 raise SchemaError(f"{self.name}: значения enum должны быть строками")
-        if self.pg_name is not None:
-            check_name("pg_name", self.pg_name)
         if self.scalar is Scalar.JSON and self.default is None:
             object.__setattr__(self, "default", "{}")
 
@@ -97,22 +92,15 @@ class Column:
     def is_json(self) -> bool:
         return self.scalar is Scalar.JSON
 
-    @property
-    def sql_name(self) -> str:
-        """Name the *PostgreSQL* dump uses (SQLite keeps :attr:`name`)."""
-        return self.pg_name or self.name
-
 
 @dataclass(frozen=True, slots=True)
 class Index:
-    """An index over registered columns; ``method``/``pg_where`` are PG-only."""
+    """An index over registered columns; ``where`` is a partial-index predicate."""
 
     name: str
     columns: tuple[str, ...]
     unique: bool = False
     where: str | None = None
-    pg_where: str | None = None
-    method: str | None = None
 
     def __post_init__(self) -> None:
         check_name("index", self.name)
@@ -120,8 +108,6 @@ class Index:
             raise SchemaError(f"{self.name}: индекс без колонок")
         for column in self.columns:
             check_name("index column", column)
-        if self.method is not None and self.method.upper() not in {"BRIN", "GIN", "HASH"}:
-            raise SchemaError(f"{self.name}: неподдерживаемый метод индекса {self.method!r}")
 
 
 @dataclass(frozen=True, slots=True)

@@ -118,24 +118,15 @@ class Dialect(ABC):
         body = ",\n    ".join(lines)
         return f"CREATE TABLE IF NOT EXISTS {quote(table.name)} (\n    {body}\n);"
 
-    def index_predicate(self, index: Index) -> str | None:
-        """Partial-index predicate for this dialect (``None`` = full index)."""
-        return index.where
-
     def create_index(self, table: Table, index: Index) -> str:
-        method = index.method.upper() if index.method else None
-        if method not in {None, "BRIN"}:
-            raise SchemaError(f"{index.name}: метод {method} не поддержан в этом каркасе")
         unique = "UNIQUE " if index.unique else ""
-        using = f" USING {method}" if method else ""
         columns = ", ".join(quote(name) for name in index.columns)
         sql = (
             f"CREATE {unique}INDEX IF NOT EXISTS {quote(index.name)}"
-            f" ON {quote(table.name)}{using} ({columns})"
+            f" ON {quote(table.name)} ({columns})"
         )
-        predicate = self.index_predicate(index)
-        if predicate:
-            sql += f" WHERE {predicate}"
+        if index.where:
+            sql += f" WHERE {index.where}"
         return sql + ";"
 
     def ddl(self, table: Table) -> list[str]:
@@ -143,10 +134,6 @@ class Dialect(ABC):
         return [self.create_table(table)] + [
             self.create_index(table, index) for index in table.indexes
         ]
-
-    def select_expr(self, column: Column) -> str:
-        """Column expression that keeps the SQLite row convention."""
-        return quote(column.name)
 
 
 class SqliteDialect(Dialect):
@@ -205,17 +192,6 @@ class PgDialect(Dialect):
         if default and column.is_json:
             default += "::jsonb"
         return default
-
-    def index_predicate(self, index: Index) -> str | None:
-        return index.pg_where if index.pg_where is not None else index.where
-
-    def select_expr(self, column: Column) -> str:
-        expr = quote(column.sql_name)
-        if column.is_json:
-            expr += f"::text AS {quote(column.name)}"
-        elif column.sql_name != column.name:
-            expr += f" AS {quote(column.name)}"
-        return expr
 
 
 SQLITE = SqliteDialect()

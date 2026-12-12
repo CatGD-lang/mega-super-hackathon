@@ -21,6 +21,7 @@ from app.db.contract.models import (  # noqa: F401
     Warning,
     WhitelistEntry,
 )
+from app.db.schema import IMMUNITIES_CRUD, SQLITE, Crud
 
 
 def _now(now: int | None) -> int:
@@ -484,6 +485,7 @@ class ImmunityRepository:
 
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self.conn = conn
+        self._rows = Crud(IMMUNITIES_CRUD, dialect=SQLITE)
 
     async def grant(
         self,
@@ -497,49 +499,43 @@ class ImmunityRepository:
         """Выдать иммунитет до ``until``; повторная выдача продлевает срок.
 
         Заодно чистит протухшие записи, поэтому отдельного фонового
-        процесса не нужно.
+        процесса не нужно. SQL собирается из манифеста ``app.db.schema``;
+        порядок и состав выражений прежние.
         """
         timestamp = _now(now)
-        await self.conn.execute("DELETE FROM immunities WHERE until <= ?", (timestamp,))
-        await self.conn.execute(
-            """
-            INSERT INTO immunities(chat_id, user_id, until, granted_by, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(chat_id, user_id) DO UPDATE SET
-                until = excluded.until,
-                granted_by = excluded.granted_by,
-                created_at = excluded.created_at
-            """,
-            (chat_id, user_id, int(until), granted_by, timestamp),
+        purge = self._rows.purge_sql("until", cutoff=timestamp)
+        await self.conn.execute(purge.sql, purge.params)
+        upsert = self._rows.upsert_sql(
+            {
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "until": int(until),
+                "granted_by": granted_by,
+            },
+            now=timestamp,
         )
+        await self.conn.execute(upsert.sql, upsert.params)
         await self.conn.commit()
 
     async def until(self, chat_id: int, user_id: int, *, now: int | None = None) -> int | None:
         """Момент окончания иммунитета; ``None``, если его нет или он истёк."""
-        async with self.conn.execute(
-            "SELECT until FROM immunities WHERE chat_id = ? AND user_id = ? AND until > ?",
-            (chat_id, user_id, _now(now)),
-        ) as cur:
-            row = await cur.fetchone()
-        return int(row["until"]) if row else None
+        timestamp = _now(now)
+        row = await self._rows.get(self.conn, {"chat_id": chat_id, "user_id": user_id})
+        if row is None:
+            return None
+        value = int(row["until"])
+        return value if value > timestamp else None
 
     async def is_active(self, chat_id: int, user_id: int, *, now: int | None = None) -> bool:
         return await self.until(chat_id, user_id, now=now) is not None
 
     async def revoke(self, chat_id: int, user_id: int) -> bool:
-        async with self.conn.execute(
-            "DELETE FROM immunities WHERE chat_id = ? AND user_id = ?",
-            (chat_id, user_id),
-        ) as cur:
-            deleted = cur.rowcount
+        deleted = await self._rows.delete(self.conn, {"chat_id": chat_id, "user_id": user_id})
         await self.conn.commit()
-        return bool(deleted)
+        return deleted
 
     async def purge_expired(self, *, now: int | None = None) -> int:
-        async with self.conn.execute(
-            "DELETE FROM immunities WHERE until <= ?", (_now(now),)
-        ) as cur:
-            deleted = cur.rowcount
+        deleted = await self._rows.purge(self.conn, "until", cutoff=_now(now))
         await self.conn.commit()
         return int(deleted)
 

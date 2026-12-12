@@ -48,6 +48,7 @@ from app.db.contract.models import (
     WhitelistEntry,
     now_ts,
 )
+from app.db.schema import IMMUNITIES_CRUD, PG, Crud
 
 #: Колонки строк «как в SQLite» (row-конвенция контракта: те же имена, что у
 #: ``SELECT *`` в SQLite-эталоне, поэтому один ``from_row`` читает оба бэкенда).
@@ -835,8 +836,17 @@ class PunishmentFacet(_Facet):
         return int(changed or 0)
 
 
+#: Сборщик SQL пилота: только текст, исполнение — методами фасета.
+_IMMUNITY_CRUD = Crud(IMMUNITIES_CRUD, dialect=PG)
+
+
 class ImmunityFacet(_Facet):
-    """Временный иммунитет участника: пока ``until > now``, модерация не трогает."""
+    """Временный иммунитет участника: пока ``until > now``, модерация не трогает.
+
+    SQL собирается из манифеста ``app.db.schema`` (диалект ``PG``); параметры,
+    ``RETURNING`` и ``COUNT`` остаются здесь — исполнение прямым ``asyncpg``,
+    без общего адаптера.
+    """
 
     async def grant(
         self,
@@ -853,60 +863,46 @@ class ImmunityFacet(_Facet):
         процесс не нужен.
         """
         timestamp = now_ts(now)
+        purge = _IMMUNITY_CRUD.purge_sql("until", cutoff=timestamp)
+        upsert = _IMMUNITY_CRUD.upsert_sql(
+            {
+                "chat_id": chat_id,
+                "user_id": user_id,
+                "until": int(until),
+                "granted_by": granted_by,
+            },
+            now=timestamp,
+        )
         async with self._store.connection() as conn, conn.transaction():
-            await conn.execute("DELETE FROM immunities WHERE until <= $1", timestamp)
-            await conn.execute(
-                """
-                INSERT INTO immunities(chat_id, user_id, until, granted_by, created_at)
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (chat_id, user_id) DO UPDATE SET
-                    until = EXCLUDED.until,
-                    granted_by = EXCLUDED.granted_by,
-                    created_at = EXCLUDED.created_at
-                """,
-                chat_id,
-                user_id,
-                int(until),
-                granted_by,
-                timestamp,
-            )
+            await conn.execute(purge.sql, *purge.params)
+            await conn.execute(upsert.sql, *upsert.params)
 
     async def until(self, chat_id: int, user_id: int, *, now: int | None = None) -> int | None:
         """Момент окончания иммунитета; ``None``, если его нет или он истёк."""
+        timestamp = now_ts(now)
+        statement = _IMMUNITY_CRUD.get_sql({"chat_id": chat_id, "user_id": user_id})
         async with self._store.connection() as conn:
-            value = await conn.fetchval(
-                """
-                SELECT until FROM immunities
-                WHERE chat_id = $1 AND user_id = $2 AND until > $3
-                """,
-                chat_id,
-                user_id,
-                now_ts(now),
-            )
-        return None if value is None else int(value)
+            row = await conn.fetchrow(statement.sql, *statement.params)
+        if row is None:
+            return None
+        value = int(row["until"])
+        return value if value > timestamp else None
 
     async def is_active(self, chat_id: int, user_id: int, *, now: int | None = None) -> bool:
         return await self.until(chat_id, user_id, now=now) is not None
 
     async def revoke(self, chat_id: int, user_id: int) -> bool:
+        statement = _IMMUNITY_CRUD.delete_sql({"chat_id": chat_id, "user_id": user_id})
         async with self._store.connection() as conn:
-            row = await conn.fetchval(
-                "DELETE FROM immunities WHERE chat_id = $1 AND user_id = $2 RETURNING 1",
-                chat_id,
-                user_id,
-            )
+            row = await conn.fetchval(f"{statement.sql} RETURNING 1", *statement.params)
         return row is not None
 
     async def purge_expired(self, *, now: int | None = None) -> int:
+        statement = _IMMUNITY_CRUD.purge_sql("until", cutoff=now_ts(now))
         async with self._store.connection() as conn:
             deleted = await conn.fetchval(
-                """
-                WITH purged AS (
-                    DELETE FROM immunities WHERE until <= $1 RETURNING 1
-                )
-                SELECT COUNT(*) FROM purged
-                """,
-                now_ts(now),
+                f"WITH purged AS ({statement.sql} RETURNING 1) SELECT COUNT(*) FROM purged",
+                *statement.params,
             )
         return int(deleted or 0)
 

@@ -155,7 +155,7 @@ class Crud:
     # -------------------------------------------------------- statements ---
     def get_sql(self, key: Mapping[str, Any]) -> Statement:
         where, params = self._where(self._key_params(key))
-        columns = ", ".join(self._dialect.select_expr(column) for column in self._table.columns)
+        columns = ", ".join(quote(column.name) for column in self._table.columns)
         sql = f"SELECT {columns} FROM {quote(self._table.name)} WHERE {where}"
         return Statement(sql, tuple(params))
 
