@@ -14,8 +14,9 @@ READ COMMITTED два одновременных ``claim`` одного авто
 его строку. Уникальность одного ``message_id`` остаётся за схемой
 (``reports_unique``) и гасится ``ON CONFLICT DO NOTHING``.
 
-Сетевых вызовов (Telegram и прочее) внутри транзакции нет: ``claim`` трогает
-только ``reports``. Уведомление админов идёт в ``submit_report`` после коммита.
+``claim_with_event`` держит тот же замок до коммита жалобы, события и их связи.
+Сетевых вызовов (Telegram и прочее) внутри транзакции нет: уведомление админов
+идёт в ``submit_report`` после коммита.
 """
 
 from __future__ import annotations
@@ -24,11 +25,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+from app.db.contract.models import Chat
+from app.db.pg.moderation import PgStore
 from app.services.reports import (
     COOLDOWN,
     DUPLICATE,
     OK,
     REPORT_COOLDOWN,
+    CreateReportEvent,
     ReportClaim,
 )
 
@@ -75,56 +79,103 @@ class PgReportStore:
         отсекает повтор того же сообщения другим автором.
         """
         async with self._connection() as conn, conn.transaction():
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended("
-                "$1 || $2::bigint::text || ':' || $3::bigint::text, 0))",
-                _REPORT_LOCK_NAMESPACE,
-                chat_id,
-                reporter_id,
+            return await self._claim(
+                conn, chat_id, message_id, reporter_id, target_id, now=now, cooldown=cooldown
             )
-            inserted = await conn.fetchval(
-                """
-                INSERT INTO reports(chat_id, message_id, reporter_id, target_id, created_at)
-                SELECT $1, $2, $3, $4, $5
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM reports
-                    WHERE chat_id = $1 AND reporter_id = $3 AND created_at > $6
-                )
-                ON CONFLICT (chat_id, message_id) DO NOTHING
-                RETURNING id
-                """,
-                chat_id,
-                message_id,
-                reporter_id,
-                target_id,
-                now,
-                now - cooldown,
-            )
-            if inserted is not None:
-                return ReportClaim(OK, int(inserted))
 
-            # Порядок разбора как в SQLite: дубль важнее кулдауна.
-            duplicate = await conn.fetchval(
-                "SELECT 1 FROM reports WHERE chat_id = $1 AND message_id = $2",
-                chat_id,
-                message_id,
+    async def _claim(
+        self,
+        conn: Any,
+        chat_id: int,
+        message_id: int,
+        reporter_id: int,
+        target_id: int,
+        *,
+        now: int,
+        cooldown: int,
+    ) -> ReportClaim:
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended("
+            "$1 || $2::bigint::text || ':' || $3::bigint::text, 0))",
+            _REPORT_LOCK_NAMESPACE,
+            chat_id,
+            reporter_id,
+        )
+        inserted = await conn.fetchval(
+            """
+            INSERT INTO reports(chat_id, message_id, reporter_id, target_id, created_at)
+            SELECT $1, $2, $3, $4, $5
+            WHERE NOT EXISTS (
+                SELECT 1 FROM reports
+                WHERE chat_id = $1 AND reporter_id = $3 AND created_at > $6
             )
-            if duplicate is not None:
-                return ReportClaim(DUPLICATE)
-            last = await conn.fetchval(
-                "SELECT MAX(created_at) FROM reports WHERE chat_id = $1 AND reporter_id = $2",
-                chat_id,
-                reporter_id,
-            )
-            base = int(last) if last is not None else now
-            return ReportClaim(COOLDOWN, retry_after=max(1, cooldown - (now - base)))
+            ON CONFLICT (chat_id, message_id) DO NOTHING
+            RETURNING id
+            """,
+            chat_id,
+            message_id,
+            reporter_id,
+            target_id,
+            now,
+            now - cooldown,
+        )
+        if inserted is not None:
+            return ReportClaim(OK, int(inserted))
+
+        # Порядок разбора как в SQLite: дубль важнее кулдауна.
+        duplicate = await conn.fetchval(
+            "SELECT 1 FROM reports WHERE chat_id = $1 AND message_id = $2",
+            chat_id,
+            message_id,
+        )
+        if duplicate is not None:
+            return ReportClaim(DUPLICATE)
+        last = await conn.fetchval(
+            "SELECT MAX(created_at) FROM reports WHERE chat_id = $1 AND reporter_id = $2",
+            chat_id,
+            reporter_id,
+        )
+        base = int(last) if last is not None else now
+        return ReportClaim(COOLDOWN, retry_after=max(1, cooldown - (now - base)))
+
+    async def claim_with_event(
+        self,
+        chat_id: int,
+        message_id: int,
+        reporter_id: int,
+        target_id: int,
+        *,
+        now: int,
+        cooldown: int,
+        create_event: CreateReportEvent,
+    ) -> tuple[ReportClaim, tuple[Chat, int] | None]:
+        async with self._connection() as conn:
+            if conn.is_in_transaction():
+                # Savepoint не гарантирует коммит перед уведомлением.
+                raise RuntimeError("для атомарной жалобы нужно соединение вне транзакции")
+            async with conn.transaction(isolation="read_committed"):
+                claim = await self._claim(
+                    conn, chat_id, message_id, reporter_id, target_id, now=now, cooldown=cooldown
+                )
+                if claim.status != OK:
+                    return claim, None
+                assert claim.report_id is not None
+                repos = PgStore(conn)
+                chat, event_id = await create_event(repos.chats, repos.events)
+                if await self._attach_event(conn, claim.report_id, event_id) != "UPDATE 1":
+                    raise RuntimeError("не удалось связать жалобу с событием")
+                return claim, (chat, event_id)
+
+    @staticmethod
+    async def _attach_event(conn: Any, report_id: int, event_id: int) -> str:
+        return await conn.execute(
+            "UPDATE reports SET event_id = $1 WHERE id = $2", event_id, report_id
+        )
 
     async def attach_event(self, report_id: int, event_id: int) -> None:
         """Связать занятую жалобу с событием ручной проверки."""
         async with self._connection() as conn:
-            await conn.execute(
-                "UPDATE reports SET event_id = $1 WHERE id = $2", event_id, report_id
-            )
+            await self._attach_event(conn, report_id, event_id)
 
     async def release(self, report_id: int) -> None:
         """Отозвать занятую жалобу, если карточку создать не удалось."""

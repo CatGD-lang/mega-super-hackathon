@@ -24,11 +24,14 @@ from __future__ import annotations
 
 import html
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 import aiosqlite
 
+from app.db.contract.models import Chat
+from app.db.contract.protocol import ChatStore, EventStore, Store
 from app.db.event_provenance import record_event
 from app.db.repositories import Repositories
 from app.keyboards import admin as review_keys
@@ -86,6 +89,29 @@ class ReportStore(Protocol):
     async def release(self, report_id: int) -> None: ...
 
     async def count(self, chat_id: int) -> int: ...
+
+
+CreateReportEvent = Callable[[ChatStore, EventStore], Awaitable[tuple[Chat, int]]]
+
+
+@runtime_checkable
+class AtomicReportStore(ReportStore, Protocol):
+    """Хранилище, которое возвращает результат только после коммита.
+
+    ``create_event`` выполняет только операции БД через переданные фасеты.
+    """
+
+    async def claim_with_event(
+        self,
+        chat_id: int,
+        message_id: int,
+        reporter_id: int,
+        target_id: int,
+        *,
+        now: int,
+        cooldown: int,
+        create_event: CreateReportEvent,
+    ) -> tuple[ReportClaim, tuple[Chat, int] | None]: ...
 
 
 class ReportRepository:
@@ -199,7 +225,7 @@ def render_card(
 
 
 async def submit_report(
-    repos: Repositories,
+    repos: Repositories | Store,
     conn: aiosqlite.Connection | None,
     *,
     chat_id: int,
@@ -220,8 +246,8 @@ async def submit_report(
 
     ``store`` — бэкенд жалоб. По умолчанию (путь хендлера) — SQLite
     :class:`ReportRepository` поверх ``conn``; PG-вызывающий передаёт
-    ``PgReportStore`` и оставляет ``conn=None``. Занятие слота (``claim``) —
-    отдельная транзакция стора: сетевой вызов ``executor`` идёт уже после неё.
+    ``PgReportStore`` и оставляет ``conn=None``. На PG слот, событие и связь
+    коммитятся вместе, а ошибка уведомления не отменяет принятую жалобу.
     ``bot_id`` — идентификатор доверенного бота, принявшего команду, для журнала.
     """
     moment = int(time.time()) if now is None else int(now)
@@ -229,17 +255,11 @@ async def submit_report(
         if conn is None:
             raise TypeError("submit_report: нужен conn (SQLite) или store (PG)")
         store = ReportRepository(conn)
-    claim = await store.claim(
-        chat_id, message_id, reporter_id, target_id, now=moment, cooldown=cooldown
-    )
-    if claim.status != OK:
-        return ReportResult(claim.status, retry_after=claim.retry_after)
-    assert claim.report_id is not None
 
-    try:
-        chat = await repos.chats.get_or_create(chat_id, title=chat_title, now=moment)
+    async def create_event(chats: ChatStore, events: EventStore) -> tuple[Chat, int]:
+        chat = await chats.get_or_create(chat_id, title=chat_title, now=moment)
         event_id = await record_event(
-            repos.events,
+            events,
             chat_id,
             bot_id=bot_id,
             message_id=message_id,
@@ -259,7 +279,35 @@ async def submit_report(
             rule_id=REPORT_RULE_ID,
             now=moment,
         )
-        await store.attach_event(claim.report_id, event_id)
+        return chat, event_id
+
+    release_id = None
+    try:
+        if isinstance(store, AtomicReportStore):
+            claim, saved = await store.claim_with_event(
+                chat_id,
+                message_id,
+                reporter_id,
+                target_id,
+                now=moment,
+                cooldown=cooldown,
+                create_event=create_event,
+            )
+            if claim.status != OK:
+                return ReportResult(claim.status, retry_after=claim.retry_after)
+            assert saved is not None
+            chat, event_id = saved
+        else:
+            claim = await store.claim(
+                chat_id, message_id, reporter_id, target_id, now=moment, cooldown=cooldown
+            )
+            if claim.status != OK:
+                return ReportResult(claim.status, retry_after=claim.retry_after)
+            assert claim.report_id is not None
+            release_id = claim.report_id
+            chat, event_id = await create_event(repos.chats, repos.events)
+            await store.attach_event(release_id, event_id)
+
         if review is not None:
             review.add(event_id, chat_id=chat_id, message_id=message_id, user_id=target_id)
         if executor is not None:
@@ -283,7 +331,8 @@ async def submit_report(
                 )
             )
     except Exception:
-        # Жалоба не дошла до админов — не держим слот, пусть пожалуется ещё раз.
-        await store.release(claim.report_id)
+        # SQLite сохраняет прежнее поведение; на PG коммит уже необратим.
+        if release_id is not None:
+            await store.release(release_id)
         raise
     return ReportResult(OK, event_id=event_id)
