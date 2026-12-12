@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.db.backend import ENV_STORE, ConfigError, parse_backend  # noqa: E402
 from app.observability.logging import configure_logging  # noqa: E402
 from app.transport.api import create_transport_app  # noqa: E402
 from app.transport.dedup import DedupStore, MemoryDedup, PgDedup  # noqa: E402
@@ -51,9 +52,9 @@ logger = logging.getLogger(__name__)
 ENV_SECRETS = "SHIELD_WEBHOOK_SECRETS"
 # Переменная окружения со списком ``bot_id:token`` (алиас ``--tokens``).
 ENV_TOKENS = "SHIELD_BOT_TOKENS"
-# Единственный переключатель бэкенда хранилища (как в ``app/db/factory.py``):
-# ``SHIELD_STORE=pg`` -> дедуп в PostgreSQL, иначе — память процесса.
-ENV_STORE = "SHIELD_STORE"
+# Единственный переключатель бэкенда хранилища (``SHIELD_STORE``): разбирается
+# общим строгим парсером ``app.db.backend.parse_backend`` — ``pg`` -> дедуп в
+# PostgreSQL, ``sqlite``/пусто -> память процесса, неизвестное -> ошибка.
 # DSN PostgreSQL — тот же, что у остального data-слоя.
 ENV_DSN = "SHIELD_PG_DSN"
 # Бэкенды дедупликации, которые умеет ingress-сервис.
@@ -243,14 +244,14 @@ async def handle_update(envelope: UpdateEnvelope) -> None:
 def dedup_backend(env: Mapping[str, str] | None = None) -> str:
     """Какой дедуп строить: ``pg`` при ``SHIELD_STORE=pg``, иначе ``memory``.
 
-    Правило то же, что у data-слоя (``app/db/factory.py``): единственный
-    переключатель — ``SHIELD_STORE``, откат = снять переменную. Неизвестное
-    значение трактуем как ``memory``: молча ломать ingress из-за опечатки хуже,
-    чем остаться на памяти одного процесса.
+    ``SHIELD_STORE`` разбирает общий строгий парсер data-слоя
+    (``app.db.backend.parse_backend``): пусто -> ``sqlite`` -> ``memory``,
+    ``pg`` -> ``pg``, неизвестное непустое значение -> ``ConfigError``.
+    Тихий откат на память при опечатке запрещён: дедуп молча перестал бы быть
+    общим между инстансами. Явный параметр ``dedup`` у ``build_app`` — это
+    отдельный домен (``memory``/``pg``), парсером хранилища он не проверяется.
     """
-    source = os.environ if env is None else env
-    raw = (source.get(ENV_STORE) or "").strip().lower()
-    return "pg" if raw == "pg" else "memory"
+    return "pg" if parse_backend(env) == "pg" else "memory"
 
 
 def pg_dsn(env: Mapping[str, str] | None = None) -> str:
@@ -459,12 +460,16 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"ошибка: {exc}", file=sys.stderr)  # noqa: T201 - CLI-вывод
         return 2
-    # Бэкенд дедупа: ``pg`` только вместе с DSN. Пустой DSN — ошибка старта, а не
-    # тихий откат на память (иначе дедуп перестал бы быть общим между инстансами).
-    dedup_mode = dedup_backend()
+    # Бэкенд дедупа: ``SHIELD_STORE`` разбирается строго (общий парсер
+    # ``app.db.backend``), ``pg`` — только вместе с DSN. Обе ошибки — ошибки
+    # конфигурации: сообщение в stderr и код 2, без traceback.
     try:
+        dedup_mode = dedup_backend()
         dsn = pg_dsn() if dedup_mode == "pg" else ""
-    except ValueError as exc:
+    except ConfigError as exc:  # неизвестное непустое SHIELD_STORE
+        print(f"ошибка конфигурации: {exc}", file=sys.stderr)  # noqa: T201 - CLI-вывод
+        return 2
+    except ValueError as exc:  # пустой DSN при dedup=pg
         print(f"ошибка: {exc}", file=sys.stderr)  # noqa: T201 - CLI-вывод
         return 2
 

@@ -224,8 +224,122 @@ async def test_handler_rejects_broken_payload():
 # --- build_app --------------------------------------------------------------
 
 
-def test_build_app_wires_routes():
+def test_build_app_wires_routes(monkeypatch: pytest.MonkeyPatch):
+    # Без изоляции env тест зависел бы от машины разработчика: после строгого
+    # парсера неизвестный ``SHIELD_STORE`` — это ошибка, а не memory-дедуп.
+    monkeypatch.delenv(run_webhook.ENV_STORE, raising=False)
+    monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
     app = run_webhook.build_app({1: "s"}, shards=2, queue_size=10, secure=False)
     paths = {getattr(route, "path", "") for route in app.routes}
     assert "/tg/{bot_id}/webhook" in paths
     assert "/healthz" in paths
+
+
+# --- dedup_backend: строгий общий парсер SHIELD_STORE ------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, "memory"),
+        ("", "memory"),
+        ("   ", "memory"),
+        ("sqlite", "memory"),
+        ("SQLite", "memory"),
+        ("pg", "pg"),
+        (" PG ", "pg"),
+    ],
+)
+def test_dedup_backend_follows_strict_store_env(raw: str | None, expected: str):
+    env = {} if raw is None else {run_webhook.ENV_STORE: raw}
+    assert run_webhook.dedup_backend(env) == expected
+
+
+@pytest.mark.parametrize("raw", ["mysql", "postgres", "memory", "1"])
+def test_dedup_backend_rejects_unknown_store_value(raw: str):
+    """Опечатка в ``SHIELD_STORE`` не должна тихо давать memory-дедуп."""
+    with pytest.raises(run_webhook.ConfigError) as err:
+        run_webhook.dedup_backend({run_webhook.ENV_STORE: raw})
+    assert raw in str(err.value)
+    assert run_webhook.ENV_STORE in str(err.value)
+
+
+def test_dedup_backend_reads_process_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(run_webhook.ENV_STORE, " pg ")
+    assert run_webhook.dedup_backend() == "pg"
+    monkeypatch.setenv(run_webhook.ENV_STORE, "nonsense")
+    with pytest.raises(run_webhook.ConfigError):
+        run_webhook.dedup_backend()
+
+
+# --- CLI: ConfigError — код 2 и сообщение, без traceback ----------------------
+
+
+def test_main_reports_store_config_error_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys
+):
+    monkeypatch.setenv(run_webhook.ENV_STORE, "mysql")
+    monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
+    code = run_webhook.main(["--bots", "1:secret", "--dry-run"])  # не бросает
+    stderr = capsys.readouterr().err
+    assert code == 2
+    assert "ошибка конфигурации" in stderr
+    assert "mysql" in stderr
+    assert run_webhook.ENV_STORE in stderr
+    assert "Traceback" not in stderr
+
+
+def test_main_pg_without_dsn_still_exits_2(monkeypatch: pytest.MonkeyPatch, capsys):
+    monkeypatch.setenv(run_webhook.ENV_STORE, "pg")
+    monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
+    code = run_webhook.main(["--bots", "1:secret", "--dry-run"])
+    assert code == 2
+    assert run_webhook.ENV_DSN in capsys.readouterr().err
+
+
+def test_main_blank_store_env_runs_on_memory_dedup(
+    monkeypatch: pytest.MonkeyPatch, capsys
+):
+    monkeypatch.setenv(run_webhook.ENV_STORE, "   ")
+    monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
+    code = run_webhook.main(["--bots", "1:secret", "--dry-run"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "дедуп: memory" in out
+
+
+# --- явный dedup override — отдельный домен, не storage backend ---------------
+
+
+def test_explicit_dedup_override_ignores_store_env(monkeypatch: pytest.MonkeyPatch):
+    """``dedup="memory"`` работает даже при ``SHIELD_STORE=pg`` без DSN."""
+    monkeypatch.setenv(run_webhook.ENV_STORE, "pg")
+    monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
+    app = run_webhook.build_app(
+        {1: "s"}, shards=1, queue_size=1, secure=False, dedup="memory"
+    )
+    assert app.state.dedup_backend == "memory"
+
+
+def test_explicit_dedup_override_does_not_parse_store_env(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Сломанный storage env не мешает явному override (его нормализует build_app)."""
+    monkeypatch.setenv(run_webhook.ENV_STORE, "nonsense")
+    app = run_webhook.build_app(
+        {1: "s"}, shards=1, queue_size=1, secure=False, dedup=" MEMORY "
+    )
+    assert app.state.dedup_backend == "memory"
+
+
+@pytest.mark.parametrize("mode", ["sqlite", "store", "postgresql"])
+def test_explicit_dedup_override_rejects_storage_backends(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+):
+    monkeypatch.delenv(run_webhook.ENV_STORE, raising=False)
+    monkeypatch.delenv(run_webhook.ENV_DSN, raising=False)
+    with pytest.raises(ValueError) as err:
+        run_webhook.build_app(
+            {1: "s"}, shards=1, queue_size=1, secure=False, dedup=mode
+        )
+    assert mode in str(err.value)
