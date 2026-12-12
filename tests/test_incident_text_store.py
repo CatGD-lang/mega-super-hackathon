@@ -277,6 +277,19 @@ async def test_pg_save_is_single_upsert_without_delete() -> None:
     assert params == (5, CHAT_ID, "текст", NOW)
 
 
+async def test_pg_error_does_not_display_driver_detail() -> None:
+    import traceback
+
+    class FailingConnection:
+        async def fetchval(self, *_args: Any) -> None:
+            raise ValueError("sensitive message body")
+
+    store = PgIncidentTextStore(FailingConnection(), retention_days=30)
+    with pytest.raises(RuntimeError, match="ValueError") as error:
+        await store.save(1, 2, "message", now=100)
+    assert "sensitive message body" not in "".join(traceback.format_exception(error.value))
+
+
 async def test_pg_get_filters_ttl_without_delete() -> None:
     """``get`` отсекает по ``created_at >= now - retention``, без DELETE."""
     conn = _ScriptedConn(None)

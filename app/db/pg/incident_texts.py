@@ -78,13 +78,6 @@ SELECT COUNT(*) FROM purged
 RETENTION_SQL = "SELECT value FROM settings WHERE key = $1"
 
 
-def _wrap(what: str, exc: BaseException) -> BaseException:
-    """Ошибка драйвера -> ``Unavailable`` (сеть/пул) или ``RuntimeError``."""
-    if isinstance(exc, (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError)):
-        return Unavailable(f"incident_texts: не удалось {what}: {exc}")
-    return RuntimeError(f"incident_texts: не удалось {what} ({type(exc).__name__}): {exc}")
-
-
 class PgIncidentTextStore:
     """``incident_texts`` в PostgreSQL: upsert, чтение и ретеншен.
 
@@ -124,8 +117,12 @@ class PgIncidentTextStore:
         try:
             async with self._connection() as conn:
                 return await conn.fetchval(sql, *params)
-        except Exception as exc:  # noqa: BLE001 - наружу отдаём только контекст
-            raise _wrap(what, exc) from exc
+        except (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError) as exc:
+            raise Unavailable(f"incident_texts: не удалось {what} ({type(exc).__name__})") from None
+        except Exception as exc:  # noqa: BLE001 - DETAIL драйвера может содержать текст сообщения
+            raise RuntimeError(
+                f"incident_texts: не удалось {what} ({type(exc).__name__})"
+            ) from None
 
     # ------------------------------------------------------------ ретеншен --
 
