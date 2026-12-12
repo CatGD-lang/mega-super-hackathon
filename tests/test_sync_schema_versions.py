@@ -62,7 +62,7 @@ def _registry(count: int = 2) -> MigrationRegistry:
 
 
 class _FakeTransaction:
-    """Транзакция фейка: откат возвращает учёт и записанные DDL к снимку."""
+    """Транзакция фейка; ``break_rollback`` имитирует отмену посреди cleanup."""
 
     def __init__(self, session: FakeSession) -> None:
         self._session = session
@@ -74,9 +74,18 @@ class _FakeTransaction:
         return self._session
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        self._session.depth -= 1
-        if exc_type is not None and self._snapshot is not None:
-            self._session.restore(self._snapshot)
+        session = self._session
+        if exc_type is None:
+            session.depth -= 1
+            session.xact_locks.clear()
+            return False
+        if session.break_rollback:
+            # Rollback прерван отменой: транзакция и xact-лок ещё живы.
+            session.pending_rollback = self._snapshot
+            return False
+        session.restore(self._snapshot)  # type: ignore[arg-type]
+        session.depth -= 1
+        session.xact_locks.clear()
         return False
 
 
@@ -86,21 +95,33 @@ class FakeSession:
     def __init__(
         self,
         *,
-        schema: str = "probe",
+        schema: str | None = "probe",
         ledger_exists: bool = False,
         columns: tuple[str, ...] = ("version", "applied_at", "checksum"),
         rows: list[dict[str, Any]] | None = None,
         fail_marker: str = "boom",
+        break_rollback: bool = False,
+        cancel_on_lock: bool = False,
     ) -> None:
         self.schema = schema
         self.ledger_exists = ledger_exists
         self.columns = columns
         self.rows: list[dict[str, Any]] = list(rows or [])
         self.fail_marker = fail_marker
+        self.break_rollback = break_rollback
+        self.cancel_on_lock = cancel_on_lock
         self.depth = 0
-        self.held_locks: set[tuple[int, int]] = set()
+        self.xact_locks: set[tuple[int, int]] = set()
+        self.pending_rollback: tuple[Any, ...] | None = None
+        self.rollbacks = 0
         self.statements: list[tuple[str, int]] = []
         self.migration_sqls: list[str] = []
+        self.ledger_queries: list[str] = []
+        self.info_params: list[tuple[str, str]] = []
+        self.tx_kwargs: list[dict[str, Any]] = []
+
+    def is_in_transaction(self) -> bool:
+        return self.depth > 0
 
     def snapshot(self) -> tuple[Any, ...]:
         return (self.ledger_exists, list(self.rows), list(self.migration_sqls))
@@ -108,30 +129,36 @@ class FakeSession:
     def restore(self, snapshot: tuple[Any, ...]) -> None:
         self.ledger_exists, self.rows, self.migration_sqls = snapshot
 
-    def transaction(self) -> _FakeTransaction:
+    def transaction(self, **kwargs: Any) -> _FakeTransaction:
+        self.tx_kwargs.append(kwargs)
         return _FakeTransaction(self)
 
     async def fetchval(self, sql: str, *params: Any) -> Any:
         text = _normalise(sql)
+        if text.startswith("select quote_ident(current_schema())"):
+            return f'"{self.schema}"' if self.schema else None
         if text.startswith("select current_schema()"):
             return self.schema
-        if "pg_advisory_unlock" in text:
-            self.held_locks.discard((params[0], params[1]))
-            return True
-        if "pg_advisory_lock" in text:
-            self.held_locks.add((params[0], params[1]))
+        if "pg_advisory_xact_lock" in text:
+            if self.cancel_on_lock:
+                self.xact_locks.add((params[0], params[1]))
+                raise asyncio.CancelledError
+            self.xact_locks.add((params[0], params[1]))
             return True
         if "information_schema.tables" in text:
-            return 1 if self.ledger_exists else None
+            self.info_params.append((params[0], params[1]))
+            return 1 if self.ledger_exists and params[0] == self.schema else None
         raise AssertionError(f"fetchval не поддержан фейком: {text}")
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         text = _normalise(sql)
         if "information_schema.columns" in text:
-            if not self.ledger_exists:
+            self.info_params.append((params[0], params[1]))
+            if not self.ledger_exists or params[0] != self.schema:
                 return []
             return [{"column_name": name} for name in self.columns]
-        if text.startswith("select version, applied_at, checksum"):
+        if text.startswith("select version, applied_at, checksum from"):
+            self.ledger_queries.append(sql)
             if not self.ledger_exists:
                 raise RuntimeError("relation schema_migrations does not exist")
             return [dict(row) for row in self.rows]
@@ -140,12 +167,24 @@ class FakeSession:
     async def execute(self, sql: str, *params: Any) -> None:
         text = _normalise(sql)
         self.statements.append((sql, self.depth))
-        if "create table if not exists schema_migrations" in text:
+        if text == "rollback":
+            self.rollbacks += 1
+            if self.pending_rollback is not None:
+                self.restore(self.pending_rollback)
+                self.pending_rollback = None
+            elif self.rows:
+                self.rows = []
+            self.depth = 0
+            self.xact_locks.clear()
+            return
+        if text.startswith("create table if not exists") and "schema_migrations" in text:
+            self.ledger_queries.append(sql)
             self.ledger_exists = True
             return
         if self.fail_marker and self.fail_marker in text:
             raise RuntimeError(f"сбой миграции: {self.fail_marker}")
-        if "insert into schema_migrations" in text:
+        if text.startswith("insert into") and "schema_migrations" in text:
+            self.ledger_queries.append(sql)
             if not self.ledger_exists:
                 raise RuntimeError("relation schema_migrations does not exist")
             version = params[0]
@@ -192,6 +231,22 @@ def test_migration_rejects_bad_sql() -> None:
 def test_migration_rejects_tx_control_and_nontx(sql: str) -> None:
     with pytest.raises(ValidationError):
         Migration(version="001_probe_a", sql=sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT CASE WHEN 1 = 1 THEN 1 ELSE 0 END;",
+        "DO $$\nBEGIN\n    PERFORM 1;\nEND\n$$;",
+        "-- commit here is a comment\nSELECT 1;",
+        "SELECT 'BEGIN; COMMIT;' AS note;",
+        "CREATE INDEX CONCURRENTLY_x ON t (id);",
+    ],
+)
+def test_migration_allows_tx_words_in_literals_comments_and_blocks(sql: str) -> None:
+    """Слова tx-контроля внутри ``CASE``/DO-блока/строк/комментариев — не команды."""
+    item = Migration(version="001_probe_a", sql=sql)
+    assert item.checksum == checksum_sql(sql)
 
 
 def test_checksum_is_sha256_of_sql() -> None:
@@ -315,9 +370,22 @@ async def test_apply_creates_ledger_applies_in_order_and_releases_lock() -> None
     ]
     assert all(row["applied_at"] == 1_700_000_000 for row in session.rows)
     assert session.migration_sqls == [item.sql for item in registry.migrations]
-    assert session.held_locks == set()
-    # и DDL, и запись версии шли внутри транзакции
+    assert session.xact_locks == set()
+    assert session.rollbacks == 0
+    assert session.tx_kwargs == [{"isolation": "read_committed"}]
+    # и DDL, и запись версии шли внутри batch-транзакции
     assert session.statements and all(depth > 0 for _, depth in session.statements)
+
+
+async def test_apply_qualifies_ledger_with_current_schema() -> None:
+    """Учёт читается/пишется как ``"schema".schema_migrations``, не через search_path."""
+    session = FakeSession()
+    await apply_registry(session, _registry(1))
+    assert session.ledger_queries
+    assert all('"probe".schema_migrations' in sql for sql in session.ledger_queries)
+    assert session.info_params and all(
+        schema == "probe" and table == "schema_migrations" for schema, table in session.info_params
+    )
 
 
 async def test_apply_twice_is_noop() -> None:
@@ -332,7 +400,8 @@ async def test_apply_twice_is_noop() -> None:
     assert len(session.rows) == 2
 
 
-async def test_apply_rolls_back_failed_migration_and_releases_lock() -> None:
+async def test_apply_batch_is_atomic_on_failure_and_releases_lock() -> None:
+    """Сбой второй миграции откатывает весь batch, а лок не остаётся висеть."""
     session = FakeSession()
     registry = MigrationRegistry(
         (
@@ -343,9 +412,10 @@ async def test_apply_rolls_back_failed_migration_and_releases_lock() -> None:
     with pytest.raises(RuntimeError, match="boom"):
         await apply_registry(session, registry)
 
-    assert [row["version"] for row in session.rows] == ["001_probe_a"]
-    assert session.migration_sqls == [SQL_A]
-    assert session.held_locks == set()
+    assert session.rows == []
+    assert session.migration_sqls == []
+    assert session.xact_locks == set()
+    assert session.is_in_transaction() is False
 
 
 async def test_apply_refuses_history_before_any_ddl() -> None:
@@ -358,7 +428,7 @@ async def test_apply_refuses_history_before_any_ddl() -> None:
     with pytest.raises(HistoryError):
         await apply_registry(session, registry)
     assert session.migration_sqls == []
-    assert session.held_locks == set()
+    assert session.xact_locks == set()
 
 
 async def test_apply_requires_checksum_column() -> None:
@@ -366,6 +436,51 @@ async def test_apply_requires_checksum_column() -> None:
     with pytest.raises(LedgerError, match="checksum"):
         await apply_registry(session, _registry(1))
     assert session.migration_sqls == []
+
+
+async def test_apply_refuses_caller_transaction() -> None:
+    """Runner не вкладывает batch в чужую транзакцию: это ломает его атомарность."""
+    session = FakeSession()
+    session.depth = 1
+    with pytest.raises(ValidationError, match="уже в транзакции"):
+        await apply_registry(session, _registry(1))
+    assert session.migration_sqls == []
+    assert session.xact_locks == set()
+    assert session.depth == 1
+
+
+async def test_apply_refuses_unset_current_schema() -> None:
+    """Пустой ``current_schema()`` — отказ, а не догадка «наверное, public»."""
+    with pytest.raises(ValidationError, match="current_schema"):
+        await apply_registry(FakeSession(schema=None), _registry(1))
+
+
+async def test_apply_cancellation_at_lock_does_not_leak_xact_lock() -> None:
+    """Отмена сразу после захвата лока: транзакция закрыта, xact-лок снят."""
+    session = FakeSession(cancel_on_lock=True)
+    with pytest.raises(asyncio.CancelledError):
+        await apply_registry(session, _registry(1))
+    assert session.xact_locks == set()
+    assert session.is_in_transaction() is False
+    assert session.rows == []
+
+
+async def test_apply_recovers_if_rollback_was_interrupted() -> None:
+    """Если cleanup отменён и транзакция осталась, runner докатывает ROLLBACK."""
+    session = FakeSession(break_rollback=True)
+    registry = MigrationRegistry(
+        (
+            _migration("001_probe_a"),
+            _migration("002_probe_b", "CREATE TABLE sv_probe_b (id INT); boom;"),
+        )
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        await apply_registry(session, registry)
+
+    assert session.rollbacks == 1
+    assert session.is_in_transaction() is False
+    assert session.xact_locks == set()
+    assert session.rows == []
 
 
 async def test_apply_validates_inputs() -> None:
@@ -466,8 +581,8 @@ async def test_pg_apply_is_transactional_and_idempotent(pg_conn: Any) -> None:
 
 
 @pg_only
-async def test_pg_failed_migration_rolls_back_ddl_and_ledger(pg_conn: Any) -> None:
-    """Ошибка во второй миграции откатывает только её, лок снимается."""
+async def test_pg_failed_migration_rolls_back_whole_batch(pg_conn: Any) -> None:
+    """Ошибка во второй миграции откатывает batch целиком, лок снимается."""
     import asyncpg
 
     registry = MigrationRegistry(
@@ -482,9 +597,20 @@ async def test_pg_failed_migration_rolls_back_ddl_and_ledger(pg_conn: Any) -> No
     with pytest.raises(asyncpg.PostgresError):
         await asyncio.wait_for(apply_registry(pg_conn, registry), PG_TIMEOUT)
 
-    assert await _pg_versions(pg_conn) == ["001_probe_a"]
+    assert await _pg_versions(pg_conn) == []
     assert await pg_conn.fetchval("SELECT to_regclass('sv_probe_broken')::text") is None
-    assert await pg_conn.fetchval("SELECT to_regclass('sv_probe_a')::text") == "sv_probe_a"
+    assert await pg_conn.fetchval("SELECT to_regclass('sv_probe_a')::text") is None
+    # лок снят откатом: следующий вызов с пустым реестром не зависает
+    assert (await asyncio.wait_for(apply_registry(pg_conn, _registry(1)), PG_TIMEOUT)).applied
+
+
+@pg_only
+async def test_pg_refuses_caller_transaction(pg_conn: Any) -> None:
+    """Batch не вкладывается в чужую транзакцию: отказ до любых DDL."""
+    async with pg_conn.transaction():
+        with pytest.raises(ValidationError, match="уже в транзакции"):
+            await apply_registry(pg_conn, _registry(1))
+    assert await pg_conn.fetchval("SELECT to_regclass('sv_probe_a')::text") is None
 
 
 @pg_only
@@ -516,7 +642,7 @@ async def test_pg_legacy_schema_row_is_ignored(pg_conn: Any) -> None:
     )
     result = await asyncio.wait_for(apply_registry(pg_conn, registry), PG_TIMEOUT)
     assert result.applied == registry.versions
-    assert await _pg_versions(pg_conn) == []
+    assert await _pg_versions(pg_conn) == sorted([registry.versions[0], LEGACY_SCHEMA_VERSION])
     assert await pg_conn.fetchval("SELECT to_regclass('sv_probe_a')::text") == "sv_probe_a"
 
 

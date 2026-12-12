@@ -9,12 +9,21 @@ SQL-миграции (``Migration``) по одной, в объявленном 
 
 Свойства runner-а:
 
-* каждая миграция идёт **в своей транзакции** вместе с записью версии — ошибка
-  откатывает и DDL, и учёт (уже применённые ранее миграции остаются);
-* параллельные мигрирующие процессы сериализуются advisory-локом **на текущую
-  схему** (``current_schema()``): разные схемы одной БД друг друга не ждут;
-* план пересчитывается **после** взятия лока, поэтому второй процесс видит уже
+* весь batch — **одна транзакция PG**: все недостающие миграции применяются
+  вместе с записями версий, ошибка или отмена откатывает batch целиком (ранее
+  зафиксированные batch-и остаются). Обычные DDL в PG транзакционны, поэтому это
+  корректно; ``CONCURRENTLY``/``VACUUM`` отклоняются на входе;
+* сериализация — **транзакционный** advisory-лок на текущую схему
+  (``pg_advisory_xact_lock``): лок снимает коммит/откат самой PG, поэтому отмена
+  или сбой не могут оставить его висеть на соединении пула — в отличие от
+  session-level ``pg_advisory_lock``, которому нужен явный unlock;
+* runner занимает соединение целиком: если caller уже в транзакции — отказ
+  (``ValidationError``), иначе batch молча вложился бы в чужую транзакцию;
+* план пересчитывается **под локом**, поэтому второй процесс видит уже
   применённое и ничего не дублирует;
+* учёт читается и пишется с явной квалификацией ``"<current_schema>"``:
+  при ``search_path`` из нескольких схем runner не возьмёт чужой ledger,
+  а пустой ``current_schema()`` — отказ, а не догадка про ``public``;
 * неожиданная история — неизвестная версия в учёте, изменённый checksum,
   пропуск в середине (применено ``002`` без ``001``) — это отказ до любых
   записей (``HistoryError``); параметры и реестр проверяются (``ValidationError``).
@@ -24,13 +33,15 @@ SQL-миграции (``Migration``) по одной, в объявленном 
     from app.db.schema.versions import apply_registry, load_migrations
 
     registry = load_migrations(MIGRATIONS_DIR)   # *.sql, версия = stem файла
-    applied = await apply_registry(conn, registry)   # conn — одно соединение
+    result = await apply_registry(conn, registry)   # conn — одно соединение
+    result.applied, result.already_applied
 
 SQLite не затрагивается: там остаётся ``app/db/database.py:init_db``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -54,34 +65,64 @@ MAX_VERSION_LENGTH = 64
 #: Версия: минимум три цифры, «_», затем snake_case из ``a-z0-9``.
 _VERSION_RE = re.compile(r"^(?P<num>\d{3,})_[a-z0-9]+(?:_[a-z0-9]+)*$")
 #: Управление транзакцией из миграции запрещено: обёртку делает runner.
+#: ``END`` не входит: это же слово закрывает ``CASE`` и ``DO $$ … END $$``.
 _TX_CONTROL_RE = re.compile(
-    r"(?im)^\s*(?:begin|commit|rollback|savepoint|release|end|start\s+transaction)\b"
+    r"(?im)^\s*(?:begin|commit|rollback|savepoint|release|start\s+transaction)\b"
 )
 #: Не транзакционные операторы PG: в обёртке runner-а они упадут непонятно.
 _UNTX_RE = re.compile(r"(?i)\b(?:concurrently|vacuum)\b")
-
-_CREATE_LEDGER_SQL = f"""
-CREATE TABLE IF NOT EXISTS {LEDGER_TABLE} (
-    version    TEXT        PRIMARY KEY,
-    applied_at BIGINT      NOT NULL,
-    checksum   TEXT        NOT NULL DEFAULT ''
+#: Комментарии, строки и dollar-quoted тела: их содержимое — не управление tx.
+_QUOTED_RE = re.compile(
+    r"\$[A-Za-z_]\w*\$.*?\$[A-Za-z_]\w*\$"  # $tag$ … $tag$
+    r"|\$\$.*?\$\$"  # $$ … $$
+    r"|'(?:[^']|'')*'"  # '…' с ''-экранированием
+    r"|--[^\n]*"  # -- комментарий до конца строки
+    r"|/\*.*?\*/",  # /* … */
+    re.S,
 )
-"""
-_INSERT_LEDGER_SQL = f"""
-INSERT INTO {LEDGER_TABLE} (version, applied_at, checksum)
-VALUES ($1, $2, $3)
-"""
-_SELECT_LEDGER_SQL = f"SELECT version, applied_at, checksum FROM {LEDGER_TABLE}"
+
+
+def _code_only(sql: str) -> str:
+    """SQL без литералов и комментариев — для поиска управляющих операторов."""
+    return _QUOTED_RE.sub(" ", sql)
+
+
+_SCHEMA_SQL = "SELECT current_schema()"
+_QUOTED_SCHEMA_SQL = "SELECT quote_ident(current_schema())"
+#: Учёт в конкретной схеме: имя таблицы квалифицируется, чужая схема не читается.
 _LEDGER_COLUMNS_SQL = """
 SELECT column_name
 FROM information_schema.columns
-WHERE table_schema = current_schema() AND table_name = $1
+WHERE table_schema = $1 AND table_name = $2
 """
 _LEDGER_EXISTS_SQL = """
 SELECT 1
 FROM information_schema.tables
-WHERE table_schema = current_schema() AND table_name = $1
+WHERE table_schema = $1 AND table_name = $2
 """
+
+
+def _create_ledger_sql(quoted: str) -> str:
+    """DDL учёта (тот же, что в ``db/pg/schema.sql``) в конкретной схеме."""
+    return (
+        f"CREATE TABLE IF NOT EXISTS {quoted}.{LEDGER_TABLE} (\n"
+        "    version    TEXT        PRIMARY KEY,\n"
+        "    applied_at BIGINT      NOT NULL,\n"
+        "    checksum   TEXT        NOT NULL DEFAULT ''\n"
+        ")"
+    )
+
+
+def _insert_ledger_sql(quoted: str) -> str:
+    """INSERT версии в учёт конкретной схемы."""
+    return (
+        f"INSERT INTO {quoted}.{LEDGER_TABLE} (version, applied_at, checksum)\nVALUES ($1, $2, $3)"
+    )
+
+
+def _select_ledger_sql(quoted: str) -> str:
+    """SELECT учёта конкретной схемы (без неоднозначности search_path)."""
+    return f"SELECT version, applied_at, checksum FROM {quoted}.{LEDGER_TABLE}"
 
 
 class ValidationError(ValueError):
@@ -118,7 +159,7 @@ class Migration:
     SQL исполняется целиком (``conn.execute``), поэтому внутри может быть
     несколько выражений. Управление транзакцией и не транзакционные операторы
     (``CONCURRENTLY``, ``VACUUM``) отклоняются на входе: runner сам оборачивает
-    миграцию в транзакцию.
+    весь batch в одну транзакцию.
     """
 
     version: str
@@ -133,12 +174,13 @@ class Migration:
             raise ValidationError(f"миграция {self.version}: пустой SQL")
         if "\x00" in self.sql:
             raise ValidationError(f"миграция {self.version}: NUL-байт в SQL")
-        if _TX_CONTROL_RE.search(self.sql):
+        code = _code_only(self.sql)
+        if _TX_CONTROL_RE.search(code):
             raise ValidationError(
                 f"миграция {self.version}: BEGIN/COMMIT/ROLLBACK запрещены —"
                 " транзакцию открывает runner"
             )
-        if _UNTX_RE.search(self.sql):
+        if _UNTX_RE.search(code):
             raise ValidationError(
                 f"миграция {self.version}: CONCURRENTLY/VACUUM не работают в транзакции"
             )
@@ -358,54 +400,91 @@ def load_migrations(
     )
 
 
-async def _ledger_exists(conn: Any) -> bool:
-    """Есть ли таблица учёта в текущей схеме (read-only)."""
-    return await conn.fetchval(_LEDGER_EXISTS_SQL, LEDGER_TABLE) is not None
+@dataclass(frozen=True, slots=True)
+class _LedgerTarget:
+    """Схема учёта: сырое имя (для ``information_schema``) и кавычённое (для SQL)."""
+
+    schema: str
+    quoted: str
 
 
-async def ensure_ledger(conn: Any) -> bool:
-    """Создать таблицу учёта, если её нет; вернуть ``True`` при создании.
+async def _ledger_target(conn: Any) -> _LedgerTarget:
+    """Схема, в которой живёт учёт: ``current_schema()`` без догадок про public."""
+    name = await conn.fetchval(_SCHEMA_SQL)
+    quoted = await conn.fetchval(_QUOTED_SCHEMA_SQL)
+    if not isinstance(name, str) or not name.strip():
+        raise ValidationError(
+            "current_schema() пуст: search_path не задаёт схему — runner не угадывает public"
+        )
+    if not isinstance(quoted, str) or not quoted.strip():
+        raise ValidationError("quote_ident(current_schema()) вернул пустое имя схемы")
+    return _LedgerTarget(schema=name, quoted=quoted)
 
-    DDL совпадает с ``db/pg/schema.sql`` (``checksum`` обязателен). Существующая
-    таблица без ``checksum`` — ``LedgerError``: тихо терять проверку истории
-    нельзя, лечится пересозданием baseline-схемы.
-    """
-    _require_conn(conn, "ensure_ledger")
-    existed = await _ledger_exists(conn)
+
+async def _ledger_exists(conn: Any, target: _LedgerTarget) -> bool:
+    """Есть ли таблица учёта именно в этой схеме (read-only)."""
+    found = await conn.fetchval(_LEDGER_EXISTS_SQL, target.schema, LEDGER_TABLE)
+    return found is not None
+
+
+async def _ensure_ledger(conn: Any, target: _LedgerTarget) -> bool:
+    """Создать/проверить учёт в выбранной схеме; своей транзакции не открывает."""
+    existed = await _ledger_exists(conn, target)
     if not existed:
-        async with conn.transaction():
-            await conn.execute(_CREATE_LEDGER_SQL)
-    columns = await conn.fetch(_LEDGER_COLUMNS_SQL, LEDGER_TABLE)
+        await conn.execute(_create_ledger_sql(target.quoted))
+    columns = await conn.fetch(_LEDGER_COLUMNS_SQL, target.schema, LEDGER_TABLE)
     names = {row["column_name"] for row in columns}
     missing = {"version", "applied_at", "checksum"} - names
     if missing:
         raise LedgerError(
-            f"{LEDGER_TABLE}: нет колонок {sorted(missing)} — накатите baseline"
+            f"{target.quoted}.{LEDGER_TABLE}: нет колонок {sorted(missing)} — накатите baseline"
             " db/pg/schema.sql (runner не меняет чужой DDL)"
         )
     return not existed
 
 
-async def read_ledger(conn: Any) -> tuple[LedgerRow, ...]:
-    """Прочитать все строки учёта (нужна существующая таблица)."""
-    _require_conn(conn, "read_ledger")
+async def ensure_ledger(conn: Any) -> bool:
+    """Создать таблицу учёта, если её нет; вернуть ``True`` при создании.
+
+    DDL совпадает с ``db/pg/schema.sql`` (``checksum`` обязателен) и адресуется
+    явной схемой ``current_schema()``. Существующая таблица без ``checksum`` —
+    ``LedgerError``: тихо терять проверку истории нельзя, лечится накаткой
+    baseline-схемы. Вызывать лучше вне чужой транзакции: ``apply_registry``
+    делает это сам под своим batch-локом.
+    """
+    _require_conn(conn, "ensure_ledger")
+    target = await _ledger_target(conn)
+    async with conn.transaction():
+        return await _ensure_ledger(conn, target)
+
+
+async def _read_ledger(conn: Any, target: _LedgerTarget) -> tuple[LedgerRow, ...]:
+    """Прочитать учёт именно из ``target`` (без разрешения через search_path)."""
     try:
-        rows = await conn.fetch(_SELECT_LEDGER_SQL)
+        rows = await conn.fetch(_select_ledger_sql(target.quoted))
     except Exception as exc:  # noqa: BLE001 - контекст важнее типа драйвера
         raise LedgerError(
-            f"не удалось прочитать {LEDGER_TABLE}: сначала накатите baseline db/pg/schema.sql"
+            f"не удалось прочитать {target.quoted}.{LEDGER_TABLE}:"
+            " сначала накатите baseline db/pg/schema.sql"
         ) from exc
     return tuple(LedgerRow.from_row(row) for row in rows)
 
 
+async def read_ledger(conn: Any) -> tuple[LedgerRow, ...]:
+    """Прочитать все строки учёта текущей схемы (таблица должна существовать)."""
+    _require_conn(conn, "read_ledger")
+    return await _read_ledger(conn, await _ledger_target(conn))
+
+
 async def plan_status(conn: Any, registry: MigrationRegistry) -> MigrationPlan:
-    """План по текущему учёту без записи и без лока (read-only preflight)."""
+    """План по учёту текущей схемы без записи и без лока (read-only preflight)."""
     if not isinstance(registry, MigrationRegistry):
         raise ValidationError("plan_status: ожидается MigrationRegistry")
     _require_conn(conn, "plan_status")
-    if not await _ledger_exists(conn):
+    target = await _ledger_target(conn)
+    if not await _ledger_exists(conn, target):
         return plan(registry, ())
-    return plan(registry, await read_ledger(conn))
+    return plan(registry, await _read_ledger(conn, target))
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,47 +508,54 @@ async def apply_registry(
     *,
     now: int | None = None,
 ) -> ApplyResult:
-    """Применить недостающие миграции реестра в одной текущей схеме.
+    """Применить недостающие миграции реестра в текущей схеме.
 
-    ``conn`` — **одно** соединение (не пул): advisory-лок живёт на сессии.
-    План пересчитывается под локом, каждая миграция пишется одной транзакцией
-    вместе с записью версии; при ошибке откатывается только она, лок снимается
-    в ``finally``. Несовместимая история — ``HistoryError`` до любых записей.
+    ``conn`` — **одно** соединение (не пул) вне чужой транзакции: runner сам
+    открывает batch-транзакцию. Недостающие миграции, записи учёта и
+    транзакционный advisory-лок входят в неё одной единицей: ошибка или отмена
+    откатывает batch целиком (ранее зафиксированные batch-и остаются), лок
+    снимается откатом PG. Несовместимая история — ``HistoryError`` до DDL.
     """
     _require_conn(conn, "apply_registry")
     if not isinstance(registry, MigrationRegistry):
         raise ValidationError("apply_registry: ожидается MigrationRegistry")
     stamp = _validate_now(now)
-
-    schema = await _current_schema(conn)
-    classid, objid = lock_key(schema)
-    locked = False
-    await conn.fetchval("SELECT pg_advisory_lock($1, $2)", classid, objid)
-    locked = True
+    _require_idle(conn, "apply_registry")
+    target = await _ledger_target(conn)
+    classid, objid = lock_key(target.schema)
+    applied: list[str] = []
+    already: tuple[str, ...] = ()
+    ledger_created = False
     try:
-        ledger_created = await ensure_ledger(conn)
-        current = plan(registry, await read_ledger(conn))
-        applied: list[str] = []
-        for migration in current.pending:
-            async with conn.transaction():
+        # ``read_committed`` фиксирует семантику: после ожидания лока следующий
+        # SELECT учёта обязан увидеть коммит первого мигрирующего, даже если
+        # сессия настроена на repeatable read.
+        async with conn.transaction(isolation="read_committed"):
+            # xact-лок снимается коммитом/откатом самой PG, а не unlock-вызовом:
+            # отмена на acquisition или в cleanup не оставит лок на сессии пула.
+            await conn.fetchval("SELECT pg_advisory_xact_lock($1, $2)", classid, objid)
+            ledger_created = await _ensure_ledger(conn, target)
+            current = plan(registry, await _read_ledger(conn, target))
+            for migration in current.pending:
                 await conn.execute(migration.sql)
-                await conn.execute(_INSERT_LEDGER_SQL, migration.version, stamp, migration.checksum)
-            applied.append(migration.version)
-            log.debug("pg migration applied: %s", migration.version)
-        if applied:
-            log.info("pg migrations applied: %s", ", ".join(applied))
-        return ApplyResult(
-            schema=schema,
-            applied=tuple(applied),
-            already_applied=current.applied_versions,
-            ledger_created=ledger_created,
-        )
+                await conn.execute(
+                    _insert_ledger_sql(target.quoted),
+                    migration.version,
+                    stamp,
+                    migration.checksum,
+                )
+                applied.append(migration.version)
+            already = current.applied_versions
     finally:
-        if locked:
-            try:
-                await conn.fetchval("SELECT pg_advisory_unlock($1, $2)", classid, objid)
-            except Exception:  # noqa: BLE001 - отчёт важнее потери лока
-                log.warning("pg migration lock release failed", exc_info=True)
+        await _recover_idle(conn, "apply_registry")
+    if applied:
+        log.info("pg migrations applied: %s", ", ".join(applied))
+    return ApplyResult(
+        schema=target.schema,
+        applied=tuple(applied),
+        already_applied=already,
+        ledger_created=ledger_created,
+    )
 
 
 def _require_conn(conn: Any, where: str) -> None:
@@ -487,13 +573,57 @@ def _validate_now(now: int | None) -> int:
     return now
 
 
-async def _current_schema(conn: Any) -> str:
-    """Имя схемы для лока: ``current_schema()`` (fallback ``public``)."""
-    name = await conn.fetchval("SELECT current_schema()")
-    if isinstance(name, str) and name:
-        return name
-    log.warning("current_schema() пуст — лок берётся для public")
-    return "public"
+def _in_transaction(conn: Any) -> bool:
+    """Открыта ли транзакция на соединении (asyncpg ``is_in_transaction``)."""
+    checker = getattr(conn, "is_in_transaction", None)
+    if not callable(checker):
+        raise ValidationError(
+            "соединение без is_in_transaction(): нельзя убедиться, что caller не в транзакции"
+        )
+    try:
+        return bool(checker())
+    except Exception as exc:  # noqa: BLE001 - состояние соединения неизвестно
+        raise ValidationError("не удалось проверить состояние транзакции соединения") from exc
+
+
+def _require_idle(conn: Any, where: str) -> None:
+    """Отказать, если caller уже в транзакции: batch не вкладывается в неё."""
+    if _in_transaction(conn):
+        raise ValidationError(
+            f"{where}: соединение уже в транзакции — runner не вкладывает batch в caller tx"
+        )
+
+
+async def _recover_idle(conn: Any, where: str) -> None:
+    """Страховка после отмены: докатить ROLLBACK, если контекст не успел.
+
+    Лок транзакционный, но незакрытая транзакция на пуловом соединении держала
+    бы его и отравила бы следующего пользователя. Откат идёт под
+    ``asyncio.shield``: повторная отмена не обрывает ROLLBACK, а ошибка отката —
+    ``critical`` (соединение нельзя возвращать в пул), а не тихий ``warning``.
+    """
+    try:
+        active = _in_transaction(conn)
+    except ValidationError as exc:
+        log.error("%s: состояние транзакции не проверено: %s", where, exc)
+        return
+    if not active:
+        return
+    log.error("%s: соединение осталось в транзакции — аварийный ROLLBACK", where)
+    try:
+        await asyncio.shield(_rollback(conn))
+    except asyncio.CancelledError:
+        log.critical(
+            "%s: cleanup отменён — ROLLBACK дорабатывает в фоне; соединение не пуловать",
+            where,
+        )
+    except BaseException:  # noqa: BLE001 - соединение всё равно нельзя пускать в пул
+        log.critical("%s: аварийный ROLLBACK не удался — соединение грязное", where)
+
+
+async def _rollback(conn: Any) -> None:
+    """Откатить открытую транзакцию (используется только аварийным путём)."""
+    await conn.execute("ROLLBACK")
 
 
 __all__ = [
