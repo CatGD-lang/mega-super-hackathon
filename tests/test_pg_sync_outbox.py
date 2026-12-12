@@ -180,8 +180,8 @@ async def test_enqueue_resolves_scope_from_event_and_locks_chat() -> None:
     assert action.public_status == "queued"
 
     _, event_sql, event_params = conn.calls[0]
-    assert "id = $1 AND created_at = $2" in event_sql
-    assert event_params == (EVENT, EVENT_TS)
+    assert "id = $1 AND created_at = $2 AND org_id = $3" in event_sql
+    assert event_params == (EVENT, EVENT_TS, ORG)
     _, chat_sql, chat_params = conn.calls[1]
     assert "FOR SHARE" in chat_sql
     assert chat_params == (CHAT,)
@@ -208,7 +208,7 @@ async def test_enqueue_resolves_scope_from_event_and_locks_chat() -> None:
 @pytest.mark.parametrize(
     ("event", "chat", "code"),
     [
-        (event_row(org_id=ORG + 1), None, "not_found"),
+        (None, None, "not_found"),
         (event_row(bot_id=None), None, "bot_unresolved"),
         (event_row(message_id=None), None, "message_missing"),
         (event_row(), {"org_id": ORG + 1}, "chat_moved"),
@@ -216,7 +216,7 @@ async def test_enqueue_resolves_scope_from_event_and_locks_chat() -> None:
     ],
 )
 async def test_enqueue_rejects_untrusted_scope(
-    event: dict[str, Any], chat: dict[str, Any] | None, code: str
+    event: dict[str, Any] | None, chat: dict[str, Any] | None, code: str
 ) -> None:
     fetchrows = (event,) if chat is None and code == "not_found" else (event, chat)
     conn = FakeConn(fetchrows=fetchrows)

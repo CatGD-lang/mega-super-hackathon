@@ -7,8 +7,8 @@ fencing по часам PostgreSQL и журнал ``sync_action_audit``.
 Ключевые правила:
 
 * :meth:`PgSyncDeleteStore.enqueue` в одной транзакции читает событие ровно по
-  ``(id, created_at)`` (одна партиция), сверяет его ``org_id`` с организацией
-  маршрута, блокирует строку ``chats`` через ``FOR SHARE`` (изменение ``org_id``
+  ``(id, created_at, org_id)`` (одна партиция), блокирует строку ``chats``
+  через ``FOR SHARE`` (изменение ``org_id``
   не проскочит между проверкой и вставкой) и только затем ставит действие.
   Аргументы ``bot_id``/``chat_id``/``message_id`` снаружи не принимаются.
 * :meth:`claim` выбирает только строки своего ``bot_id``; просроченные аренды
@@ -69,9 +69,9 @@ COLUMNS = (
 )
 
 _EVENT_SQL = """
-SELECT bot_id, chat_id, message_id, org_id
+SELECT bot_id, chat_id, message_id
 FROM events
-WHERE id = $1 AND created_at = $2
+WHERE id = $1 AND created_at = $2 AND org_id = $3
 """
 _CHAT_SQL = "SELECT org_id FROM chats WHERE chat_id = $1 FOR SHARE"
 _INSERT_SQL = f"""
@@ -338,8 +338,8 @@ class PgSyncDeleteStore:
         """Поставить удаление по доверенному событию; дубль возвращает строку."""
         try:
             async with self._connection() as conn, conn.transaction():
-                event = await conn.fetchrow(_EVENT_SQL, event_id, event_created_at)
-                if event is None or event["org_id"] is None or int(event["org_id"]) != org_id:
+                event = await conn.fetchrow(_EVENT_SQL, event_id, event_created_at, org_id)
+                if event is None:
                     raise EnqueueError("not_found")
                 if event["bot_id"] is None:
                     raise EnqueueError("bot_unresolved")
