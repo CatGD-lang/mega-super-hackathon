@@ -304,6 +304,21 @@ def test_main_blank_store_env_runs_on_memory_dedup(monkeypatch: pytest.MonkeyPat
     assert "дедуп: memory" in out
 
 
+def test_main_refuses_to_start_with_unwired_pg_bot(monkeypatch: pytest.MonkeyPatch, capsys):
+    monkeypatch.setenv(run_webhook.ENV_STORE, "pg")
+    monkeypatch.setenv(run_webhook.ENV_DSN, "postgresql://unused/test")
+    assert run_webhook.main(["--bots", "1:secret"]) == 2
+    assert "SQLite открыт не будет" in capsys.readouterr().err
+
+
+async def test_default_webhook_lifespan_refuses_unwired_pg_bot(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(run_webhook.ENV_STORE, "pg")
+    app = run_webhook.build_app({1: "s"}, shards=1, queue_size=1, secure=False, dedup="memory")
+    with pytest.raises(run_webhook.ConfigError, match="SHIELD_STORE=pg"):
+        async with app.router.lifespan_context(app):
+            pytest.fail("Ingress accepted a split backend configuration")
+
+
 # --- явный dedup override — отдельный домен, не storage backend ---------------
 
 

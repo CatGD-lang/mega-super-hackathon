@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 
 import aiosqlite
+import pytest
 from aiogram import Bot, Dispatcher
 
 import app.bot as bot_module
 from app.bot import App, build_app, create_bot, create_dispatcher
 from app.db.database import MIGRATIONS_DIR
-from app.utils.settings import Settings
+from app.utils.settings import ConfigError, Settings
 
 FAKE_TOKEN = "123456789:" + "A" * 35
 ROUTERS = {"commands", "admin", "membership", "members", "moderation"}
@@ -40,7 +41,8 @@ async def test_factories_create_objects_without_network(db: aiosqlite.Connection
         await bot.session.close()
 
 
-async def test_build_app_runs_migrations(tmp_path) -> None:
+async def test_build_app_runs_migrations(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("SHIELD_STORE", "sqlite")
     settings = make_settings(tmp_path / "app.db")
     app = await build_app(settings)
     try:
@@ -50,6 +52,17 @@ async def test_build_app_runs_migrations(tmp_path) -> None:
         assert {r.name for r in app.dispatcher.sub_routers} >= ROUTERS
     finally:
         await app.close()
+
+
+@pytest.mark.parametrize("backend", ["pg", "typo"])
+async def test_build_app_never_opens_sqlite_for_non_demo_backend(
+    tmp_path, monkeypatch, backend: str
+) -> None:
+    monkeypatch.setenv("SHIELD_STORE", backend)
+    path = tmp_path / "must-not-open.db"
+    with pytest.raises(ConfigError, match="SHIELD_STORE"):
+        await build_app(make_settings(path))
+    assert not path.exists()
 
 
 class _FakeSession:

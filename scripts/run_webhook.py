@@ -379,6 +379,11 @@ def build_app(
     @asynccontextmanager
     async def lifespan(_: Any) -> Any:
         """Поднять воркеры шардов (и PG-дедуп) на старте, мягко остановить на выходе."""
+        if registry is None:
+            # Не принимать апдейты до проверки штатного рантайма бота.
+            from app.bot import validate_bot_backend
+
+            validate_bot_backend()
         pool: Any = None
         if deferred is not None:
             # Тяжёлый asyncpg импортируем только в PG-режиме: memory-режим
@@ -466,7 +471,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         dedup_mode = dedup_backend()
         dsn = pg_dsn() if dedup_mode == "pg" else ""
-    except ConfigError as exc:  # неизвестное непустое SHIELD_STORE
+        if not args.dry_run:
+            from app.bot import validate_bot_backend
+
+            validate_bot_backend()
+    except ConfigError as exc:
         print(f"ошибка конфигурации: {exc}", file=sys.stderr)  # noqa: T201 - CLI-вывод
         return 2
     except ValueError as exc:  # пустой DSN при dedup=pg

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import aiosqlite
@@ -15,6 +16,7 @@ from aiogram.enums import ParseMode
 from app.analysis.llm import LLMConfig, make_router
 from app.analysis.manager import create_manager
 from app.analysis.rules import load_ruleset
+from app.db.backend import PG, ConfigError, parse_backend
 from app.db.database import connect, init_db
 from app.db.repositories import PendingDeleteRepository, Repositories
 from app.handlers import admin, commands, members, membership, moderation
@@ -179,8 +181,18 @@ def create_dispatcher(
     return dispatcher
 
 
+def validate_bot_backend(env: Mapping[str, str] | None = None) -> None:
+    """Refuse a split bot/site deployment until the PG bot runtime is wired."""
+    if parse_backend(env) == PG:
+        raise ConfigError(
+            "SHIELD_STORE=pg: рантайм бота ещё не поддерживает PostgreSQL; "
+            "SQLite открыт не будет. Для локального демо задайте SHIELD_STORE=sqlite."
+        )
+
+
 async def build_app(settings: Settings) -> App:
     """Открыть БД, применить миграции и собрать приложение."""
+    validate_bot_backend()
     conn = await connect(settings.database_path)
     try:
         await init_db(conn)
