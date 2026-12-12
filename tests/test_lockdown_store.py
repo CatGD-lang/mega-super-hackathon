@@ -8,16 +8,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
 import pytest_asyncio
+from aiogram import Bot, Dispatcher, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command
+from aiogram.methods import SetChatPermissions
+from aiogram.types import Chat, Message, Update, User
+from asyncpg import PostgresError
 
+from app.commands import Access
+from app.db.pg.moderation import PgStore
+from app.handlers.lockdown import cmd_kickall, on_startup
+from app.middlewares.context import ContextMiddleware
 from app.services.lockdown import (
+    DEFAULT_PERMISSIONS,
+    LOCKED_PERMISSIONS,
     RAID,
     RO,
     Lockdown,
@@ -25,7 +40,10 @@ from app.services.lockdown import (
     LockdownService,
     LockdownStore,
     SqliteLockdownStore,
+    format_until,
 )
+from app.texts import lockdown as texts
+from app.utils.settings import Settings
 from tests.pg_support import PG_DSN
 from tests.pg_support import available as pg_available
 
@@ -144,7 +162,7 @@ async def test_service_accepts_conn_and_store(sqlite_store: SqliteLockdownStore)
 
     by_store = LockdownService(object(), sqlite_store)
     assert by_store.repo is sqlite_store
-    assert by_store.events is None  # PG-путь: журнал не подключён
+    assert by_store.events is None  # в этом вызове передан только порт состояния
 
 
 class _StaleDueStore:
@@ -187,6 +205,192 @@ async def test_expire_due_skips_lockdown_extended_concurrently() -> None:
     assert store.get_calls == 1
 
 
+async def test_due_delete_guards_snapshot_and_returns_latest_kicks(
+    sqlite_store: SqliteLockdownStore,
+) -> None:
+    await sqlite_store.put(CHAT, RAID, until=50, now=10)
+    (old,) = await sqlite_store.due(50)
+    assert await sqlite_store.extend(CHAT, RAID, 60)
+    assert await sqlite_store.remove_due(old, 100) is None
+    (renewed,) = await sqlite_store.due(60)
+    assert await sqlite_store.remove_due(renewed, 59) is None
+    await sqlite_store.remove(CHAT, RAID)
+    assert not await sqlite_store.extend(CHAT, RAID, 70)
+    await sqlite_store.put(CHAT, RAID, until=60, now=20)
+    assert await sqlite_store.remove_due(renewed, 60) is None
+    (latest,) = await sqlite_store.due(60)
+    assert await sqlite_store.add_kicked(CHAT) == 1
+    removed = await sqlite_store.remove_due(latest, 60)
+    assert removed is not None and removed.kicked == 1
+    assert await sqlite_store.remove_due(latest, 60) is None
+
+
+@pytest.mark.parametrize("via_join", [False, True])
+async def test_raid_expiry_loses_to_renewal_at_delete(
+    sqlite_store: SqliteLockdownStore, monkeypatch: pytest.MonkeyPatch, via_join: bool
+) -> None:
+    await sqlite_store.put(CHAT, RAID, until=50, now=10)
+    delete = sqlite_store.remove_due
+
+    async def renew_then_delete(state: Lockdown, now: int) -> Lockdown | None:
+        assert await sqlite_store.extend(CHAT, RAID, 200)
+        return await delete(state, now)
+
+    monkeypatch.setattr(sqlite_store, "remove_due", renew_then_delete)
+    events = SimpleNamespace(add=AsyncMock())
+    bot = SimpleNamespace(
+        get_chat_member=AsyncMock(return_value=SimpleNamespace(status="member")),
+        ban_chat_member=AsyncMock(),
+        unban_chat_member=AsyncMock(),
+    )
+    service = LockdownService(bot, sqlite_store, clock=lambda: 100, events=events)
+    if via_join:
+        result = await service.on_join(CHAT, SimpleNamespace(id=1))
+        assert result.kicked and result.expired_text is None
+        assert events.add.await_args.kwargs["action"] == "lockdown:raidkick"
+    else:
+        assert await service.expire_due() == []
+        events.add.assert_not_awaited()
+    state = await sqlite_store.get(CHAT, RAID)
+    assert state is not None and state.until == 200
+
+
+async def test_ro_renewal_waits_for_inflight_telegram_in_same_loop(
+    sqlite_store: SqliteLockdownStore,
+) -> None:
+    await sqlite_store.put(CHAT, RO, until=50, now=10)
+    restoring = asyncio.Event()
+    restored = asyncio.Event()
+    renewal_started = asyncio.Event()
+    calls = []
+
+    async def set_permissions(chat_id: int, permissions: Any, **kwargs: Any) -> None:
+        calls.append(permissions)
+        if permissions == DEFAULT_PERMISSIONS:
+            restoring.set()
+            await restored.wait()
+
+    bot = SimpleNamespace(
+        get_chat=AsyncMock(return_value=SimpleNamespace(permissions=DEFAULT_PERMISSIONS)),
+        set_chat_permissions=set_permissions,
+    )
+    expiry = LockdownService(bot, sqlite_store, clock=lambda: 100)
+    renewal = LockdownService(bot, SqliteLockdownStore(sqlite_store.conn), clock=lambda: 100)
+
+    async def renew() -> str:
+        await restoring.wait()
+        renewal_started.set()
+        return await renewal.close_chat(CHAT, moderator_id=7, duration=100)
+
+    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+        expiry_task = group.create_task(expiry.expire_due())
+        renew_task = group.create_task(renew())
+        await renewal_started.wait()
+        before = await sqlite_store.get(CHAT, RO)
+        assert before is not None and before.until == 50
+        restored.set()
+    assert expiry_task.result() == [(CHAT, texts.RO_EXPIRED)]
+    assert renew_task.result() == texts.RO_ON_UNTIL.format(until=format_until(200))
+    assert calls == [DEFAULT_PERMISSIONS, LOCKED_PERMISSIONS]
+    after = await sqlite_store.get(CHAT, RO)
+    assert after is not None and after.until == 200
+
+
+async def test_ro_cross_process_renewal_during_telegram_preserves_row(
+    sqlite_store: SqliteLockdownStore,
+) -> None:
+    await sqlite_store.put(CHAT, RO, until=50, now=10)
+
+    async def restore(*args: Any, **kwargs: Any) -> None:
+        # Прямой вызов порта моделирует другой процесс, не владеющий локальным lock.
+        assert await sqlite_store.extend(CHAT, RO, 200)
+
+    bot = SimpleNamespace(set_chat_permissions=AsyncMock(side_effect=restore))
+    events = SimpleNamespace(add=AsyncMock())
+    service = LockdownService(bot, sqlite_store, clock=lambda: 100, events=events)
+    assert await service.expire_due() == []
+    bot.set_chat_permissions.assert_awaited_once()
+    events.add.assert_not_awaited()
+    state = await sqlite_store.get(CHAT, RO)
+    assert state is not None and state.until == 200
+
+
+async def test_ro_telegram_failure_preserves_due_row(sqlite_store: SqliteLockdownStore) -> None:
+    await sqlite_store.put(CHAT, RO, until=50, now=10)
+    err = TelegramBadRequest(
+        method=SetChatPermissions(chat_id=CHAT, permissions=DEFAULT_PERMISSIONS), message="ошибка"
+    )
+    bot = SimpleNamespace(set_chat_permissions=AsyncMock(side_effect=err))
+    events = SimpleNamespace(add=AsyncMock())
+    service = LockdownService(bot, sqlite_store, clock=lambda: 100, events=events)
+    assert await service.expire_due() == [(CHAT, texts.RO_FAILED.format(error="ошибка"))]
+    assert await sqlite_store.due(100)
+    events.add.assert_not_awaited()
+
+
+@pytest.mark.parametrize("journal_fails", [False, True])
+async def test_pg_command_without_db_uses_pg_event_facet(
+    journal_fails: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    conn = SimpleNamespace(
+        fetchrow=AsyncMock(return_value=None),
+        execute=AsyncMock(),
+        fetchval=AsyncMock(return_value=1, side_effect=PostgresError() if journal_fails else None),
+    )
+    repos = PgStore(conn)
+    token = "123456789:" + "A" * 35
+    dispatcher = Dispatcher(access=Access.ADMIN)
+    dispatcher.update.outer_middleware(
+        ContextMiddleware(store=repos, settings=Settings(bot_token=token, allowed_chat_ids=()))
+    )
+    router = Router()
+    router.message.register(cmd_kickall, Command("kickall"))
+    dispatcher.include_router(router)
+    bot = Bot(token)
+    bot.send_message = AsyncMock()
+    message = Message(
+        message_id=1,
+        date=datetime.now(UTC),
+        chat=Chat(id=CHAT, type="supergroup"),
+        from_user=User(id=7, is_bot=False, first_name="Модератор"),
+        text="/kickall",
+    )
+    try:
+        await dispatcher.feed_update(bot, Update(update_id=1, message=message))
+    finally:
+        await bot.session.close()
+
+    sql, *params = conn.execute.await_args.args
+    assert "INSERT INTO lockdowns" in sql and params[1] == RAID
+    sql, *params = conn.fetchval.await_args.args
+    assert "INSERT INTO events" in sql
+    assert params[2] == 7 and params[6] == "lockdown:raid"
+    assert json.loads(params[5])[0]["category"] == "LOCKDOWN"
+    bot.send_message.assert_awaited_once()
+    assert ("не удалось записать событие" in caplog.text) is journal_fails
+
+
+async def test_pg_startup_finds_context_store() -> None:
+    row = dict(zip(Lockdown.__dataclass_fields__, (CHAT, RAID, 50, None, 2, 7, 10), strict=True))
+    conn = SimpleNamespace(
+        fetch=AsyncMock(return_value=[row]),
+        fetchrow=AsyncMock(return_value=row),
+        fetchval=AsyncMock(return_value=1),
+    )
+    dispatcher = SimpleNamespace(
+        update=SimpleNamespace(outer_middleware=[SimpleNamespace(store=PgStore(conn))])
+    )
+    bot = SimpleNamespace(send_message=AsyncMock())
+    await on_startup(bot, dispatcher)
+    sql, *params = conn.fetchrow.await_args.args
+    assert "AND created_at = $3 AND until = $4 AND until <= $5" in sql
+    assert params[:4] == [CHAT, RAID, 10, 50]
+    assert conn.fetchval.await_args.args[7] == "lockdown:raidoff"
+    bot.send_message.assert_awaited_once_with(
+        CHAT, texts.RAID_EXPIRED.format(kicked=2), disable_notification=True
+    )
+
+
 # --- PG-паритет (скип без DSN) ----------------------------------------------
 
 
@@ -220,6 +424,12 @@ async def _run_scenario(store: LockdownStore) -> dict[str, Any]:
     await store.put(CHAT2, RO, until=None, now=10)  # бессрочный
     due100 = sorted((s.chat_id, s.kind) for s in await store.due(100))
     due200 = sorted((s.chat_id, s.kind) for s in await store.due(200))
+    [snapshot] = await store.due(100)
+    extended = await store.extend(CHAT, RAID, 250)
+    stale = _norm(await store.remove_due(snapshot, 250))
+    latest = await store.get(CHAT, RAID)
+    assert latest is not None
+    expired = _norm(await store.remove_due(latest, 250))
 
     removed1 = await store.remove(CHAT, RO)
     removed2 = await store.remove(CHAT, RO)
@@ -230,6 +440,9 @@ async def _run_scenario(store: LockdownStore) -> dict[str, Any]:
         "kicked": kicked,
         "due100": due100,
         "due200": due200,
+        "extended": extended,
+        "stale": stale,
+        "expired": expired,
         "removed": [removed1, removed2],
         "gone": gone,
     }
@@ -247,8 +460,8 @@ async def test_pg_matches_sqlite(sqlite_store: SqliteLockdownStore) -> None:
 
     conn = await asyncpg.connect(PG_DSN)
     try:
-        # Чистим только свою таблицу в своей БД и гоняем тот же сценарий.
-        await conn.execute("DELETE FROM lockdowns")
+        # Временная таблица скрывает публичную; никакого удаления рабочих строк.
+        await conn.execute("CREATE TEMP TABLE lockdowns (LIKE public.lockdowns INCLUDING ALL)")
         pg_store = PgLockdownStore(conn)
         assert await _run_scenario(pg_store) == await _run_scenario(sqlite_store)
     finally:

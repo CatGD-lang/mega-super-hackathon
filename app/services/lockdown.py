@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import time
@@ -19,11 +20,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, runtime_checkable
+from weakref import WeakValueDictionary
 
 import aiosqlite
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import ChatPermissions
+from asyncpg import InterfaceError, PostgresError
 
+from app.db.contract.errors import ContractError
+from app.db.contract.protocol import EventStore
 from app.db.repositories import EventRepository
 from app.texts import lockdown as texts
 
@@ -33,6 +38,21 @@ RO = "ro"
 RAID = "raid"
 DEFAULT_RAID_SECONDS = 3600
 ADMIN_STATUSES = frozenset({"creator", "administrator"})
+
+# Общие для команд, startup и фоновой задачи в одном event loop. Не держим
+# блокировки без владельца/ожидающих, и не занимаем DB-соединение на время Telegram.
+_locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int, str], asyncio.Lock] = (
+    WeakValueDictionary()
+)
+
+
+def _lock(chat_id: int, kind: str) -> asyncio.Lock:
+    key = (asyncio.get_running_loop(), chat_id, kind)
+    lock = _locks.get(key)
+    if lock is None:
+        _locks[key] = lock = asyncio.Lock()
+    return lock
+
 
 # «Ничего нельзя»: пишут только администраторы.
 LOCKED_PERMISSIONS = ChatPermissions(
@@ -89,7 +109,7 @@ class Lockdown:
 class LockdownStore(Protocol):
     """Нейтральный порт хранения режимов чата (таблица ``lockdowns``).
 
-    Только эти пять операций нужны сервису; SQL-диалект (SQLite ``?`` /
+    SQL-диалект (SQLite ``?`` /
     PostgreSQL ``$n``) и тип соединения скрыты за реализацией. Контракт
     одинаков для обоих бэкендов:
 
@@ -97,7 +117,10 @@ class LockdownStore(Protocol):
       JSON-строка (семантика важна, а не байт-в-байт форматирование: PG-``jsonb``
       нормализует пробелы и порядок ключей);
     * ``put`` при повторе меняет только срок (``until``), сохраняя прежние
-      ``permissions_json``/``created_by``/``created_at``;
+    ``permissions_json``/``created_by``/``created_at``;
+    * ``extend`` не вставляет отсутствующую строку;
+    * ``remove_due`` удаляет и возвращает просроченную строку, только если
+      срок и время создания совпадают со снимком;
     * ``now`` всегда передаётся аргументом — ``time.time()`` внутри не вызывается.
 
     Порт намеренно не описывает транзакции: каждая операция самодостаточна и
@@ -118,6 +141,10 @@ class LockdownStore(Protocol):
     ) -> None: ...
 
     async def remove(self, chat_id: int, kind: str) -> bool: ...
+
+    async def extend(self, chat_id: int, kind: str, until: int) -> bool: ...
+
+    async def remove_due(self, state: Lockdown, now: int) -> Lockdown | None: ...
 
     async def add_kicked(self, chat_id: int) -> int: ...
 
@@ -169,6 +196,26 @@ class SqliteLockdownStore:
         await self.conn.commit()
         return removed
 
+    async def extend(self, chat_id: int, kind: str, until: int) -> bool:
+        async with self.conn.execute(
+            "UPDATE lockdowns SET until = ? WHERE chat_id = ? AND kind = ?",
+            (until, chat_id, kind),
+        ) as cur:
+            updated = cur.rowcount > 0
+        await self.conn.commit()
+        return updated
+
+    async def remove_due(self, state: Lockdown, now: int) -> Lockdown | None:
+        async with self.conn.execute(
+            "DELETE FROM lockdowns WHERE chat_id = ? AND kind = ? "
+            "AND created_at = ? AND until = ? AND until <= ? "
+            "RETURNING chat_id, kind, until, permissions_json, kicked, created_by, created_at",
+            (state.chat_id, state.kind, state.created_at, state.until, now),
+        ) as cur:
+            row = await cur.fetchone()
+        await self.conn.commit()
+        return Lockdown(*tuple(row)) if row is not None else None
+
     async def add_kicked(self, chat_id: int) -> int:
         await self.conn.execute(
             "UPDATE lockdowns SET kicked = kicked + 1 WHERE chat_id = ? AND kind = ?",
@@ -217,18 +264,16 @@ class LockdownService:
         store: LockdownStore | aiosqlite.Connection,
         *,
         clock: Callable[[], float] = time.time,
-        events: EventRepository | None = None,
+        events: EventStore | None = None,
     ) -> None:
-        """``store`` — либо готовый порт ``LockdownStore`` (например,
-        ``PgLockdownStore``), либо живое SQLite-соединение (обратная
-        совместимость: боевые хендлеры передают ``db`` как раньше).
-        ``events`` нужен только для PG-пути: журнал пока не входит в порт, и
-        при соединении он строится сам."""
+        """Порты состояния и журнала; для старых вызовов принимаем SQLite-соединение."""
         self.bot = bot
         self.clock = clock
         if isinstance(store, aiosqlite.Connection):
             self.repo: LockdownStore = SqliteLockdownStore(store)
-            self.events: EventRepository | None = EventRepository(store)
+            self.events: EventStore | None = (
+                events if events is not None else EventRepository(store)
+            )
         else:
             self.repo = store
             self.events = events
@@ -238,7 +283,6 @@ class LockdownService:
 
     async def _journal(self, chat_id: int, kind: str, user_id: int | None, **extra: Any) -> None:
         if self.events is None:
-            # PG-путь без подключённого журнала: основную операцию не ломаем.
             logger.debug("журнал lockdown недоступен: пропускаю %s в чате %s", kind, chat_id)
             return
         try:
@@ -259,7 +303,7 @@ class LockdownService:
                 action=f"lockdown:{kind}",
                 now=self._now(),
             )
-        except aiosqlite.Error:
+        except (aiosqlite.Error, ContractError, PostgresError, InterfaceError, OSError):
             logger.exception("не удалось записать событие %s в чате %s", kind, chat_id)
 
     # --- /ro и /rooff ------------------------------------------------------
@@ -267,14 +311,21 @@ class LockdownService:
     async def close_chat(
         self, chat_id: int, *, moderator_id: int | None, duration: int | None = None
     ) -> str:
+        async with _lock(chat_id, RO):
+            return await self._close_chat(chat_id, moderator_id=moderator_id, duration=duration)
+
+    async def _close_chat(
+        self, chat_id: int, *, moderator_id: int | None, duration: int | None
+    ) -> str:
         now = self._now()
         until = now + duration if duration else None
         existing = await self.repo.get(chat_id, RO)
         if existing is not None:
-            if until is not None:
-                await self.repo.put(chat_id, RO, until=until, now=now)
+            if until is None:
+                return texts.RO_ALREADY
+            if await self.repo.extend(chat_id, RO, until):
                 return texts.RO_ON_UNTIL.format(until=format_until(until))
-            return texts.RO_ALREADY
+            # Строку уже снял другой исполнитель; закрываем чат заново, с Telegram.
         try:
             chat = await self.bot.get_chat(chat_id)
             permissions = getattr(chat, "permissions", None)
@@ -301,11 +352,22 @@ class LockdownService:
             return texts.RO_ON_UNTIL.format(until=format_until(until))
         return texts.RO_ON
 
-    async def open_chat(
-        self, chat_id: int, *, moderator_id: int | None, expired: bool = False
-    ) -> str:
+    async def open_chat(self, chat_id: int, *, moderator_id: int | None) -> str:
         """Вернуть сохранённые права; без записи в БД — права по умолчанию."""
-        state = await self.repo.get(chat_id, RO)
+        async with _lock(chat_id, RO):
+            state = await self.repo.get(chat_id, RO)
+            text = await self._open_chat(chat_id, state, moderator_id=moderator_id)
+            assert text is not None
+            return text
+
+    async def _open_chat(
+        self,
+        chat_id: int,
+        state: Lockdown | None,
+        *,
+        moderator_id: int | None,
+        expiry_cutoff: int | None = None,
+    ) -> str | None:
         permissions = DEFAULT_PERMISSIONS
         if state is not None and state.permissions_json:
             try:
@@ -318,7 +380,16 @@ class LockdownService:
             )
         except TelegramAPIError as exc:
             return texts.RO_FAILED.format(error=_error_text(exc))
-        await self.repo.remove(chat_id, RO)
+        expired = expiry_cutoff is not None
+        if expiry_cutoff is not None:
+            assert state is not None
+            # CAS защищает строку, но не откатывает уже выполненный запрос
+            # Telegram, если другой процесс продлил режим во время запроса.
+            if await self.repo.remove_due(state, expiry_cutoff) is None:
+                logger.warning("права чата %s восстановлены, но срок RO уже изменился", chat_id)
+                return None
+        else:
+            await self.repo.remove(chat_id, RO)
         await self._journal(chat_id, "rooff", moderator_id, expired=expired)
         if expired:
             return texts.RO_EXPIRED
@@ -331,25 +402,38 @@ class LockdownService:
     async def start_raid(
         self, chat_id: int, *, moderator_id: int | None, duration: int = DEFAULT_RAID_SECONDS
     ) -> str:
+        async with _lock(chat_id, RAID):
+            return await self._start_raid(chat_id, moderator_id=moderator_id, duration=duration)
+
+    async def _start_raid(self, chat_id: int, *, moderator_id: int | None, duration: int) -> str:
         now = self._now()
         until = now + duration
-        existing = await self.repo.get(chat_id, RAID)
-        if existing is not None and not existing.expired(now):
-            await self.repo.put(chat_id, RAID, until=until, now=now)
-            return texts.RAID_EXTENDED.format(until=format_until(until))
-        if existing is not None:
-            await self.repo.remove(chat_id, RAID)
+        while (existing := await self.repo.get(chat_id, RAID)) is not None:
+            if existing.expired(now):
+                if await self.repo.remove_due(existing, now) is not None:
+                    break
+            elif await self.repo.extend(chat_id, RAID, until):
+                return texts.RAID_EXTENDED.format(until=format_until(until))
         await self.repo.put(chat_id, RAID, until=until, now=now, created_by=moderator_id)
         await self._journal(chat_id, "raid", moderator_id, until=until)
         return texts.RAID_ON.format(until=format_until(until))
 
-    async def stop_raid(
-        self, chat_id: int, *, moderator_id: int | None, expired: bool = False
+    async def stop_raid(self, chat_id: int, *, moderator_id: int | None) -> str:
+        async with _lock(chat_id, RAID):
+            state = await self.repo.get(chat_id, RAID)
+            if state is None:
+                return texts.RAID_NOT_ACTIVE
+            await self.repo.remove(chat_id, RAID)
+            return await self._raid_off(state, moderator_id=moderator_id, expired=False)
+
+    async def _raid_off(
+        self,
+        state: Lockdown,
+        *,
+        moderator_id: int | None,
+        expired: bool,
     ) -> str:
-        state = await self.repo.get(chat_id, RAID)
-        if state is None:
-            return texts.RAID_NOT_ACTIVE
-        await self.repo.remove(chat_id, RAID)
+        chat_id = state.chat_id
         await self._journal(chat_id, "raidoff", moderator_id, kicked=state.kicked, expired=expired)
         template = texts.RAID_EXPIRED if expired else texts.RAID_OFF
         return template.format(kicked=state.kicked)
@@ -374,12 +458,26 @@ class LockdownService:
         Не трогаем: админов (в том числе ботов, назначенных админами) и тех,
         кого добавил админ чата (``added_by`` — автор действия, не сам участник).
         """
+        async with _lock(chat_id, RAID):
+            return await self._on_join(chat_id, user, added_by=added_by, new_status=new_status)
+
+    async def _on_join(
+        self, chat_id: int, user: Any, *, added_by: int | None, new_status: str | None
+    ) -> JoinResult:
         state = await self.repo.get(chat_id, RAID)
         if state is None:
             return JoinResult(kicked=False)
-        if state.expired(self._now()):
-            text = await self.stop_raid(chat_id, moderator_id=None, expired=True)
-            return JoinResult(kicked=False, expired_text=text)
+        now = self._now()
+        if state.expired(now):
+            removed = await self.repo.remove_due(state, now)
+            if removed is not None:
+                text = await self._raid_off(removed, moderator_id=None, expired=True)
+                return JoinResult(kicked=False, expired_text=text)
+            # CAS мог проиграть продлению в другом процессе: учитываем режим,
+            # который действует сейчас, а не пропускаем вступившего по старому снимку.
+            state = await self.repo.get(chat_id, RAID)
+            if state is None or state.expired(now):
+                return JoinResult(kicked=False)
         user_id = user.id
         if new_status in ADMIN_STATUSES or await self._is_admin(chat_id, user_id):
             return JoinResult(kicked=False)
@@ -398,23 +496,25 @@ class LockdownService:
         return JoinResult(kicked=True, text=texts.RAID_KICKED.format(user=name, kicked=kicked))
 
     async def expire_due(self) -> list[tuple[int, str]]:
-        """Снять просроченные режимы (при старте): ro — открыть чат, raid — выключить.
-
-        Между чтением ``due`` и действием режим могли продлить (``put``) или
-        снять. Перечитываем строку перед действием: если срок уже сдвинут вперёд
-        или записи нет — не трогаем (иначе снесли бы свежий lockdown). Полностью
-        атомарно с вызовом Telegram это невозможно без смены контракта
-        (условное снятие по снимку ``until``) — остаточное окно см. в отчёте.
-        """
+        """Снять только просроченные режимы; с Telegram атомарности между процессами нет."""
         now = self._now()
         results: list[tuple[int, str]] = []
         for state in await self.repo.due(now):
-            fresh = await self.repo.get(state.chat_id, state.kind)
-            if fresh is None or not fresh.expired(now):
-                continue
-            if state.kind == RO:
-                text = await self.open_chat(state.chat_id, moderator_id=None, expired=True)
-            else:
-                text = await self.stop_raid(state.chat_id, moderator_id=None, expired=True)
-            results.append((state.chat_id, text))
+            async with _lock(state.chat_id, state.kind):
+                if state.kind == RO:
+                    fresh = await self.repo.get(state.chat_id, RO)
+                    if fresh != state or not state.expired(now):
+                        continue
+                    text = await self._open_chat(
+                        state.chat_id, state, moderator_id=None, expiry_cutoff=now
+                    )
+                else:
+                    removed = await self.repo.remove_due(state, now)
+                    text = (
+                        await self._raid_off(removed, moderator_id=None, expired=True)
+                        if removed is not None
+                        else None
+                    )
+            if text is not None:
+                results.append((state.chat_id, text))
         return results

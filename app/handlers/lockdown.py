@@ -16,6 +16,10 @@ from aiogram.filters import JOIN_TRANSITION, ChatMemberUpdatedFilter, CommandObj
 from aiogram.types import ChatMemberUpdated, Message
 
 from app.commands import Access, get_spec, handler
+from app.db.pg.lockdown import PgLockdownStore
+from app.db.pg.moderation import PgStore
+from app.db.repositories import Repositories
+from app.db.sqlite_store import SqliteStore
 from app.filters.roles import ensure_allowed
 from app.services.actions import ActionKind, ModerationAction
 from app.services.lockdown import DEFAULT_RAID_SECONDS, LockdownService
@@ -23,6 +27,22 @@ from app.texts import lockdown as texts
 from app.utils.duration import DurationError, parse_duration
 
 logger = logging.getLogger(__name__)
+
+
+def build_service(
+    bot: Bot,
+    *,
+    repos: Repositories | PgStore | SqliteStore | None = None,
+    db: aiosqlite.Connection | None = None,
+) -> LockdownService:
+    """Собрать порты из уже выбранного бэкенда; новых соединений не открываем."""
+    if isinstance(repos, PgStore):
+        return LockdownService(bot, PgLockdownStore(repos.pool), events=repos.events)
+    if isinstance(repos, SqliteStore):
+        return LockdownService(bot, repos.conn, events=repos.events)
+    if (repos is None or isinstance(repos, Repositories)) and db is not None:
+        return LockdownService(bot, db)
+    raise RuntimeError("не настроено хранилище lockdown")
 
 
 def _moderator_id(message: Message) -> int | None:
@@ -65,9 +85,11 @@ async def cmd_ro(
     message: Message,
     command: CommandObject,
     bot: Bot,
-    db: aiosqlite.Connection,
+    db: aiosqlite.Connection | None = None,
     moderation: Any = None,
     access: Access | None = None,
+    *,
+    repos: Repositories | PgStore | SqliteStore | None = None,
 ) -> None:
     """``ro [срок]``: закрыть чат (пишут только админы); без срока — до /rooff."""
     if not await ensure_allowed(message, bot, get_spec("ro"), access):
@@ -75,7 +97,7 @@ async def cmd_ro(
     ok, duration = await _duration(message, bot, moderation, command.args)
     if not ok:
         return
-    text = await LockdownService(bot, db).close_chat(
+    text = await build_service(bot, repos=repos, db=db).close_chat(
         message.chat.id, moderator_id=_moderator_id(message), duration=duration
     )
     await _say(bot, message.chat.id, moderation, text)
@@ -85,14 +107,16 @@ async def cmd_ro(
 async def cmd_rooff(
     message: Message,
     bot: Bot,
-    db: aiosqlite.Connection,
+    db: aiosqlite.Connection | None = None,
     moderation: Any = None,
     access: Access | None = None,
+    *,
+    repos: Repositories | PgStore | SqliteStore | None = None,
 ) -> None:
     """``rooff``: вернуть сохранённые права (или права по умолчанию)."""
     if not await ensure_allowed(message, bot, get_spec("rooff"), access):
         return
-    text = await LockdownService(bot, db).open_chat(
+    text = await build_service(bot, repos=repos, db=db).open_chat(
         message.chat.id, moderator_id=_moderator_id(message)
     )
     await _say(bot, message.chat.id, moderation, text)
@@ -103,9 +127,11 @@ async def cmd_kickall(
     message: Message,
     command: CommandObject,
     bot: Bot,
-    db: aiosqlite.Connection,
+    db: aiosqlite.Connection | None = None,
     moderation: Any = None,
     access: Access | None = None,
+    *,
+    repos: Repositories | PgStore | SqliteStore | None = None,
 ) -> None:
     """``kickall [срок]``: исключать всех новых участников; по умолчанию на час."""
     if not await ensure_allowed(message, bot, get_spec("kickall"), access):
@@ -113,7 +139,7 @@ async def cmd_kickall(
     ok, duration = await _duration(message, bot, moderation, command.args)
     if not ok:
         return
-    text = await LockdownService(bot, db).start_raid(
+    text = await build_service(bot, repos=repos, db=db).start_raid(
         message.chat.id,
         moderator_id=_moderator_id(message),
         duration=duration or DEFAULT_RAID_SECONDS,
@@ -125,14 +151,16 @@ async def cmd_kickall(
 async def cmd_kickalloff(
     message: Message,
     bot: Bot,
-    db: aiosqlite.Connection,
+    db: aiosqlite.Connection | None = None,
     moderation: Any = None,
     access: Access | None = None,
+    *,
+    repos: Repositories | PgStore | SqliteStore | None = None,
 ) -> None:
     """``kickalloff``: выключить режим атаки и показать счётчик."""
     if not await ensure_allowed(message, bot, get_spec("kickalloff"), access):
         return
-    text = await LockdownService(bot, db).stop_raid(
+    text = await build_service(bot, repos=repos, db=db).stop_raid(
         message.chat.id, moderator_id=_moderator_id(message)
     )
     await _say(bot, message.chat.id, moderation, text)
@@ -141,13 +169,15 @@ async def cmd_kickalloff(
 async def on_member_joined(
     event: ChatMemberUpdated,
     bot: Bot,
-    db: aiosqlite.Connection,
+    db: aiosqlite.Connection | None = None,
     moderation: Any = None,
+    *,
+    repos: Repositories | PgStore | SqliteStore | None = None,
 ) -> None:
     """Вступление участника: в режиме атаки — кик (если он не защищён)."""
     member = event.new_chat_member
     actor = getattr(event, "from_user", None)
-    result = await LockdownService(bot, db).on_join(
+    result = await build_service(bot, repos=repos, db=db).on_join(
         event.chat.id,
         member.user,
         added_by=actor.id if actor is not None else None,
@@ -156,22 +186,32 @@ async def on_member_joined(
     await _say(bot, event.chat.id, moderation, result.expired_text or result.text)
 
 
-def _find_conn(dispatcher: Any) -> aiosqlite.Connection | None:
-    """Соединение с БД из ContextMiddleware (при старте middleware ещё не работают)."""
+def _find_storage(dispatcher: Any) -> tuple[Any, aiosqlite.Connection | None]:
+    """Бэкенд из ContextMiddleware (на событии startup middleware не вызываются)."""
     for middleware in getattr(getattr(dispatcher, "update", None), "outer_middleware", ()):
+        store = getattr(middleware, "store", None)
+        if store is not None:
+            return store, None
         conn = getattr(middleware, "conn", None)
         if isinstance(conn, aiosqlite.Connection):
-            return conn
-    return None
+            return None, conn
+    return None, None
 
 
-async def on_startup(bot: Bot, dispatcher: Any = None) -> None:
+async def on_startup(
+    bot: Bot,
+    dispatcher: Any = None,
+    *,
+    repos: Repositories | PgStore | SqliteStore | None = None,
+    db: aiosqlite.Connection | None = None,
+) -> None:
     """При старте снять просроченные режимы (бот мог лежать в момент истечения)."""
-    conn = _find_conn(dispatcher)
-    if conn is None:
+    if repos is None and db is None:
+        repos, db = _find_storage(dispatcher)
+    if repos is None and db is None:
         return
     try:
-        for chat_id, text in await LockdownService(bot, conn).expire_due():
+        for chat_id, text in await build_service(bot, repos=repos, db=db).expire_due():
             await _say(bot, chat_id, None, text)
     except Exception:
         logger.exception("не удалось снять просроченные режимы чатов")

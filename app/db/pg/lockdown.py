@@ -120,6 +120,29 @@ class PgLockdownStore:
             )
         return removed is not None
 
+    async def extend(self, chat_id: int, kind: str, until: int) -> bool:
+        async with self._connection() as conn:
+            updated = await conn.fetchval(
+                "UPDATE lockdowns SET until = $3 WHERE chat_id = $1 AND kind = $2 RETURNING 1",
+                chat_id,
+                kind,
+                until,
+            )
+        return updated is not None
+
+    async def remove_due(self, state: Lockdown, now: int) -> Lockdown | None:
+        async with self._connection() as conn:
+            row = await conn.fetchrow(
+                f"DELETE FROM lockdowns WHERE chat_id = $1 AND kind = $2 "
+                f"AND created_at = $3 AND until = $4 AND until <= $5 RETURNING {_COLUMNS}",
+                state.chat_id,
+                state.kind,
+                state.created_at,
+                state.until,
+                now,
+            )
+        return _row_to_lockdown(row) if row is not None else None
+
     async def add_kicked(self, chat_id: int) -> int:
         async with self._connection() as conn:
             kicked = await conn.fetchval(
