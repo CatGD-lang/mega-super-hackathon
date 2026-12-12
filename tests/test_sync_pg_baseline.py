@@ -123,6 +123,16 @@ async def test_pg_bot_event_is_visible_only_to_its_org(
                 assert [action.kind for action in recorder.actions] == [ActionKind.NOTIFY_ADMINS]
                 (stored,) = await worker.store.events.recent(chat_id=CHAT_ID)
                 assert await texts.get(stored.id) == REVIEW_TEXT
+                org_id = await worker.pool.fetchval(
+                    "SELECT org_id FROM chats WHERE chat_id = $1", CHAT_ID
+                )
+                target = await worker.store.events.delete_target(
+                    created_at=stored.created_at, event_id=stored.id, org_id=org_id
+                )
+                assert target is not None
+                assert target.bot_id == bot.id
+                assert target.chat_id == CHAT_ID
+                assert target.message_id == stored.message_id
 
                 journal = (await client.get("/api/events")).raise_for_status().json()
                 assert journal["total"] == 1
