@@ -249,17 +249,18 @@ INSERT INTO chat_counters (
     $10::bigint,
     $11::bigint
 )
+-- Первая вставка кламплена GREATEST'ом, а конфликтная ветка обязана складывать
+-- с СЫРЫМИ параметрами: EXCLUDED здесь уже кламплен к нулю, и отрицательная
+-- дельта (закрытие карантина, отзыв варна) молча терялась бы.
 ON CONFLICT (chat_id) DO UPDATE SET
     org_id = COALESCE(EXCLUDED.org_id, chat_counters.org_id),
-    events_total = GREATEST(0::bigint, chat_counters.events_total + EXCLUDED.events_total),
-    blocks_total = GREATEST(0::bigint, chat_counters.blocks_total + EXCLUDED.blocks_total),
-    reviews_open = GREATEST(0::bigint, chat_counters.reviews_open + EXCLUDED.reviews_open),
-    warnings_active = GREATEST(0::bigint, chat_counters.warnings_active + EXCLUDED.warnings_active),
-    punishments_active = GREATEST(
-        0::bigint, chat_counters.punishments_active + EXCLUDED.punishments_active
-    ),
-    members_seen = GREATEST(0::bigint, chat_counters.members_seen + EXCLUDED.members_seen),
-    staff_count = GREATEST(0::bigint, chat_counters.staff_count + EXCLUDED.staff_count),
+    events_total = GREATEST(0::bigint, chat_counters.events_total + $3::bigint),
+    blocks_total = GREATEST(0::bigint, chat_counters.blocks_total + $4::bigint),
+    reviews_open = GREATEST(0::bigint, chat_counters.reviews_open + $5::bigint),
+    warnings_active = GREATEST(0::bigint, chat_counters.warnings_active + $6::bigint),
+    punishments_active = GREATEST(0::bigint, chat_counters.punishments_active + $7::bigint),
+    members_seen = GREATEST(0::bigint, chat_counters.members_seen + $8::bigint),
+    staff_count = GREATEST(0::bigint, chat_counters.staff_count + $9::bigint),
     last_event_at = GREATEST(chat_counters.last_event_at, EXCLUDED.last_event_at),
     updated_at = EXCLUDED.updated_at
 RETURNING

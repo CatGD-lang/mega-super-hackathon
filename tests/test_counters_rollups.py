@@ -542,18 +542,15 @@ async def test_bump_clamps_negative_deltas_at_zero(pool: Any) -> None:
     assert row["reviews_open"] == 0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "БАГ app/services/counters.py: VALUES ... GREATEST(0, $n) клампит дельту до 0 "
-        "и в ON CONFLICT приходит EXCLUDED.x = 0, поэтому отрицательные дельты "
-        "(закрытие карантина, отзыв варна) не уменьшают счётчик. Фикс: в DO UPDATE "
-        "складывать с сырыми параметрами $5..$9, а не с EXCLUDED."
-    ),
-)
 @requires_pg
 async def test_bump_decrements_counters(pool: Any) -> None:
-    """``delta_for_review_closed`` обязан уменьшать ``reviews_open`` (сейчас — баг)."""
+    """``delta_for_review_closed`` уменьшает ``reviews_open``, а не застревает.
+
+    Регрессия: ``VALUES`` клампил дельту ``GREATEST(0, $n)`` до нуля, и в
+    ``ON CONFLICT`` приходил ``EXCLUDED.x = 0`` — отрицательные дельты
+    (закрытие карантина, отзыв варна) молча терялись. Теперь конфликтная
+    ветка складывает с сырыми параметрами.
+    """
     await bump(pool, CHAT, CounterDelta(reviews_open=3, warnings_active=2), now=NOW)
 
     closed = await bump(pool, CHAT, delta_for_review_closed("manual:delete"), now=NOW)

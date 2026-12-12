@@ -215,7 +215,7 @@ def create_app(
         # Режим контракта: единый набор роутов поверх StoreBundle.
         from web.api_bundle import bundle_router
 
-        app.include_router(bundle_router())
+        app.include_router(bundle_router(secure=bool(secure)))
         if serve_site:
             app.mount("/", StaticFiles(directory=SITE_DIR, html=True), name="site")
         return app

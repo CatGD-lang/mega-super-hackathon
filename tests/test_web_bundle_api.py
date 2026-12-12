@@ -682,14 +682,12 @@ pg_ready = pytest.mark.skipif(not available(), reason="SHIELD_PG_DSN не зад
 async def seed_pg(bundle: Any, raw: PgRaw) -> dict[str, Any]:
     """Наполнить PG-базу тем же набором данных, что и SQLite в ``seed_bundle``.
 
-    Два обхода дефектов PG-бэкенда (своих файлов не трогаем, контракт заморожен):
-
-    * ``portal.create_org`` падает ``asyncpg.DataError`` — advisory-lock
-      ``hashtextextended($1 || $2::text, 0)`` получает ``int``; организацию и
-      членство вставляем SQL-ом;
-    * денормализованный ``org_id`` у ``events``/``warnings``/``punishments``
-      писатели не заполняют, поэтому org-скоуплённые чтения пусты; проставляем
-      его тем же SQL-ом, иначе проверять скоупинг нечего.
+    Аккаунты и чаты создаются через портал/стор, а организация и членство —
+    прямым SQL-ом: так тест не зависит от веб-сценария создания организации
+    (он проверяется отдельно в ``test_pg_create_org``) и остаётся быстрым.
+    Писатели контракта сами проставляют денормализованный ``org_id``
+    (``app/db/pg/moderation.py``), поэтому орг-скоуплённые чтения видят свои
+    строки без ручных UPDATE.
     """
     store = bundle.store
     base = int(time.time())
@@ -758,12 +756,6 @@ async def seed_pg(bundle: Any, raw: PgRaw) -> dict[str, Any]:
     await store.punishments.add(
         ORG_CHAT, MEMBER, "mute", source="auto", event_id=block, now=base - 400
     )
-    for table in ("events", "warnings", "punishments"):
-        await raw.run(
-            f"UPDATE {table} SET org_id = $1 WHERE chat_id = $2 AND org_id IS NULL",
-            org_id,
-            ORG_CHAT,
-        )
     invite = await bundle.portal.create_invite_code(org_id, OWNER, "viewer")
     return {"org_id": org_id, "invite": str(invite["code"]), "block": block}
 
@@ -835,19 +827,25 @@ async def test_pg_org_scoped_reads() -> None:
 
 
 @pg_ready
-async def test_pg_guest_reads_are_empty() -> None:
-    """Гость на PG получает пустые наборы: контракт запрещает глобальные данные.
+async def test_pg_guest_sees_global_overview() -> None:
+    """Гость на PG видит глобальный демо-обзор, как и на SQLite.
 
-    Это осознанное расхождение с SQLite-эталоном (там гость видит демо-обзор):
-    ``AnalyticsStore`` документирует ``org_id=None`` -> пустой ответ.
+    ``AnalyticsStore``: ``org_id=None`` — не «нет доступа», а гостевая
+    витрина (все строки); пусто отдаёт только ``org_id=0`` — сессия без
+    выбранной организации. Паритет закреплён в ``tests/contract_suite.py``.
     """
     async with pg_env() as env:
         async with make_client(app_with_bundle(env["bundle"])) as client:
-            assert (await client.get("/api/chats")).json()["items"] == []
-            assert (await client.get("/api/events")).json()["total"] == 0
+            chats = (await client.get("/api/chats")).json()
+            assert {item["chat_id"] for item in chats["items"]} == {
+                ORG_CHAT,
+                FOREIGN_CHAT,
+                THIRD_CHAT,
+            }
+            assert (await client.get("/api/events")).json()["total"] == 4
             dashboard = (await client.get("/api/dashboard")).json()
             assert dashboard["scoped"] is False
-            assert dashboard["kpis"]["chats_total"] == 0
+            assert dashboard["kpis"]["chats_total"] == 3
 
 
 @pg_ready
@@ -866,16 +864,8 @@ async def test_pg_invite_flow_forbidden() -> None:
 
 
 @pg_ready
-@pytest.mark.xfail(
-    strict=False,
-    reason="app/db/pg/portal.py: create_org падает asyncpg.DataError (advisory-lock, тип $2)",
-)
-async def test_pg_create_org_known_backend_defect() -> None:
-    """``POST /api/orgs`` на PG: ждём 200, но бэкенд-дефект пока даёт 500.
-
-    Дефект чужой (``app/db/pg/portal.py``), поэтому тест помечен ``xfail``: когда
-    ``create_org`` починят, он станет зелёным сам, без правки роутера.
-    """
+async def test_pg_create_org() -> None:
+    """``POST /api/orgs`` на PG создаёт организацию и делает её активной."""
     async with pg_env() as env:
         async with make_client(app_with_bundle(env["bundle"])) as client:
             assert (await login(client, OWNER)).status_code == 200
