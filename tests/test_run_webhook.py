@@ -64,11 +64,98 @@ def test_parse_tokens_rejects_bad(raw: str):
         run_webhook.parse_tokens(raw)
 
 
+# --- validate_runtime_identity: согласованность bots/tokens на старте ---------
+
+
+def test_runtime_identity_accepts_matching_sets():
+    run_webhook.validate_runtime_identity({1: "s1", 2: "s2"}, {1: "1:tok", 2: "2:tok"})
+
+
+def test_runtime_identity_rejects_missing_token_without_secret():
+    raw = "no-secret-value"
+    with pytest.raises(run_webhook.ConfigError) as err:
+        run_webhook.validate_runtime_identity({1: raw}, {2: "2:topsecret"})
+    message = str(err.value)
+    assert "без токена: [1]" in message
+    assert "токены без бота: [2]" in message
+    assert raw not in message
+    assert "topsecret" not in message
+
+
+def test_runtime_identity_rejects_token_for_other_bot_without_secret():
+    with pytest.raises(run_webhook.ConfigError) as err:
+        run_webhook.validate_runtime_identity({5: "s"}, {5: "6:supersecret"})
+    message = str(err.value)
+    assert "5" in message and "6" in message
+    assert "supersecret" not in message
+
+
+def test_runtime_identity_uses_single_fallback_token():
+    run_webhook.validate_runtime_identity({7: None}, {}, fallback_token="7:tok")
+
+
+def test_runtime_identity_rejects_foreign_fallback_token():
+    with pytest.raises(run_webhook.ConfigError) as err:
+        run_webhook.validate_runtime_identity({7: None}, {}, fallback_token="8:topsecret")
+    messages = str(err.value)
+    assert "8" in messages and "7" in messages
+    assert "topsecret" not in messages
+
+
+def test_runtime_identity_rejects_multiple_bots_with_one_fallback():
+    with pytest.raises(run_webhook.ConfigError):
+        run_webhook.validate_runtime_identity({1: "a", 2: "b"}, {}, fallback_token="1:tok")
+
+
+async def test_registry_tokens_rejects_mismatched_key():
+    from app.utils.settings import Settings
+
+    registry = run_webhook.AppRegistry(
+        settings=Settings(bot_token="1:token", allowed_chat_ids=()),
+        tokens={5: "6:topsecret"},
+    )
+    with pytest.raises(run_webhook.ConfigError) as err:
+        _ = registry.tokens
+    assert "topsecret" not in str(err.value)
+
+
+async def test_registry_rejects_app_with_foreign_bot_id(monkeypatch: pytest.MonkeyPatch):
+    from app.utils.settings import Settings
+
+    registry = run_webhook.AppRegistry(
+        settings=Settings(bot_token="1:token", allowed_chat_ids=()),
+        tokens={5: "5:tok"},
+    )
+    created: list[Any] = []
+
+    async def wrong_build_app(settings: Any) -> Any:
+        app = _FakeApp(bot_id=6)
+        created.append(app)
+        return app
+
+    monkeypatch.setattr("app.bot.build_app", wrong_build_app)
+    with pytest.raises(run_webhook.ConfigError) as err:
+        await registry.get(5)
+    assert "Bot.id=6" in str(err.value)
+    assert "tok" not in str(err.value)
+    assert registry._apps == {}
+    assert created[0].closed is True
+
+
+async def test_handler_drops_envelope_for_foreign_bot_id():
+    """Envelope с чужим bot_id не должен попасть в Dispatcher."""
+    app = _FakeApp(bot_id=2)
+    handler = run_webhook.make_handler(_RegistryStub({1: app}))
+    await handler(_envelope(bot_id=1))
+    assert app.dispatcher.updates == []
+
+
 # --- AppRegistry ------------------------------------------------------------
 
 
 class _FakeBot:
-    def __init__(self) -> None:
+    def __init__(self, bot_id: int = 1) -> None:
+        self.id = bot_id
         self.session = SimpleNamespace(close=_noop)
 
 
@@ -81,8 +168,8 @@ class _FakeDispatcher:
 
 
 class _FakeApp:
-    def __init__(self) -> None:
-        self.bot = _FakeBot()
+    def __init__(self, bot_id: int = 1) -> None:
+        self.bot = _FakeBot(bot_id)
         self.dispatcher = _FakeDispatcher()
         self.maintenance_started = False
         self.closed = False
@@ -109,7 +196,7 @@ def _registry_with(monkeypatch: pytest.MonkeyPatch, tokens: dict[int, str]) -> A
     created: list[Any] = []
 
     async def fake_build_app(settings: Any) -> Any:
-        app = _FakeApp()
+        app = _FakeApp(run_webhook.token_bot_id(settings.bot_token))
         app.settings = settings
         created.append(app)
         return app

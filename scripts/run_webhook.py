@@ -92,29 +92,6 @@ def parse_bots(raw: str | None) -> dict[int, str | None]:
     return bots
 
 
-class MultiBotReceiver:
-    """Раздаёт апдейты по ``WebhookReceiver`` конкретного бота.
-
-    У каждого бота свой секрет, поэтому и приёмник свой. Неизвестный ``bot_id``
-    получает ``unauthorized``: чужому боту не сообщаем, что его тут не ждут.
-    """
-
-    def __init__(self, receivers: dict[int, WebhookReceiver]) -> None:
-        self.receivers = receivers
-
-    async def handle(
-        self,
-        bot_id: int,
-        payload: dict[str, Any],
-        secret_header: str | None,
-    ) -> HandleResult:
-        """Найти приёмник бота и обработать апдейт."""
-        receiver = self.receivers.get(bot_id)
-        if receiver is None:
-            return HandleResult(UNAUTHORIZED)
-        return await receiver.handle(bot_id, payload, secret_header)
-
-
 def parse_tokens(raw: str | None) -> dict[int, str]:
     """Разобрать список ``bot_id:token`` через запятую (env ``SHIELD_BOT_TOKENS``).
 
@@ -141,6 +118,99 @@ def parse_tokens(raw: str | None) -> dict[int, str]:
     return tokens
 
 
+class MultiBotReceiver:
+    """Раздаёт апдейты по ``WebhookReceiver`` конкретного бота.
+
+    У каждого бота свой секрет, поэтому и приёмник свой. Неизвестный ``bot_id``
+    получает ``unauthorized``: чужому боту не сообщаем, что его тут не ждут.
+    """
+
+    def __init__(self, receivers: dict[int, WebhookReceiver]) -> None:
+        self.receivers = receivers
+
+    async def handle(
+        self,
+        bot_id: int,
+        payload: dict[str, Any],
+        secret_header: str | None,
+    ) -> HandleResult:
+        """Найти приёмник бота и обработать апдейт."""
+        receiver = self.receivers.get(bot_id)
+        if receiver is None:
+            return HandleResult(UNAUTHORIZED)
+        return await receiver.handle(bot_id, payload, secret_header)
+
+
+def token_bot_id(token: str) -> int:
+    """Вернуть ``bot_id`` из токена ``<bot_id>:<секрет>``, не раскрывая секрет.
+
+    Сообщения об ошибке содержат только формат/позицию и никогда — сам токен:
+    иначе секрет попал бы в stderr/лог старта.
+    """
+    prefix, sep, secret = token.partition(":")
+    if not sep or not secret.strip():
+        raise ConfigError("токен имеет неверный формат: ожидается <bot_id>:<секрет>")
+    try:
+        bot_id = int(prefix.strip())
+    except ValueError as exc:
+        raise ConfigError("токен имеет неверный формат: bot_id не число") from exc
+    if bot_id <= 0:
+        raise ConfigError("токен имеет неверный формат: bot_id должен быть > 0")
+    return bot_id
+
+
+def validate_token_map(tokens: Mapping[int, str]) -> None:
+    """Проверить, что ключ карты токенов совпадает с ``Bot.id`` из токена."""
+    for bot_id, token in tokens.items():
+        actual = token_bot_id(token)
+        if actual != bot_id:
+            raise ConfigError(
+                f"токен для бота {bot_id} принадлежит боту {actual}: "
+                "ключ карты токенов должен совпадать с Bot.id"
+            )
+
+
+def validate_runtime_identity(
+    bots: Mapping[int, str | None],
+    tokens: Mapping[int, str],
+    *,
+    fallback_token: str | None = None,
+) -> None:
+    """Проверить на старте, что каждому боту сопоставлен ровно его токен.
+
+    Явные токены должны покрывать ровно набор ботов: пропуск означает, что
+    апдейты бота молча некому обрабатывать, лишний токен — что конфигурация
+    собрана не от тех ботов. Без явных токенов работает единственный
+    ``BOT_TOKEN`` из настроек, поэтому и бот в ``bots`` должен быть один и тот же.
+    В ошибках только ``bot_id``, без значений токенов/секретов.
+    """
+    if not bots:
+        raise ConfigError("не заданы боты")
+    if tokens:
+        missing = sorted(set(bots) - set(tokens))
+        extra = sorted(set(tokens) - set(bots))
+        if missing or extra:
+            parts: list[str] = []
+            if missing:
+                parts.append(f"без токена: {missing}")
+            if extra:
+                parts.append(f"токены без бота: {extra}")
+            raise ConfigError(
+                "конфигурация ботов и токенов не совпадает (" + "; ".join(parts) + ")"
+            )
+        validate_token_map(tokens)
+        return
+
+    if fallback_token is None:
+        raise ConfigError("токены не заданы: ни --tokens, ни BOT_TOKEN")
+    actual = token_bot_id(fallback_token)
+    if set(bots) != {actual}:
+        raise ConfigError(
+            f"BOT_TOKEN принадлежит боту {actual}, а настроены боты {sorted(bots)}: "
+            "для нескольких ботов задай --tokens"
+        )
+
+
 class AppRegistry:
     """Один ``App`` (``Dispatcher`` + ``Bot`` + БД) на бота, лениво и один раз.
 
@@ -156,6 +226,7 @@ class AppRegistry:
     ) -> None:
         self._settings = settings
         self._tokens = dict(tokens or {})
+        self._tokens_checked = False
         self._apps: dict[int, Any] = {}
         self._lock = asyncio.Lock()
 
@@ -164,8 +235,10 @@ class AppRegistry:
         """Карта ``bot_id -> токен`` (при отсутствии env — из ``BOT_TOKEN``)."""
         if not self._tokens:
             token = self.resolve_settings().bot_token
-            bot_id = int(token.partition(":")[0])
-            self._tokens = {bot_id: token}
+            self._tokens = {token_bot_id(token): token}
+        if not self._tokens_checked:
+            validate_token_map(self._tokens)
+            self._tokens_checked = True
         return self._tokens
 
     def resolve_settings(self) -> Settings:
@@ -176,10 +249,25 @@ class AppRegistry:
             self._settings = load_settings()
         return self._settings
 
+    @staticmethod
+    def _ensure_identity(bot_id: int, app: Any) -> None:
+        """Инвариант реестра: приложение для ``bot_id`` имеет ``bot.id == bot_id``.
+
+        Иначе апдейт из URL/envelope попал бы в ``Dispatcher`` чужого бота.
+        Сообщение содержит только ID, без токенов.
+        """
+        actual = getattr(getattr(app, "bot", None), "id", None)
+        if actual != bot_id:
+            raise ConfigError(
+                f"приложение бота {bot_id} имеет Bot.id={actual!r}: "
+                "апдейт нельзя отдавать чужому боту"
+            )
+
     async def get(self, bot_id: int) -> Any:
         """Приложение бота ``bot_id`` или ``None``, если бот не настроен."""
         app = self._apps.get(bot_id)
         if app is not None:
+            self._ensure_identity(bot_id, app)
             return app
         token = self.tokens.get(bot_id)
         if token is None:
@@ -187,6 +275,7 @@ class AppRegistry:
         async with self._lock:
             app = self._apps.get(bot_id)
             if app is not None:
+                self._ensure_identity(bot_id, app)
                 return app
             from dataclasses import replace
 
@@ -194,6 +283,13 @@ class AppRegistry:
 
             settings = replace(self.resolve_settings(), bot_token=token)
             app = await build_bot_app(settings)
+            try:
+                self._ensure_identity(bot_id, app)
+            except ConfigError:
+                # Чужое приложение не кэшируем и закрываем: иначе оно
+                # останется висеть с БД и фоновыми задачами.
+                await app.close()
+                raise
             app.start_maintenance()
             self._apps[bot_id] = app
             return app
@@ -218,9 +314,23 @@ def make_handler(registry: AppRegistry) -> Any:
     async def handle_update(envelope: UpdateEnvelope) -> None:
         from aiogram.types import Update
 
-        app = await registry.get(envelope.bot_id)
+        try:
+            app = await registry.get(envelope.bot_id)
+        except ConfigError:
+            # Конфигурация бота сломана (например, Bot.id не совпал с envelope):
+            # апдейт не отдаём, но и воркер шарда не роняем.
+            logger.exception("не удалось получить приложение бота %s", envelope.bot_id)
+            return
         if app is None:
             logger.warning("апдейт для незарегистрированного бота %s", envelope.bot_id)
+            return
+        actual = getattr(getattr(app, "bot", None), "id", None)
+        if actual != envelope.bot_id:
+            logger.error(
+                "идентичность бота не совпала: envelope.bot_id=%s, app.bot.id=%s",
+                envelope.bot_id,
+                actual,
+            )
             return
         try:
             update = Update.model_validate(envelope.payload)
@@ -475,6 +585,18 @@ def main(argv: list[str] | None = None) -> int:
             from app.bot import validate_bot_backend
 
             validate_bot_backend()
+            # Согласованность ``bots``/``tokens`` проверяем только для
+            # настоящего рантайма: dry-run должен работать без токенов.
+            if tokens:
+                validate_runtime_identity(bots, tokens)
+            else:
+                from app.utils.settings import load_settings
+
+                validate_runtime_identity(
+                    bots,
+                    tokens,
+                    fallback_token=load_settings().bot_token,
+                )
     except ConfigError as exc:
         print(f"ошибка конфигурации: {exc}", file=sys.stderr)  # noqa: T201 - CLI-вывод
         return 2
