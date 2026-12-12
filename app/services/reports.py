@@ -12,6 +12,12 @@
 
 Проверки «нельзя жаловаться на админа / сотрудника / себя» — в хендлере:
 им нужен Telegram. Модуль не ходит в сеть, исполнитель инъектируется.
+
+Узкий ``ReportStore`` ниже — единственная поверхность хранилища жалоб. Эталон —
+``ReportRepository`` (SQLite, ``aiosqlite``); PG-реализация —
+:class:`app.db.pg.reports.PgReportStore` на существующей схеме ``reports``.
+``submit_report`` принимает стор аргументом ``store=``; по умолчанию (как и в
+хендлере) собирается SQLite-эталон на переданном ``conn``.
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ from __future__ import annotations
 import html
 import time
 from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
 
 import aiosqlite
 
@@ -52,8 +59,36 @@ class ReportResult:
     retry_after: int = 0
 
 
+@runtime_checkable
+class ReportStore(Protocol):
+    """Узкая поверхность хранилища жалоб (``reports``), общая для двух бэкендов.
+
+    ``claim`` — атомарно занять жалобу с учётом кулдауна автора и дублей;
+    ``attach_event`` / ``release`` — связать с событием проверки или откатить
+    слот; ``count`` — счётчик жалоб чата. Реализации структурные: SQLite —
+    :class:`ReportRepository`, PostgreSQL — ``PgReportStore``.
+    """
+
+    async def claim(
+        self,
+        chat_id: int,
+        message_id: int,
+        reporter_id: int,
+        target_id: int,
+        *,
+        now: int,
+        cooldown: int = REPORT_COOLDOWN,
+    ) -> ReportClaim: ...
+
+    async def attach_event(self, report_id: int, event_id: int) -> None: ...
+
+    async def release(self, report_id: int) -> None: ...
+
+    async def count(self, chat_id: int) -> int: ...
+
+
 class ReportRepository:
-    """Таблица ``reports``."""
+    """SQLite-реализация :class:`ReportStore` (таблица ``reports``)."""
 
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self.conn = conn
@@ -164,7 +199,7 @@ def render_card(
 
 async def submit_report(
     repos: Repositories,
-    conn: aiosqlite.Connection,
+    conn: aiosqlite.Connection | None,
     *,
     chat_id: int,
     chat_title: str | None,
@@ -177,11 +212,21 @@ async def submit_report(
     review: ReviewQueue | None = None,
     now: int | None = None,
     cooldown: int = REPORT_COOLDOWN,
+    store: ReportStore | None = None,
 ) -> ReportResult:
-    """Принять жалобу и отправить админам карточку проверки; никого не наказывает."""
+    """Принять жалобу и отправить админам карточку проверки; никого не наказывает.
+
+    ``store`` — бэкенд жалоб. По умолчанию (путь хендлера) — SQLite
+    :class:`ReportRepository` поверх ``conn``; PG-вызывающий передаёт
+    ``PgReportStore`` и оставляет ``conn=None``. Занятие слота (``claim``) —
+    отдельная транзакция стора: сетевой вызов ``executor`` идёт уже после неё.
+    """
     moment = int(time.time()) if now is None else int(now)
-    reports = ReportRepository(conn)
-    claim = await reports.claim(
+    if store is None:
+        if conn is None:
+            raise TypeError("submit_report: нужен conn (SQLite) или store (PG)")
+        store = ReportRepository(conn)
+    claim = await store.claim(
         chat_id, message_id, reporter_id, target_id, now=moment, cooldown=cooldown
     )
     if claim.status != OK:
@@ -209,7 +254,7 @@ async def submit_report(
             rule_id=REPORT_RULE_ID,
             now=moment,
         )
-        await reports.attach_event(claim.report_id, event_id)
+        await store.attach_event(claim.report_id, event_id)
         if review is not None:
             review.add(event_id, chat_id=chat_id, message_id=message_id, user_id=target_id)
         if executor is not None:
@@ -234,6 +279,6 @@ async def submit_report(
             )
     except Exception:
         # Жалоба не дошла до админов — не держим слот, пусть пожалуется ещё раз.
-        await reports.release(claim.report_id)
+        await store.release(claim.report_id)
         raise
     return ReportResult(OK, event_id=event_id)
