@@ -64,6 +64,19 @@ def test_parse_tokens_rejects_bad(raw: str):
         run_webhook.parse_tokens(raw)
 
 
+def test_parse_tokens_rejects_duplicate_without_showing_secrets():
+    with pytest.raises(ValueError, match="повторный токен") as error:
+        run_webhook.parse_tokens("1:first-secret,1:second-secret")
+    assert "secret" not in str(error.value)
+
+
+def test_parse_tokens_redacts_malformed_token():
+    with pytest.raises(ValueError) as error:
+        run_webhook.parse_tokens("secret-malformed-token:secret-suffix")
+    assert "secret" not in str(error.value)
+    assert error.value.__suppress_context__
+
+
 # --- validate_runtime_identity: согласованность bots/tokens на старте ---------
 
 

@@ -105,15 +105,9 @@ def parse_tokens(raw: str | None) -> dict[int, str]:
         item = chunk.strip()
         if not item:
             continue
-        bot_part, _, secret = item.partition(":")
-        try:
-            bot_id = int(bot_part.strip())
-        except ValueError as exc:
-            raise ValueError(f"некорректный bot_id: {bot_part!r}") from exc
-        if bot_id <= 0:
-            raise ValueError(f"bot_id должен быть > 0: {bot_id}")
-        if not secret.strip():
-            raise ValueError(f"пустой токен для бота {bot_id}")
+        bot_id = token_bot_id(item)
+        if bot_id in tokens:
+            raise ConfigError(f"повторный токен для бота {bot_id}")
         tokens[bot_id] = item
     return tokens
 
@@ -152,8 +146,8 @@ def token_bot_id(token: str) -> int:
         raise ConfigError("токен имеет неверный формат: ожидается <bot_id>:<секрет>")
     try:
         bot_id = int(prefix.strip())
-    except ValueError as exc:
-        raise ConfigError("токен имеет неверный формат: bot_id не число") from exc
+    except ValueError:
+        raise ConfigError("токен имеет неверный формат: bot_id не число") from None
     if bot_id <= 0:
         raise ConfigError("токен имеет неверный формат: bot_id должен быть > 0")
     return bot_id
