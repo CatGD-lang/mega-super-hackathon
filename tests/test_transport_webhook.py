@@ -7,6 +7,7 @@ in-memory aiosqlite с локальной схемой ``update_dedup`` (как 
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import aiosqlite
@@ -288,3 +289,29 @@ async def test_sql_dedup_unmark() -> None:
         assert await store.check_and_mark(BOT, 9, ttl=3600) is True
     finally:
         await conn.close()
+
+
+# --- сэмплирование WARNING при перегрузке -------------------------------------
+
+
+async def test_overflow_warning_is_sampled(caplog: pytest.LogCaptureFixture) -> None:
+    """Первый отказ логируется сразу, дальше — каждый сотый, с итогом.
+
+    Иначе массовая перегрузка (тысячи 503) заливает лог строками, в которых не
+    видно ничего: счётчик отказов важнее, чем запись на каждый.
+    """
+    receiver = WebhookReceiver(ShardRouter(1, queue_size=1), MemoryDedup(), secret="s3cr3t")
+    caplog.set_level(logging.WARNING, logger="app.transport.webhook")
+
+    # Очередь на 1 и нет воркеров: первый апдейт занимает её, остальные — 503.
+    statuses = [
+        (await receiver.handle(BOT, message_update(i, 50), "s3cr3t")).status for i in range(251)
+    ]
+    assert statuses[0] == ACCEPTED
+    assert statuses.count(REJECTED) == 250
+
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 3  # отказы №1, №100 и №200
+    assert "и ещё 99 отклонённых" in warnings[1].getMessage()
+    assert "всего 200 отказов" in warnings[2].getMessage()
+    assert "и ещё 100 отклонённых" in warnings[2].getMessage()
