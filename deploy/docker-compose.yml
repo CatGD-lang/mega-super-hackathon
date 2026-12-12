@@ -1,0 +1,201 @@
+# Продакшн-стек «Щит-Контур»: PostgreSQL 16 + Redis 7 + webhook-бот + сайт + worker.
+#
+#   docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
+#
+# Все переменные — через ${...} с дефолтами; секреты обязательны и берутся из
+# окружения (см. .env.example). Порты БД/Redis слушают только 127.0.0.1.
+name: shield
+
+# Общие переменные приложения для webhook/site/worker (YAML-якорь, без дублей).
+x-shield-env: &shield-env
+  SHIELD_ENV: "${SHIELD_ENV:-production}"
+  TZ: "${TZ:-UTC}"
+  PYTHONUNBUFFERED: "1"
+  # --- ядро бота ---
+  BOT_TOKEN: "${BOT_TOKEN:-}"
+  ALLOWED_CHAT_IDS: "${ALLOWED_CHAT_IDS:-}"
+  LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+  LOG_FILE: "${LOG_FILE:-data/bot.log}"
+  DATABASE_PATH: "${DATABASE_PATH:-data/bot.db}"
+  NOTICE_TTL: "${NOTICE_TTL:-60}"
+  SITE_URL: "${SITE_URL:-http://127.0.0.1:8090/}"
+  # --- хранилище: по умолчанию сразу PostgreSQL ---
+  SHIELD_STORE: "${SHIELD_STORE:-pg}"
+  SHIELD_PG_DSN: "${SHIELD_PG_DSN:-postgresql://${POSTGRES_USER:-shield}:${POSTGRES_PASSWORD:-shield}@postgres:5432/${POSTGRES_DB:-shield}}"
+  # --- кеш ---
+  SHIELD_REDIS_URL: "${SHIELD_REDIS_URL:-redis://redis:6379/0}"
+  # --- LLM (по умолчанию выключен) ---
+  AI_ENABLED: "${AI_ENABLED:-false}"
+  AI_BASE_URL: "${AI_BASE_URL:-}"
+  AI_API_KEY: "${AI_API_KEY:-}"
+  AI_MODEL_CHEAP: "${AI_MODEL_CHEAP:-}"
+  AI_MODEL_STRONG: "${AI_MODEL_STRONG:-}"
+  AI_TIMEOUT_S: "${AI_TIMEOUT_S:-8}"
+  AI_MAX_CALLS_PER_DAY: "${AI_MAX_CALLS_PER_DAY:-5000}"
+  AI_MAX_TOKENS_PER_CALL: "${AI_MAX_TOKENS_PER_CALL:-400}"
+  AI_CACHE_TTL_S: "${AI_CACHE_TTL_S:-86400}"
+  AI_ESCALATE_BELOW: "${AI_ESCALATE_BELOW:-0.55}"
+  # --- webhook ---
+  WEBHOOK_SECRET: "${WEBHOOK_SECRET:-}"
+  WEBHOOK_PORT: "${WEBHOOK_PORT:-8081}"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-shield}"
+      POSTGRES_USER: "${POSTGRES_USER:-shield}"
+      # Без пароля стек не поднимается: секрет обязателен.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
+      TZ: "${TZ:-UTC}"
+    command:
+      - postgres
+      - --max_connections=200
+      - --shared_buffers=256MB
+      - --work_mem=8MB
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Схема накатывается один раз, при инициализации пустого кластера.
+      - ../db/pg/schema.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-shield} -d ${POSTGRES_DB:-shield}"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks: [backend]
+
+  redis:
+    image: redis:7-alpine
+    restart: always
+    command:
+      - redis-server
+      - --maxmemory-policy
+      - allkeys-lru
+      - --maxmemory
+      - "${REDIS_MAXMEMORY:-256mb}"
+      - --save
+      - "60"
+      - "1"
+    volumes:
+      - redisdata:/data
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks: [backend]
+
+  # Приём апдейтов Telegram по HTTPS: scripts/run_webhook.py.
+  webhook:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.prod
+    image: "${SHIELD_IMAGE:-shield-app:latest}"
+    restart: always
+    command: ["python", "scripts/run_webhook.py"]
+    environment:
+      <<: *shield-env
+      ROLE: webhook
+    ports:
+      - "127.0.0.1:${WEBHOOK_PORT:-8081}:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8081/api/health', timeout=3).status == 200 else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [backend]
+
+  # Панель модерации: uvicorn web.app:app (статика + /api/*).
+  site:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.prod
+    image: "${SHIELD_IMAGE:-shield-app:latest}"
+    restart: always
+    command:
+      - uvicorn
+      - web.app:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8090"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "*"
+    environment:
+      <<: *shield-env
+      ROLE: site
+    ports:
+      - "127.0.0.1:${SITE_PORT:-8090}:8090"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/api/health', timeout=3).status == 200 else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks: [backend]
+
+  # Бот в режиме поллинга — альтернатива webhook. Профиль: --profile polling.
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.prod
+    image: "${SHIELD_IMAGE:-shield-app:latest}"
+    restart: always
+    command: ["python", "main.py"]
+    profiles: ["polling"]
+    environment:
+      <<: *shield-env
+      ROLE: worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [backend]
+
+  # TLS-терминация и rate-limit перед site/webhook. Профиль: --profile edge.
+  nginx:
+    image: nginx:1.27-alpine
+    restart: always
+    profiles: ["edge"]
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      site:
+        condition: service_healthy
+      webhook:
+        condition: service_healthy
+    networks: [backend]
+
+volumes:
+  pgdata:
+  redisdata:
+
+networks:
+  backend:
+    driver: bridge

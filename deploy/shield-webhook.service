@@ -1,0 +1,37 @@
+[Unit]
+Description=Shield-Contour Telegram webhook receiver (scripts/run_webhook.py)
+Documentation=file:/opt/shield/deploy/README.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=shield
+Group=shield
+WorkingDirectory=/opt/shield
+EnvironmentFile=/etc/shield/shield.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+Environment=WEBHOOK_PORT=8081
+# Секрет Telegram (setWebhook secret_token) берётся из WEBHOOK_SECRET в EnvironmentFile.
+ExecStart=/opt/shield/.venv/bin/python scripts/run_webhook.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+# --- изоляция ---
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/opt/shield/data /var/log/shield
+
+[Install]
+WantedBy=multi-user.target
