@@ -19,6 +19,7 @@ from aiogram.filters import CommandObject
 from aiogram.types import Message
 
 from app.commands import Access, get_spec, handler
+from app.db.event_provenance import trusted_bot_id
 from app.db.repositories import Repositories
 from app.filters.roles import ensure_allowed, user_access
 from app.handlers.manual import _say
@@ -88,6 +89,7 @@ async def cmd_report(
         chat_id=message.chat.id,
         chat_title=getattr(message.chat, "title", None),
         message_id=reply.message_id,
+        bot_id=trusted_bot_id(bot),
         reporter_id=reporter.id,
         target_id=reply.from_user.id,
         reason=command.args or "",

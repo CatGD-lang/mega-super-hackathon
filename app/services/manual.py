@@ -31,6 +31,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import ChatPermissions
 
+from app.db.event_provenance import record_event, trusted_bot_id
 from app.db.repositories import Repositories, SeenUsersRepository
 from app.services.strikes import DEFAULT_WARN_TTL, Punishment, StrikePolicy, format_duration
 from app.services.telegram_executor import MUTE_PERMISSIONS
@@ -591,8 +592,10 @@ class ManualService:
     ) -> int:
         """Событие в журнал и (для наказаний) строка в ``punishments``."""
         now = self._now()
-        event_id = await self.repos.events.add(
+        event_id = await record_event(
+            self.repos.events,
             chat_id,
+            bot_id=trusted_bot_id(self.bot) if message_id is not None else None,
             verdict="block",
             message_id=message_id,
             user_id=target.user_id,

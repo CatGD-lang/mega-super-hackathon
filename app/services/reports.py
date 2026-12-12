@@ -29,6 +29,7 @@ from typing import Protocol, runtime_checkable
 
 import aiosqlite
 
+from app.db.event_provenance import record_event
 from app.db.repositories import Repositories
 from app.keyboards import admin as review_keys
 from app.services.actions import ActionExecutor, ActionKind, ModerationAction
@@ -206,6 +207,7 @@ async def submit_report(
     message_id: int,
     reporter_id: int,
     target_id: int,
+    bot_id: int | None = None,
     reason: str = "",
     excerpt: str = "",
     executor: ActionExecutor | None = None,
@@ -220,6 +222,7 @@ async def submit_report(
     :class:`ReportRepository` поверх ``conn``; PG-вызывающий передаёт
     ``PgReportStore`` и оставляет ``conn=None``. Занятие слота (``claim``) —
     отдельная транзакция стора: сетевой вызов ``executor`` идёт уже после неё.
+    ``bot_id`` — идентификатор доверенного бота, принявшего команду, для журнала.
     """
     moment = int(time.time()) if now is None else int(now)
     if store is None:
@@ -235,8 +238,10 @@ async def submit_report(
 
     try:
         chat = await repos.chats.get_or_create(chat_id, title=chat_title, now=moment)
-        event_id = await repos.events.add(
+        event_id = await record_event(
+            repos.events,
             chat_id,
+            bot_id=bot_id,
             message_id=message_id,
             user_id=target_id,
             verdict="review",
