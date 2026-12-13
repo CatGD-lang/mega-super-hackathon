@@ -12,6 +12,7 @@ from aiogram.types import ChatMemberUpdated
 
 from app.db.contract.errors import ContractError
 from app.db.contract.protocol import ChatLinker, ChatStore
+from app.services.feed import GROUP_TYPES, chat_type_of, mark_feed_group
 from app.texts import ru
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,14 @@ async def on_bot_membership(
                 await portal_store.link_chat(event.chat.id, adder.id)
             except ContractError:
                 logger.exception("не удалось привязать чат %s к организации", event.chat.id)
+        # Демо-лента: чтобы в ленте появились и пустые группы, тип чата
+        # доказывается сразу после привязки к организации. SQLite-демо —
+        # единственный бэкенд рантайма бота; у PG-порта нет ``conn``, и его
+        # схему этот код не трогает.
+        if chat_type_of(event.chat) in GROUP_TYPES:
+            conn = getattr(portal_store, "conn", None)
+            if conn is not None:
+                await mark_feed_group(conn, event.chat.id)
         try:
             await bot.send_message(event.chat.id, ru.BOT_ADDED.format(chat_id=event.chat.id))
         except TelegramAPIError:

@@ -108,10 +108,11 @@ async def test_maintenance_loop_reports_expired_and_survives_send_error(
     app.start_maintenance()
     try:
         await asyncio.wait_for(delivered.wait(), timeout=5)
-        for _ in range(10):
-            if FakeLockdown.calls >= 2:
-                break
-            await asyncio.sleep(0)
+        # Цикл обслуживания теперь ещё и чистит ленту, поэтому второму проходу
+        # нужно несколько оборотов планировщика: ждём по времени, не по счётчику.
+        deadline = asyncio.get_running_loop().time() + 5
+        while FakeLockdown.calls < 2 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
         assert FakeLockdown.calls >= 2  # ошибка отправки не остановила цикл
         assert sent == [(-1, "ro истёк")]
     finally:

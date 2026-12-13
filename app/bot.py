@@ -22,10 +22,12 @@ from app.db.repositories import PendingDeleteRepository, Repositories
 from app.handlers import admin, commands, members, membership, moderation
 from app.handlers.errors import on_error
 from app.middlewares.context import ContextMiddleware
+from app.middlewares.feed_capture import FeedCaptureMiddleware
 from app.middlewares.logging import LoggingMiddleware
 from app.middlewares.seen_users import SeenUsersMiddleware
 from app.services.actions import ActionExecutor
 from app.services.cooldown import Cooldown
+from app.services.feed import FeedCaptureService, purge_feed
 from app.services.lockdown import LockdownService
 from app.services.moderation import ModerationService
 from app.services.telegram_executor import TelegramActionExecutor
@@ -50,6 +52,8 @@ class App:
     executor: TelegramActionExecutor | None = None
     # LLM-роутер процесса; ``None`` при ``AI_ENABLED=false`` (по умолчанию).
     router: object | None = None
+    # Захват сообщений в ленту демо-сайта; ``None``, если лента не собиралась.
+    feed: FeedCaptureService | None = None
     _maintenance: asyncio.Task[None] | None = None
 
     def start_maintenance(self) -> None:
@@ -76,8 +80,24 @@ class App:
                 raise
             except Exception:
                 logger.exception("не удалось проверить истёкшие режимы чатов")
+            # Лента демо-сайта хранит сообщения не дольше 12 часов: срок проверяет
+            # тот же таймер, отдельной задачи под чистку не заводим. Чистит
+            # сервис захвата, если он собран, — тогда «схемы нет» не пишется в
+            # лог от двух разных вызывающих.
+            try:
+                if self.feed is not None:
+                    await self.feed.purge()
+                else:
+                    await purge_feed(self.conn)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("не удалось почистить ленту сообщений")
 
     async def close(self) -> None:
+        if self.feed is not None:
+            # Незавершённые загрузки медиа держат соединение: снимаем их до conn.
+            await self.feed.close()
         if self._maintenance is not None:
             self._maintenance.cancel()
             try:
@@ -149,6 +169,7 @@ def create_dispatcher(
     *,
     executor: ActionExecutor | None = None,
     llm_router: object | None = None,
+    feed: FeedCaptureService | None = None,
 ) -> Dispatcher:
     """Собрать Dispatcher: middleware, роутеры и обработчик ошибок."""
     dispatcher = Dispatcher()
@@ -159,6 +180,15 @@ def create_dispatcher(
             settings,
             create_moderation_service(conn, executor=executor, llm_router=llm_router),
         )
+    )
+    # Захват ленты демо-сайта — до всех фильтров и хендлеров: новое сообщение
+    # группы должно попасть в ленту, что бы дальше с ним ни решила модерация.
+    # SQLite-демо бэкенд обязателен (рантайм бота иного не открывает), allowlist
+    # ``ALLOWED_CHAT_IDS`` middleware читает из настроек каждого апдейта.
+    # Без готового сервиса (--check, точечные тесты) лента пишет текст, но не
+    # медиа: скачивать нечем.
+    dispatcher.message.outer_middleware(
+        FeedCaptureMiddleware(feed if feed is not None else FeedCaptureService(conn))
     )
     # Внешний middleware сообщений: запоминает участников до команд и модерации.
     dispatcher.message.outer_middleware(SeenUsersMiddleware())
@@ -206,11 +236,15 @@ async def build_app(settings: Settings) -> App:
     # Добираем удаления, оставшиеся с прошлого запуска.
     await executor.start()
     router = create_llm_router()
+    feed = FeedCaptureService(conn, bot=bot)
     return App(
         settings=settings,
         conn=conn,
         bot=bot,
-        dispatcher=create_dispatcher(conn, settings, executor=executor, llm_router=router),
+        dispatcher=create_dispatcher(
+            conn, settings, executor=executor, llm_router=router, feed=feed
+        ),
         executor=executor,
         router=router,
+        feed=feed,
     )
