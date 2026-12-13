@@ -61,6 +61,7 @@ DOWNLOAD_TIMEOUT = 30.0
 
 #: Сколько загрузок идёт одновременно: сеть не должна мешать обработке апдейтов.
 DOWNLOAD_CONCURRENCY = 2
+MAX_PENDING_DOWNLOADS = 32
 
 #: MIME по умолчанию: всё, что не прошло allowlist, отдаётся как вложение.
 FALLBACK_MIME = "application/octet-stream"
@@ -83,7 +84,7 @@ SAFE_MIME_TYPES = frozenset(
 )
 
 #: Признаки того, что схема ленты ещё не готова: таблиц нет или колонок не хватает.
-SCHEMA_MISSING_MARKERS = ("no such table", "no such column")
+SCHEMA_MISSING_MARKERS = ("no such table", "no such column", "has no column named")
 
 # Атомарная вставка метаданных: организация берётся из текущего состояния
 # ``chats`` в том же операторе, поэтому переатрибуция между чтением и записью
@@ -135,7 +136,7 @@ SELECT 1
  WHERE g.chat_id = ?
 """
 
-PURGE_SQL = "DELETE FROM message_feed WHERE created_at < ?"
+PURGE_SQL = "DELETE FROM message_feed WHERE created_at <= ?"
 
 
 def chat_type_of(chat: Any) -> str:
@@ -453,6 +454,8 @@ class FeedCaptureService:
     def _schedule_media(self, chat_id: int, message_id: int, org_id: int, media: FeedMedia) -> None:
         if self.bot is None:
             return
+        if len(self._pending) >= MAX_PENDING_DOWNLOADS:
+            return  # Метаданные сохранены; не копим бесконечную очередь вложений.
         if media.size is not None and media.size > self.max_media_bytes:
             logger.debug(
                 "feed: вложение %s байт больше предела %s — не скачиваем",
@@ -497,7 +500,8 @@ class FeedCaptureService:
             return None
         except Exception:
             # Сеть, права, удалённый файл: лента остаётся без медиа.
-            logger.warning("feed: не удалось скачать вложение", exc_info=True)
+            # Исключение HTTP-клиента может содержать URL с токеном Telegram.
+            logger.warning("feed: не удалось скачать вложение")
             return None
         return buffer.getvalue() or None
 

@@ -1,9 +1,4 @@
-"""Лента демо-сайта: захват сообщений групп, медиа, срок хранения.
-
-DDL ниже — копия схемы, которую создаёт оркестратор (владелец таблиц), а не
-этот модуль: бот таблицы не создаёт и не мигрирует. Тесты создают их руками,
-чтобы проверить поведение поверх готовой схемы.
-"""
+"""Лента демо-сайта: захват сообщений групп, медиа, срок хранения."""
 
 from __future__ import annotations
 
@@ -44,38 +39,15 @@ from app.services.feed import (
 )
 from app.utils.settings import Settings
 
-# Схема оркестратора: message_feed + message_feed_groups.
-MESSAGE_FEED_DDL = """
-CREATE TABLE IF NOT EXISTS message_feed(
-    chat_id INTEGER, message_id INTEGER, org_id INTEGER, chat_title TEXT,
-    user_id INTEGER, username TEXT, created_at INTEGER, text TEXT,
-    reply_to_message_id INTEGER, reply_to_user_id INTEGER, reply_to_username TEXT,
-    message_url TEXT, media BLOB, media_type TEXT,
-    PRIMARY KEY(chat_id, message_id)
-)
-"""
-MESSAGE_FEED_GROUPS_DDL = """
-CREATE TABLE IF NOT EXISTS message_feed_groups(
-    chat_id INTEGER PRIMARY KEY REFERENCES chats(chat_id) ON DELETE CASCADE
-)
-"""
-
 FAKE_TOKEN = "123456789:" + "A" * 35
 CHAT_ID = -1001234567890
 OWNER_ID = 500
 NOW = 1_700_000_000
 
 
-async def create_feed_tables(conn: aiosqlite.Connection) -> None:
-    await conn.execute(MESSAGE_FEED_DDL)
-    await conn.execute(MESSAGE_FEED_GROUPS_DDL)
-    await conn.commit()
-
-
 @pytest_asyncio.fixture
 async def feed_db(db: aiosqlite.Connection) -> aiosqlite.Connection:
-    """БД с миграциями бота и таблицами ленты, которые создаёт оркестратор."""
-    await create_feed_tables(db)
+    """БД с настоящими миграциями, включая таблицы ленты."""
     return db
 
 
@@ -368,7 +340,10 @@ async def test_repeated_message_is_stored_once(feed_db: aiosqlite.Connection) ->
 
 async def test_missing_tables_do_not_raise(db: aiosqlite.Connection) -> None:
     """Нет таблиц ленты — захват молчит, обработка апдейта идёт дальше."""
-    await bind_chat(db)  # таблиц message_feed в этой БД нет
+    await bind_chat(db)
+    await db.execute("DROP TABLE message_feed")
+    await db.execute("DROP TABLE message_feed_groups")
+    await db.commit()
     service = FeedCaptureService(db)
     assert await service.capture(make_message()) is False
     assert await service.mark_group(CHAT_ID) is False
@@ -382,16 +357,8 @@ async def test_old_schema_without_reply_author_columns_does_not_raise(
 ) -> None:
     """Миграция ещё не применена: колонок автора ответа нет — молчим, не падаем."""
     await bind_chat(db)
-    await db.execute(
-        "CREATE TABLE message_feed(chat_id INTEGER, message_id INTEGER, org_id INTEGER, "
-        "chat_title TEXT, user_id INTEGER, username TEXT, created_at INTEGER, text TEXT, "
-        "reply_to_message_id INTEGER, message_url TEXT, media BLOB, media_type TEXT, "
-        "PRIMARY KEY(chat_id, message_id))"
-    )
-    await db.execute(
-        "CREATE TABLE message_feed_groups(chat_id INTEGER PRIMARY KEY "
-        "REFERENCES chats(chat_id) ON DELETE CASCADE)"
-    )
+    await db.execute("ALTER TABLE message_feed DROP COLUMN reply_to_user_id")
+    await db.execute("ALTER TABLE message_feed DROP COLUMN reply_to_username")
     await db.commit()
 
     service = FeedCaptureService(db)

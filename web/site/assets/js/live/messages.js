@@ -25,6 +25,7 @@
   var POLL_MS = 15000; // автообновление ленты
   var MAX_POLL_MS = 60000; // потолок паузы после ошибок
   var CHATS_TTL_MS = 60000; // как часто перечитывать список чатов
+  var RETENTION_SECONDS = 12 * 60 * 60;
   var URL_PATTERN = /(https?:\/\/[^\s<>"']+)/gi;
   var URL_TAIL = ",.;:!?»\"'…";
   var URL_BRACKETS = { ")": "(", "]": "[", "}": "{" };
@@ -156,10 +157,15 @@
   function messageNode(item) {
     var row = el("article", "feed-message");
     row.setAttribute("data-message-id", String(item.message_id));
+    row.dataset.createdAt = String(item.created_at);
+    row.dataset.mediaUrl = item.media_url || "";
 
     var head = el("div", "feed-message-head");
     var author = senderLabel(item.username, item.user_id) || "отправитель неизвестен";
     head.appendChild(el("span", "feed-author", author));
+    if (item.username && item.user_id) {
+      head.appendChild(el("span", "feed-id", "ID " + item.user_id));
+    }
     head.appendChild(el("span", "feed-time", fmt.dateTime(item.created_at)));
     head.appendChild(el("span", "feed-id", "#" + item.message_id));
     if (positiveInt(item.reply_to_message_id)) {
@@ -174,19 +180,20 @@
     if (item.media_url) {
       var src = mediaUrl(item.media_url);
       if (src) {
+        var attachment = el("a", "feed-link", "Открыть вложение");
+        attachment.href = src;
+        attachment.target = "_blank";
+        attachment.rel = "noopener noreferrer";
         var image = el("img", "feed-media");
-        image.src = src;
         image.alt = "Медиа из сообщения #" + item.message_id;
         image.loading = "lazy";
         image.decoding = "async";
         image.setAttribute("referrerpolicy", "same-origin");
         image.addEventListener("error", function () {
-          if (!image.parentNode) return;
-          image.parentNode.replaceChild(
-            el("div", "feed-media-note", "Медиа недоступно: сервер не отдал файл"),
-            image
-          );
+          image.remove();
         });
+        image.src = src;
+        row.appendChild(attachment);
         row.appendChild(image);
       } else {
         row.appendChild(el("div", "feed-media-note", "Медиа по внешней ссылке не показывается"));
@@ -372,6 +379,17 @@
       moreButton.hidden = nextBefore === null || renderedCount === 0;
     }
 
+    function pruneExpired() {
+      var cutoff = Math.floor(Date.now() / 1000) - RETENTION_SECONDS;
+      Object.keys(rendered).forEach(function (key) {
+        var node = rendered[key];
+        if (Number(node.dataset.createdAt) > cutoff) return;
+        node.remove();
+        delete rendered[key];
+        renderedCount -= 1;
+      });
+    }
+
     function clearFeed(title, text) {
       listSlot.textContent = "";
       rendered = Object.create(null);
@@ -397,7 +415,14 @@
       items.forEach(function (item) {
         if (!item || !positiveInt(item.message_id)) return;
         var key = String(item.message_id);
-        if (rendered[key]) return;
+        if (rendered[key]) {
+          if (rendered[key].dataset.mediaUrl !== (item.media_url || "")) {
+            var updated = messageNode(item);
+            rendered[key].replaceWith(updated);
+            rendered[key] = updated;
+          }
+          return;
+        }
         var node = messageNode(item);
         rendered[key] = node;
         fragment.appendChild(node);
@@ -528,9 +553,10 @@
           var items = Array.isArray(data && data.items) ? data.items : [];
           if (first) clearFeed();
           prepend(items);
+          pruneExpired();
           var next = data && data.next_before;
           if (!deeper) nextBefore = positiveInt(next) ? next : null;
-          if (!items.length && !renderedCount) {
+          if (!renderedCount) {
             clearFeed("Сообщений нет", "Бот ещё не видел сообщений в этом чате.");
           }
           lastLoadedAt = Math.floor(Date.now() / 1000);
@@ -542,6 +568,13 @@
         function (error) {
           if (signal.aborted || token !== feedEpoch) return;
           pollDelay = Math.min(pollDelay * 2, MAX_POLL_MS);
+          pruneExpired();
+          if (error && (error.status === 401 || error.status === 403 || error.status === 404)) {
+            nextBefore = null;
+            deeper = false;
+            setRefreshed(null);
+            clearFeed();
+          }
           if (renderedCount) {
             // Обновление не прошло: показываем время последних данных, а не «сейчас».
             setStatus(

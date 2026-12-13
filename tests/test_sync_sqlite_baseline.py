@@ -33,9 +33,11 @@ from aiogram.types import Chat, Message, Update, User  # noqa: E402
 from app.bot import create_dispatcher  # noqa: E402
 from app.db.database import connect, init_db  # noqa: E402
 from app.db.repositories import Repositories  # noqa: E402
+from app.services import portal  # noqa: E402
 from app.services.actions import ActionKind, ModerationAction  # noqa: E402
 from app.utils.settings import Settings  # noqa: E402
 from web.app import create_app  # noqa: E402
+from web.security import SESSION_COOKIE  # noqa: E402
 
 CHAT_ID = -1007777777777
 USER_ID = 4242
@@ -135,5 +137,46 @@ async def test_bot_event_is_visible_to_site_api(tmp_path, isolated_env) -> None:
         assert dashboard["kpis"]["events_total"] == 1
         assert dashboard["kpis"]["chats_enabled"] == 1
         assert dashboard["verdicts"]["review"] == 1
+    finally:
+        await conn.close()
+
+
+async def test_bot_group_message_is_visible_to_owner_in_message_feed(tmp_path, isolated_env):
+    path = tmp_path / "feed-baseline.db"
+    conn = await connect(path)
+    try:
+        await init_db(conn)
+        org = await portal.create_org(conn, USER_ID)
+        await Repositories.from_connection(conn).chats.get_or_create(CHAT_ID, title="Тестовый чат")
+        await portal.link_chat(conn, CHAT_ID, USER_ID)
+        token = await portal.create_session(conn, USER_ID, active_org_id=org["id"])
+        recorder = RecordingExecutor()
+        dispatcher = create_dispatcher(
+            conn, Settings(bot_token=FAKE_TOKEN, allowed_chat_ids=()), executor=recorder
+        )
+        bot = Bot(token=FAKE_TOKEN)
+        try:
+            update = _make_update("Обычное сообщение")
+            await dispatcher.feed_update(bot, update)
+            await dispatcher.feed_update(bot, update)
+            await dispatcher.feed_update(bot, _make_update(REVIEW_TEXT, message_id=11))
+        finally:
+            await bot.session.close()
+
+        transport = httpx.ASGITransport(app=create_app(path, backend="sqlite", serve_site=False))
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            client.cookies.set(SESSION_COOKIE, token)
+            base = "/api/message-feed/chats"
+            assert (await client.get(base)).raise_for_status().json()["items"] == [
+                {"chat_id": str(CHAT_ID), "title": "Тестовый чат"}
+            ]
+            rows = (await client.get(f"{base}/{CHAT_ID}/messages")).raise_for_status().json()
+            flagged, row = rows["items"]
+            assert flagged["text"] == REVIEW_TEXT
+            assert [action.kind for action in recorder.actions] == [ActionKind.NOTIFY_ADMINS]
+            assert row["text"] == "Обычное сообщение"
+            assert row["username"] == "tester"
+            assert row["user_id"] == str(USER_ID)
+            assert row["message_url"] == "https://t.me/c/7777777777/10"
     finally:
         await conn.close()
