@@ -1,0 +1,755 @@
+"""Лента демо-сайта: захват сообщений групп, медиа, срок хранения.
+
+DDL ниже — копия схемы, которую создаёт оркестратор (владелец таблиц), а не
+этот модуль: бот таблицы не создаёт и не мигрирует. Тесты создают их руками,
+чтобы проверить поведение поверх готовой схемы.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import aiosqlite
+import pytest
+import pytest_asyncio
+from aiogram import Bot
+from aiogram.enums import ChatMemberStatus
+from aiogram.types import (
+    Chat,
+    ChatMemberUpdated,
+    Document,
+    Message,
+    PhotoSize,
+    Update,
+    User,
+)
+
+from app.bot import create_dispatcher
+from app.db.repositories import Repositories
+from app.handlers.membership import on_bot_membership
+from app.middlewares.feed_capture import FeedCaptureMiddleware
+from app.services.feed import (
+    FALLBACK_MIME,
+    MAX_MEDIA_BYTES,
+    RETENTION_SECONDS,
+    FeedCaptureService,
+    mark_feed_group,
+    media_of,
+    message_url,
+    purge_feed,
+    safe_mime_type,
+)
+from app.utils.settings import Settings
+
+# Схема оркестратора: message_feed + message_feed_groups.
+MESSAGE_FEED_DDL = """
+CREATE TABLE IF NOT EXISTS message_feed(
+    chat_id INTEGER, message_id INTEGER, org_id INTEGER, chat_title TEXT,
+    user_id INTEGER, username TEXT, created_at INTEGER, text TEXT,
+    reply_to_message_id INTEGER, reply_to_user_id INTEGER, reply_to_username TEXT,
+    message_url TEXT, media BLOB, media_type TEXT,
+    PRIMARY KEY(chat_id, message_id)
+)
+"""
+MESSAGE_FEED_GROUPS_DDL = """
+CREATE TABLE IF NOT EXISTS message_feed_groups(
+    chat_id INTEGER PRIMARY KEY REFERENCES chats(chat_id) ON DELETE CASCADE
+)
+"""
+
+FAKE_TOKEN = "123456789:" + "A" * 35
+CHAT_ID = -1001234567890
+OWNER_ID = 500
+NOW = 1_700_000_000
+
+
+async def create_feed_tables(conn: aiosqlite.Connection) -> None:
+    await conn.execute(MESSAGE_FEED_DDL)
+    await conn.execute(MESSAGE_FEED_GROUPS_DDL)
+    await conn.commit()
+
+
+@pytest_asyncio.fixture
+async def feed_db(db: aiosqlite.Connection) -> aiosqlite.Connection:
+    """БД с миграциями бота и таблицами ленты, которые создаёт оркестратор."""
+    await create_feed_tables(db)
+    return db
+
+
+async def bind_chat(
+    conn: aiosqlite.Connection,
+    *,
+    chat_id: int = CHAT_ID,
+    org: bool = True,
+    org_exists: bool = True,
+) -> int | None:
+    """Создать чат и (опционально) привязать его к действующей организации."""
+    repos = Repositories.from_connection(conn)
+    await repos.chats.get_or_create(chat_id, title="Чат", now=NOW)
+    if not org:
+        return None
+    cursor = await conn.execute(
+        "INSERT INTO portal_orgs(owner_telegram_id, name, created_at) VALUES (?, ?, ?)",
+        (OWNER_ID, "Организация", NOW),
+    )
+    org_id = int(cursor.lastrowid or 0)
+    await cursor.close()
+    if not org_exists:
+        await conn.execute("DELETE FROM portal_orgs WHERE id = ?", (org_id,))
+    await conn.execute("UPDATE chats SET org_id = ? WHERE chat_id = ?", (org_id, chat_id))
+    await conn.commit()
+    return org_id
+
+
+def human(user_id: int = 7, username: str | None = "alice") -> User:
+    return User(id=user_id, is_bot=False, first_name="Alice", username=username)
+
+
+_UNSET = object()
+
+
+def make_message(
+    *,
+    chat_id: int = CHAT_ID,
+    chat_type: str = "supergroup",
+    message_id: int = 1,
+    user: User | None | object = _UNSET,
+    sender_chat: Chat | None = None,
+    text: str | None = "привет",
+    caption: str | None = None,
+    username: str | None = None,
+    photo: list[PhotoSize] | None = None,
+    document: Document | None = None,
+    reply_to: Message | None = None,
+    date: datetime | None = None,
+) -> Message:
+    author = human() if user is _UNSET else user
+    return Message(
+        message_id=message_id,
+        date=date or datetime.fromtimestamp(NOW, UTC),
+        chat=Chat(id=chat_id, type=chat_type, title="Чат", username=username),
+        from_user=author,  # type: ignore[arg-type]
+        sender_chat=sender_chat,
+        text=text,
+        caption=caption,
+        photo=photo,
+        document=document,
+        reply_to_message=reply_to,
+    )
+
+
+async def fetch_rows(conn: aiosqlite.Connection) -> list[aiosqlite.Row]:
+    async with conn.execute("SELECT * FROM message_feed ORDER BY message_id") as cur:
+        return list(await cur.fetchall())
+
+
+class FakeBot:
+    """Bot.download на фейке: полезная нагрузка, задержка и сбой по команде."""
+
+    def __init__(
+        self,
+        payload: bytes = b"\xff\xd8jpeg-bytes",
+        *,
+        gate: asyncio.Event | None = None,
+        fail: bool = False,
+    ) -> None:
+        self.payload = payload
+        self.gate = gate
+        self.fail = fail
+        self.downloads: list[str] = []
+
+    async def download(
+        self,
+        file: object,
+        destination: object = None,
+        timeout: int = 30,
+        chunk_size: int = 65536,
+        seek: bool = True,
+    ) -> object:
+        file_id = file if isinstance(file, str) else getattr(file, "file_id", None)
+        self.downloads.append(str(file_id))
+        if self.fail:
+            raise RuntimeError("сеть недоступна")
+        if self.gate is not None:
+            await self.gate.wait()
+        destination.write(self.payload)  # type: ignore[union-attr]
+        destination.flush()  # type: ignore[union-attr]
+        if seek:
+            destination.seek(0)  # type: ignore[union-attr]
+        return destination
+
+
+# --- чистые помощники --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("image/jpeg", "image/jpeg"),
+        ("IMAGE/JPEG; charset=binary", "image/jpeg"),
+        ("application/pdf", "application/pdf"),
+        ("text/html", FALLBACK_MIME),
+        ("image/svg+xml", FALLBACK_MIME),
+        (None, FALLBACK_MIME),
+        ("", FALLBACK_MIME),
+    ],
+)
+def test_safe_mime_type_allowlist(raw: str | None, expected: str) -> None:
+    assert safe_mime_type(raw) == expected
+
+
+def test_message_url_for_private_supergroup_and_public_chat() -> None:
+    private = Chat(id=-1001234567890, type="supergroup", title="Чат")
+    assert message_url(private, 42) == "https://t.me/c/1234567890/42"
+    public = Chat(id=-1001234567890, type="supergroup", title="Чат", username="demo_chat")
+    assert message_url(public, 42) == "https://t.me/demo_chat/42"
+    basic_group = Chat(id=-777, type="group", title="Группа")
+    assert message_url(basic_group, 42) is None
+
+
+def test_media_of_prefers_largest_photo_and_maps_safe_types() -> None:
+    small = PhotoSize(file_id="p1", file_unique_id="u1", width=10, height=10, file_size=100)
+    big = PhotoSize(file_id="p2", file_unique_id="u2", width=90, height=90, file_size=900)
+    message = make_message(photo=[small, big], text=None)
+    media = media_of(message)
+    assert media is not None
+    assert (media.file_id, media.mime_type, media.size) == ("p2", "image/jpeg", 900)
+
+    doc = Document(file_id="d1", file_unique_id="ud1", file_size=1234, mime_type="text/html")
+    document_media = media_of(make_message(photo=None, document=doc, text=None))
+    assert document_media is not None and document_media.mime_type == FALLBACK_MIME
+
+
+def test_message_without_media_is_not_a_media_ref() -> None:
+    assert media_of(make_message()) is None
+
+
+# --- захват метаданных -------------------------------------------------------
+
+
+async def test_capture_stores_metadata_and_marks_group(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    org_id = await bind_chat(feed_db)
+    reply = make_message(message_id=5, text="исходное")
+    message = make_message(message_id=6, text="ответ", reply_to=reply)
+    service = FeedCaptureService(feed_db, clock=lambda: NOW + 5)
+
+    assert await service.capture(message) is True
+
+    rows = await fetch_rows(feed_db)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["chat_id"] == CHAT_ID
+    assert row["message_id"] == 6
+    assert row["org_id"] == org_id  # организация из chats, не из сообщения
+    assert row["chat_title"] == "Чат"
+    assert (row["user_id"], row["username"]) == (7, "alice")
+    assert row["text"] == "ответ"
+    assert row["reply_to_message_id"] == 5
+    assert (row["reply_to_user_id"], row["reply_to_username"]) == (7, "alice")
+    assert row["message_url"] == "https://t.me/c/1234567890/6"
+    assert (row["media"], row["media_type"]) == (None, None)
+
+    async with feed_db.execute("SELECT chat_id FROM message_feed_groups") as cur:
+        marked = [int(item[0]) for item in await cur.fetchall()]
+    assert marked == [CHAT_ID]
+
+
+async def test_capture_uses_caption_when_text_is_empty(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    assert await service.capture(make_message(text=None, caption="подпись")) is True
+    rows = await fetch_rows(feed_db)
+    assert rows[0]["text"] == "подпись"
+
+
+async def test_reply_author_is_stored_from_reply_message(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    """Автор цитируемого сообщения берётся из reply, а не из текущего автора."""
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    quoted = make_message(message_id=2, user=human(8, "bob"), text="цитата")
+    answer = make_message(message_id=3, reply_to=quoted, text="ответ")
+
+    assert await service.capture(answer) is True
+
+    row = (await fetch_rows(feed_db))[0]
+    assert row["reply_to_message_id"] == 2
+    assert (row["reply_to_user_id"], row["reply_to_username"]) == (8, "bob")
+    assert (row["user_id"], row["username"]) == (7, "alice")  # автор ответа не подменён
+
+
+async def test_anonymous_reply_author_is_not_a_person(feed_db: aiosqlite.Connection) -> None:
+    """Анонимный админ (``sender_chat``) не выдаётся за реального человека."""
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    chat = Chat(id=CHAT_ID, type="supergroup", title="Чат", username="demo_chat")
+    anonymous = make_message(message_id=2, sender_chat=chat, text="от админа")
+    answer = make_message(message_id=3, reply_to=anonymous, text="ответ")
+
+    assert await service.capture(answer) is True
+
+    row = (await fetch_rows(feed_db))[0]
+    assert row["reply_to_message_id"] == 2  # id цитируемого сообщения остаётся
+    assert (row["reply_to_user_id"], row["reply_to_username"]) == (None, None)
+
+
+async def test_anonymous_message_author_is_not_a_person(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    chat = Chat(id=CHAT_ID, type="supergroup", title="Чат")
+    message = make_message(sender_chat=chat, text="пост канала")
+
+    assert await service.capture(message) is True
+
+    row = (await fetch_rows(feed_db))[0]
+    assert (row["user_id"], row["username"]) == (None, None)
+
+
+async def test_reply_without_author_keeps_ids_only(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    quoted = make_message(message_id=2, user=None, text="удалённый автор")
+    assert await service.capture(make_message(message_id=3, reply_to=quoted)) is True
+    row = (await fetch_rows(feed_db))[0]
+    assert row["reply_to_message_id"] == 2
+    assert (row["reply_to_user_id"], row["reply_to_username"]) == (None, None)
+
+
+async def test_capture_skips_chat_without_active_org(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db, org=False)
+    service = FeedCaptureService(feed_db)
+    assert await service.capture(make_message()) is False
+    assert await fetch_rows(feed_db) == []
+
+    async with feed_db.execute("SELECT COUNT(*) FROM message_feed_groups") as cur:
+        assert (await cur.fetchone())[0] == 0
+
+
+async def test_capture_skips_deleted_org(feed_db: aiosqlite.Connection) -> None:
+    """Действующая организация — та, чья строка в portal_orgs ещё существует."""
+    await bind_chat(feed_db, org=True, org_exists=False)
+    service = FeedCaptureService(feed_db)
+    assert await service.capture(make_message()) is False
+    assert await fetch_rows(feed_db) == []
+
+
+async def test_capture_ignores_unknown_chat(feed_db: aiosqlite.Connection) -> None:
+    """Чат без строки в chats не создаётся: захват не пишет чужие таблицы."""
+    service = FeedCaptureService(feed_db)
+    assert await service.capture(make_message()) is False
+    async with feed_db.execute("SELECT COUNT(*) FROM chats") as cur:
+        assert (await cur.fetchone())[0] == 0
+
+
+@pytest.mark.parametrize("chat_type", ["private", "channel"])
+async def test_capture_skips_non_group_chats(feed_db: aiosqlite.Connection, chat_type: str) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    assert await service.capture(make_message(chat_type=chat_type)) is False
+    assert await fetch_rows(feed_db) == []
+
+
+async def test_repeated_message_is_stored_once(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    assert await service.capture(make_message(text="первое")) is True
+    assert await service.capture(make_message(text="дубль")) is False
+    rows = await fetch_rows(feed_db)
+    assert len(rows) == 1 and rows[0]["text"] == "первое"
+
+
+async def test_missing_tables_do_not_raise(db: aiosqlite.Connection) -> None:
+    """Нет таблиц ленты — захват молчит, обработка апдейта идёт дальше."""
+    await bind_chat(db)  # таблиц message_feed в этой БД нет
+    service = FeedCaptureService(db)
+    assert await service.capture(make_message()) is False
+    assert await service.mark_group(CHAT_ID) is False
+    assert await service.purge(now=NOW) == 0
+    assert await mark_feed_group(db, CHAT_ID) is False
+    assert await purge_feed(db, now=NOW) == 0
+
+
+async def test_old_schema_without_reply_author_columns_does_not_raise(
+    db: aiosqlite.Connection,
+) -> None:
+    """Миграция ещё не применена: колонок автора ответа нет — молчим, не падаем."""
+    await bind_chat(db)
+    await db.execute(
+        "CREATE TABLE message_feed(chat_id INTEGER, message_id INTEGER, org_id INTEGER, "
+        "chat_title TEXT, user_id INTEGER, username TEXT, created_at INTEGER, text TEXT, "
+        "reply_to_message_id INTEGER, message_url TEXT, media BLOB, media_type TEXT, "
+        "PRIMARY KEY(chat_id, message_id))"
+    )
+    await db.execute(
+        "CREATE TABLE message_feed_groups(chat_id INTEGER PRIMARY KEY "
+        "REFERENCES chats(chat_id) ON DELETE CASCADE)"
+    )
+    await db.commit()
+
+    service = FeedCaptureService(db)
+    assert await service.capture(make_message(text="старая схема")) is False
+    assert await service.purge(now=NOW) == 0
+
+
+# --- медиа ------------------------------------------------------------------
+
+
+async def test_media_bytes_are_stored_with_photo_mime(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    await bind_chat(feed_db)
+    bot = FakeBot(payload=b"\xff\xd8real-jpeg")
+    service = FeedCaptureService(feed_db, bot=bot)
+    photo = [PhotoSize(file_id="ph", file_unique_id="u", width=90, height=90, file_size=6)]
+
+    assert await service.capture(make_message(photo=photo, text=None)) is True
+    await service.wait_idle()
+
+    rows = await fetch_rows(feed_db)
+    assert bytes(rows[0]["media"]) == b"\xff\xd8real-jpeg"
+    assert rows[0]["media_type"] == "image/jpeg"
+    assert bot.downloads == ["ph"]
+
+
+async def test_oversized_declared_size_is_not_downloaded(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    await bind_chat(feed_db)
+    bot = FakeBot()
+    service = FeedCaptureService(feed_db, bot=bot, max_media_bytes=1024)
+    doc = Document(file_id="big", file_unique_id="u", file_size=2048, mime_type="application/pdf")
+
+    assert await service.capture(make_message(document=doc, text=None)) is True
+    await service.wait_idle()
+
+    rows = await fetch_rows(feed_db)
+    assert rows[0]["media"] is None and bot.downloads == []
+
+
+async def test_stream_over_limit_is_dropped_even_with_small_declared_size(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    """Заявленный размер может соврать — предел держит приёмник байтов."""
+    await bind_chat(feed_db)
+    bot = FakeBot(payload=b"x" * 64)
+    service = FeedCaptureService(feed_db, bot=bot, max_media_bytes=16)
+    doc = Document(file_id="small", file_unique_id="u", file_size=1, mime_type="application/pdf")
+
+    assert await service.capture(make_message(document=doc, text=None)) is True
+    await service.wait_idle()
+
+    rows = await fetch_rows(feed_db)
+    assert rows[0]["media"] is None
+    assert bot.downloads == ["small"]
+
+
+async def test_download_failure_keeps_metadata_without_media(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db, bot=FakeBot(fail=True))
+    doc = Document(file_id="d", file_unique_id="u", file_size=10, mime_type="application/pdf")
+
+    assert await service.capture(make_message(document=doc, text=None)) is True
+    await service.wait_idle()
+
+    rows = await fetch_rows(feed_db)
+    assert len(rows) == 1 and rows[0]["media"] is None
+
+
+async def test_unknown_mime_is_stored_as_octet_stream(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db, bot=FakeBot(payload=b"<html>"))
+    doc = Document(file_id="d", file_unique_id="u", file_size=6, mime_type="text/html")
+
+    assert await service.capture(make_message(document=doc, text=None)) is True
+    await service.wait_idle()
+
+    rows = await fetch_rows(feed_db)
+    assert rows[0]["media_type"] == FALLBACK_MIME
+
+
+async def test_media_is_not_attached_after_org_transfer(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    """org_id фиксируется до сети; байты не достаются новой организации."""
+    org_id = await bind_chat(feed_db)
+    cursor = await feed_db.execute(
+        "INSERT INTO portal_orgs(owner_telegram_id, name, created_at) VALUES (?, ?, ?)",
+        (OWNER_ID + 1, "Другая", NOW),
+    )
+    other_org = int(cursor.lastrowid or 0)
+    await cursor.close()
+    await feed_db.commit()
+
+    gate = asyncio.Event()
+    service = FeedCaptureService(feed_db, bot=FakeBot(payload=b"secret", gate=gate))
+    photo = [PhotoSize(file_id="ph", file_unique_id="u", width=9, height=9, file_size=6)]
+    assert await service.capture(make_message(photo=photo, text=None)) is True
+
+    # Пока идёт загрузка, чат переехал в другую организацию.
+    await feed_db.execute("UPDATE chats SET org_id = ? WHERE chat_id = ?", (other_org, CHAT_ID))
+    await feed_db.commit()
+    gate.set()
+    await service.wait_idle()
+
+    rows = await fetch_rows(feed_db)
+    assert rows[0]["org_id"] == org_id  # организация записи не переатрибутирована
+    assert rows[0]["media"] is None  # байты не вложены чужой организации
+
+
+async def test_capture_does_not_wait_for_download(feed_db: aiosqlite.Connection) -> None:
+    """Метаданные пишутся сразу, сеть догоняет в фоне."""
+    await bind_chat(feed_db)
+    gate = asyncio.Event()
+    service = FeedCaptureService(feed_db, bot=FakeBot(payload=b"payload", gate=gate))
+    photo = [PhotoSize(file_id="ph", file_unique_id="u", width=9, height=9, file_size=7)]
+
+    assert await asyncio.wait_for(service.capture(make_message(photo=photo)), timeout=1) is True
+    rows = await fetch_rows(feed_db)
+    assert rows[0]["media"] is None  # загрузка ещё висит на gate
+
+    gate.set()
+    await asyncio.wait_for(service.wait_idle(), timeout=1)
+    rows = await fetch_rows(feed_db)
+    assert bytes(rows[0]["media"]) == b"payload"
+
+
+async def test_close_cancels_pending_downloads(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    gate = asyncio.Event()
+    service = FeedCaptureService(feed_db, bot=FakeBot(payload=b"payload", gate=gate))
+    photo = [PhotoSize(file_id="ph", file_unique_id="u", width=9, height=9, file_size=7)]
+    assert await service.capture(make_message(photo=photo)) is True
+
+    await service.close()
+    rows = await fetch_rows(feed_db)
+    assert rows[0]["media"] is None
+    assert service._pending == set()
+
+
+# --- срок хранения ----------------------------------------------------------
+
+
+async def test_purge_removes_rows_older_than_12_hours(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    for message_id in (1, 2):
+        assert await service.capture(make_message(message_id=message_id)) is True
+
+    # Первая строка старше срока, вторая — свежая.
+    await feed_db.execute(
+        "UPDATE message_feed SET created_at = ? WHERE message_id = 1",
+        (NOW - RETENTION_SECONDS - 1,),
+    )
+    await feed_db.commit()
+
+    assert await purge_feed(feed_db, now=NOW) == 1
+    rows = await fetch_rows(feed_db)
+    assert [row["message_id"] for row in rows] == [2]
+
+
+async def test_purge_keeps_rows_inside_window(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    assert await service.capture(make_message()) is True
+    await feed_db.execute("UPDATE message_feed SET created_at = ?", (NOW - RETENTION_SECONDS + 1,))
+    await feed_db.commit()
+    assert await service.purge(now=NOW) == 0
+
+
+# --- отметка группы ---------------------------------------------------------
+
+
+async def test_mark_group_for_chat_with_org(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    assert await mark_feed_group(feed_db, CHAT_ID) is True
+    assert await mark_feed_group(feed_db, CHAT_ID) is True  # повтор идемпотентен
+
+
+async def test_mark_group_requires_existing_chat(feed_db: aiosqlite.Connection) -> None:
+    assert await mark_feed_group(feed_db, CHAT_ID) is False
+
+
+def member(status: ChatMemberStatus, user: User) -> object:
+    return SimpleNamespace(status=status, user=user)
+
+
+def member_update(chat_type: str = "supergroup") -> ChatMemberUpdated:
+    """Событие «бота добавили»: обработчику нужны только чат, автор и статусы."""
+    bot_user = User(id=999, is_bot=True, first_name="Bot")
+    return SimpleNamespace(  # type: ignore[return-value]
+        chat=Chat(id=CHAT_ID, type=chat_type, title="Чат"),
+        from_user=human(OWNER_ID),
+        date=datetime.fromtimestamp(NOW, UTC),
+        old_chat_member=member(ChatMemberStatus.LEFT, bot_user),
+        new_chat_member=member(ChatMemberStatus.MEMBER, bot_user),
+    )
+
+
+class SilentBot:
+    id = 999
+
+    async def send_message(self, chat_id: int, text: str) -> None:
+        return None
+
+
+async def test_empty_group_is_marked_after_membership_join(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    """Бот добавлен в пустую группу — тип чата доказан без сообщений."""
+    from app.db.sqlite_store import SqlitePortalStore
+
+    cursor = await feed_db.execute(
+        "INSERT INTO portal_orgs(owner_telegram_id, name, created_at) VALUES (?, ?, ?)",
+        (OWNER_ID, "Организация", NOW),
+    )
+    await cursor.close()
+    await feed_db.commit()
+
+    await on_bot_membership(  # type: ignore[arg-type]
+        member_update(),
+        SilentBot(),
+        Repositories.from_connection(feed_db),
+        SqlitePortalStore(feed_db),
+    )
+
+    async with feed_db.execute("SELECT chat_id FROM message_feed_groups") as cur:
+        assert [int(row[0]) for row in await cur.fetchall()] == [CHAT_ID]
+    await feed_db.execute("DELETE FROM chats WHERE chat_id = ?", (CHAT_ID,))
+    await feed_db.commit()
+    async with feed_db.execute("SELECT COUNT(*) FROM message_feed_groups") as cur:
+        assert (await cur.fetchone())[0] == 0  # отметки уходят вместе с чатом
+
+
+async def test_membership_without_sqlite_conn_does_not_touch_marker(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    """PG-порт не получает SQLite-записи: у него нет ``conn``."""
+
+    class FakeLinker:
+        async def link_chat(self, chat_id: int, added_by: int, *, now: int | None = None) -> None:
+            return None
+
+    await on_bot_membership(  # type: ignore[arg-type]
+        member_update(), SilentBot(), Repositories.from_connection(feed_db), FakeLinker()
+    )
+    async with feed_db.execute("SELECT COUNT(*) FROM message_feed_groups") as cur:
+        assert (await cur.fetchone())[0] == 0
+
+
+# --- middleware и сборка ----------------------------------------------------
+
+
+class Handler:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def __call__(self, event: object, data: dict) -> str:
+        self.calls += 1
+        return "handled"
+
+
+def settings_with_chats(*chat_ids: int) -> Settings:
+    return Settings(bot_token=FAKE_TOKEN, allowed_chat_ids=tuple(chat_ids))
+
+
+async def test_middleware_passes_message_through_and_captures(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    await bind_chat(feed_db)
+    handler = Handler()
+    middleware = FeedCaptureMiddleware(FeedCaptureService(feed_db))
+    data = {"app_settings": settings_with_chats()}
+
+    result = await middleware(handler, make_message(), data)
+
+    assert result == "handled" and handler.calls == 1
+    assert len(await fetch_rows(feed_db)) == 1
+
+
+@pytest.mark.parametrize("allowed", [(CHAT_ID,), ()])
+async def test_middleware_respects_allowlist(
+    feed_db: aiosqlite.Connection, allowed: tuple[int, ...]
+) -> None:
+    await bind_chat(feed_db)
+    handler = Handler()
+    middleware = FeedCaptureMiddleware(FeedCaptureService(feed_db))
+    await middleware(handler, make_message(), {"app_settings": settings_with_chats(*allowed)})
+    assert len(await fetch_rows(feed_db)) == 1
+
+
+async def test_middleware_skips_chat_outside_allowlist(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    handler = Handler()
+    middleware = FeedCaptureMiddleware(FeedCaptureService(feed_db))
+    data = {"app_settings": settings_with_chats(-1009999999999)}
+
+    assert await middleware(handler, make_message(), data) == "handled"
+    assert await fetch_rows(feed_db) == []
+
+
+async def test_middleware_survives_db_error(feed_db: aiosqlite.Connection) -> None:
+    """Сбой БД в ленте не ломает модерацию."""
+    await bind_chat(feed_db)
+
+    class Broken:
+        async def capture(self, message: object) -> bool:
+            raise sqlite3.OperationalError("database is locked")
+
+    handler = Handler()
+    middleware = FeedCaptureMiddleware(Broken())  # type: ignore[arg-type]
+    assert await middleware(handler, make_message(), {}) == "handled"
+    assert handler.calls == 1
+
+
+async def test_dispatcher_captures_before_handlers(feed_db: aiosqlite.Connection) -> None:
+    """Сборка приложения подключает ленту к SQLite-диспетчеру."""
+    org_id = await bind_chat(feed_db)
+    repo = Repositories.from_connection(feed_db)
+    await repo.seen_users.touch(CHAT_ID, 7, username="alice", full_name="Alice", now=NOW)
+
+    dispatcher = create_dispatcher(feed_db, settings_with_chats())
+    bot = Bot(token=FAKE_TOKEN)
+    bot._me = SimpleNamespace(username="ModBot", active_usernames=None)  # type: ignore[assignment]
+    try:
+        update = Update(update_id=1, message=make_message(text="просто текст"))
+        await dispatcher.feed_update(bot, update)
+    finally:
+        await bot.session.close()
+
+    rows = await fetch_rows(feed_db)
+    assert len(rows) == 1
+    assert rows[0]["org_id"] == org_id and rows[0]["text"] == "просто текст"
+
+
+async def test_build_app_wires_feed_service(tmp_path, monkeypatch) -> None:
+    """build_app отдаёт ленте тот же Bot: медиа есть чем скачивать."""
+    from app.bot import build_app
+
+    monkeypatch.setenv("SHIELD_STORE", "sqlite")
+    settings = Settings(
+        bot_token=FAKE_TOKEN, allowed_chat_ids=(), database_path=tmp_path / "app.db"
+    )
+    app = await build_app(settings)
+    try:
+        assert app.feed is not None
+        assert app.feed.bot is app.bot
+        assert app.feed.conn is app.conn
+    finally:
+        await app.close()
+
+
+def test_default_limits_are_bounded() -> None:
+    assert MAX_MEDIA_BYTES == 10 * 1024 * 1024
+    assert RETENTION_SECONDS == 12 * 3600

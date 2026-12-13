@@ -1,0 +1,584 @@
+"""Лента сообщений для демо-сайта: захват новых сообщений групп в SQLite.
+
+Модуль решает три задачи и ничего больше:
+
+* :class:`FeedStore` — узкие SQL-операции над ``message_feed`` и
+  ``message_feed_groups`` (метаданные сообщения, отметка «это группа»,
+  вложение байтов медиа, чистка по сроку);
+* :class:`FeedCaptureService` — оркестрация: ``org_id`` фиксируется в метаданных
+  **до** сети, медиа скачивается в фоне с ограничением размера и
+  параллельности, байты вкладываются только если чат всё ещё в той же
+  организации;
+* :func:`mark_feed_group` / :func:`purge_feed` — точки входа для события
+  членства и фонового обслуживания.
+
+Границы ответственности:
+
+* Таблицы ``message_feed`` и ``message_feed_groups`` создаёт оркестратор
+  (владелец схемы). Модуль их не создаёт, не мигрирует и не «чинит». Нет
+  таблицы — захват просто ничего не пишет, ошибка логируется один раз:
+  модерация и команды не должны зависеть от демо-ленты.
+* Чужие данные не переатрибутируются: организация читается из ``chats``
+  атомарным ``INSERT ... SELECT``, строка ``chats`` не создаётся и
+  ``org_id`` не меняется. Чат без действующей организации (нет строки в
+  ``chats``, ``org_id IS NULL`` или организация удалена) не попадает в ленту.
+* Байты медиа хранятся в БД, чтобы сайт отдавал их только по авторизации;
+  ``media_type`` — либо безопасный MIME из allowlist, либо
+  ``application/octet-stream``.
+* Срок хранения — :data:`RETENTION_SECONDS` (12 часов); чистит
+  :func:`purge_feed` с того же таймера обслуживания, что снимает истёкшие
+  режимы (см. ``App._expire_loop``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import sqlite3
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import aiosqlite
+from aiogram.types import Message
+
+logger = logging.getLogger(__name__)
+
+#: Типы чатов, сообщения которых попадают в ленту.
+GROUP_TYPES = frozenset({"group", "supergroup"})
+
+#: Срок хранения записи ленты: дольше 12 часов не держим.
+RETENTION_SECONDS = 12 * 3600
+
+#: Предел байтов медиа: больше не качаем и не храним (10 MiB).
+MAX_MEDIA_BYTES = 10 * 1024 * 1024
+
+#: Сколько ждём загрузку одного файла; дольше — бросаем, чтобы не копить задачи.
+DOWNLOAD_TIMEOUT = 30.0
+
+#: Сколько загрузок идёт одновременно: сеть не должна мешать обработке апдейтов.
+DOWNLOAD_CONCURRENCY = 2
+
+#: MIME по умолчанию: всё, что не прошло allowlist, отдаётся как вложение.
+FALLBACK_MIME = "application/octet-stream"
+
+#: Безопасные типы: браузер не исполнит их как документ при отдаче сайтом.
+SAFE_MIME_TYPES = frozenset(
+    {
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+        "video/mp4",
+        "video/webm",
+        "audio/mpeg",
+        "audio/ogg",
+        "audio/wav",
+        "audio/x-wav",
+        "application/pdf",
+    }
+)
+
+#: Признаки того, что схема ленты ещё не готова: таблиц нет или колонок не хватает.
+SCHEMA_MISSING_MARKERS = ("no such table", "no such column")
+
+# Атомарная вставка метаданных: организация берётся из текущего состояния
+# ``chats`` в том же операторе, поэтому переатрибуция между чтением и записью
+# невозможна. Пустой результат = чат не привязан к организации или сообщение
+# уже записано.
+INSERT_METADATA_SQL = """
+INSERT OR IGNORE INTO message_feed(
+    chat_id, message_id, org_id, chat_title, user_id, username,
+    created_at, text, reply_to_message_id, reply_to_user_id, reply_to_username,
+    message_url, media, media_type
+)
+SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL
+  FROM chats c
+  JOIN portal_orgs o ON o.id = c.org_id
+ WHERE c.chat_id = ?
+RETURNING org_id
+"""
+
+# Отметка «в этом чате бывают группы» без истории сообщений. Нужна и пустым
+# группам: доказательство типа чата не должно зависеть от первого сообщения.
+MARK_GROUP_SQL = """
+INSERT OR IGNORE INTO message_feed_groups(chat_id)
+SELECT c.chat_id
+  FROM chats c
+  JOIN portal_orgs o ON o.id = c.org_id
+ WHERE c.chat_id = ?
+"""
+
+# Вложение медиа: только та же организация, что зафиксирована при вставке, и
+# только пока чат всё ещё в ней. Организация после сетевого вызова не решается.
+ATTACH_MEDIA_SQL = """
+UPDATE message_feed
+   SET media = ?, media_type = ?
+ WHERE chat_id = ? AND message_id = ? AND org_id = ?
+   AND EXISTS (
+        SELECT 1
+          FROM chats c
+          JOIN portal_orgs o ON o.id = c.org_id
+         WHERE c.chat_id = ? AND c.org_id = ?
+       )
+"""
+
+# Проверка отметки после INSERT OR IGNORE: повторная запись ничего не вставляет.
+MARKED_GROUP_SQL = """
+SELECT 1
+  FROM message_feed_groups g
+  JOIN chats c ON c.chat_id = g.chat_id
+  JOIN portal_orgs o ON o.id = c.org_id
+ WHERE g.chat_id = ?
+"""
+
+PURGE_SQL = "DELETE FROM message_feed WHERE created_at < ?"
+
+
+def chat_type_of(chat: Any) -> str:
+    """Тип чата строкой: ``ChatType`` из aiogram и обычная строка дают одно."""
+    raw = getattr(chat, "type", "")
+    return str(getattr(raw, "value", raw))
+
+
+def safe_mime_type(raw: str | None) -> str:
+    """MIME из allowlist или ``application/octet-stream``."""
+    if not raw:
+        return FALLBACK_MIME
+    base = raw.split(";", 1)[0].strip().lower()
+    return base if base in SAFE_MIME_TYPES else FALLBACK_MIME
+
+
+def message_url(chat: Any, message_id: int) -> str | None:
+    """Ссылка на сообщение, если её можно построить без запросов к Telegram."""
+    username = getattr(chat, "username", None)
+    if username:
+        return f"https://t.me/{username}/{message_id}"
+    if chat_type_of(chat) != "supergroup":
+        return None
+    # -100<internal_id> -> внутренний id супергруппы для приватных ссылок.
+    raw = str(abs(int(getattr(chat, "id", 0))))
+    internal = raw[3:] if raw.startswith("100") else ""
+    if not internal:
+        return None
+    return f"https://t.me/c/{internal}/{message_id}"
+
+
+@dataclass(frozen=True, slots=True)
+class FeedMedia:
+    """Что скачать: файл и его заявленный тип с размером."""
+
+    file_id: str
+    mime_type: str
+    size: int | None
+
+
+def media_of(message: Message) -> FeedMedia | None:
+    """Выбрать самое крупное вложение сообщения; ``None``, если медиа нет."""
+    photos = getattr(message, "photo", None)
+    if photos:
+        largest = max(photos, key=lambda item: getattr(item, "file_size", 0) or 0)
+        return FeedMedia(
+            file_id=largest.file_id,
+            mime_type="image/jpeg",
+            size=getattr(largest, "file_size", None),
+        )
+    for attr in ("document", "video", "animation", "audio", "voice", "video_note"):
+        item = getattr(message, attr, None)
+        if item is None or not getattr(item, "file_id", None):
+            continue
+        return FeedMedia(
+            file_id=item.file_id,
+            mime_type=safe_mime_type(getattr(item, "mime_type", None)),
+            size=getattr(item, "file_size", None),
+        )
+    return None
+
+
+def message_text(message: Message) -> str | None:
+    """Текст сообщения; подпись к медиа считается текстом."""
+    body = getattr(message, "text", None) or getattr(message, "caption", None)
+    return body or None
+
+
+def author_of(message: Message | None) -> tuple[int | None, str | None]:
+    """Автор сообщения: ``(user_id, username)``.
+
+    Анонимный автор — это ``sender_chat`` (анонимный админ группы или пост
+    канала), а не человек. Идентификатор канала и служебного бота не пишем:
+    на сайте он выглядел бы участником.
+    """
+    if message is None or getattr(message, "sender_chat", None) is not None:
+        return None, None
+    user = getattr(message, "from_user", None)
+    if user is None:
+        return None, None
+    return getattr(user, "id", None), getattr(user, "username", None)
+
+
+def reply_author(message: Message) -> tuple[int | None, str | None]:
+    """Автор сообщения, на которое отвечают; без ответа — ``(None, None)``."""
+    return author_of(getattr(message, "reply_to_message", None))
+
+
+def message_unix(message: Message, clock: Callable[[], float]) -> int:
+    """Время сообщения в unix-секундах; без даты — текущее время процесса."""
+    moment = getattr(message, "date", None)
+    if isinstance(moment, datetime):
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        return int(moment.timestamp())
+    return int(clock())
+
+
+class MediaTooLarge(Exception):
+    """Поток байтов превысил допустимый размер; загрузку обрываем."""
+
+
+class _BoundedBuffer(io.BytesIO):
+    """Приёмник для ``Bot.download``: обрывает запись за пределом байтов.
+
+    Заявленный Telegram ``file_size`` может быть неточным, поэтому предел
+    держит сам приёмник, а не проверка метаданных.
+    """
+
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self.limit = int(limit)
+
+    def write(self, data: Any) -> int:
+        size = len(data)
+        if self.tell() + size > self.limit:
+            raise MediaTooLarge(f"медиа больше {self.limit} байт")
+        return super().write(data)
+
+
+class FeedStore:
+    """SQL над таблицами ленты. Своих транзакций не открывает."""
+
+    def __init__(self, conn: aiosqlite.Connection) -> None:
+        self.conn = conn
+
+    async def insert_metadata(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        chat_title: str | None,
+        user_id: int | None,
+        username: str | None,
+        created_at: int,
+        text: str | None,
+        reply_to_message_id: int | None,
+        reply_to_user_id: int | None,
+        reply_to_username: str | None,
+        url: str | None,
+    ) -> int | None:
+        """Записать метаданные и отметить группу; вернуть зафиксированный ``org_id``.
+
+        ``None`` означает «в ленту не попало»: чат не привязан к действующей
+        организации, схемы ленты нет или сообщение уже записано.
+        """
+        try:
+            await self.conn.execute(MARK_GROUP_SQL, (int(chat_id),))
+            async with self.conn.execute(
+                INSERT_METADATA_SQL,
+                (
+                    int(chat_id),
+                    int(message_id),
+                    chat_title,
+                    user_id,
+                    username,
+                    int(created_at),
+                    text,
+                    reply_to_message_id,
+                    reply_to_user_id,
+                    reply_to_username,
+                    url,
+                    int(chat_id),
+                ),
+            ) as cursor:
+                row = await cursor.fetchone()
+        except BaseException:
+            await _rollback_quietly(self.conn)
+            raise
+        await self.conn.commit()
+        return int(row[0]) if row else None
+
+    async def mark_group(self, chat_id: int) -> bool:
+        """Отметить чат как группу, если он привязан к действующей организации.
+
+        Повторный вызов — не ошибка: ``True`` означает «отметка есть», а не
+        «строка вставлена сейчас».
+        """
+        cursor = await self.conn.execute(MARK_GROUP_SQL, (int(chat_id),))
+        await cursor.close()
+        async with self.conn.execute(MARKED_GROUP_SQL, (int(chat_id),)) as reader:
+            row = await reader.fetchone()
+        await self.conn.commit()
+        return bool(row)
+
+    async def attach_media(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        org_id: int,
+        blob: bytes,
+        mime_type: str,
+    ) -> bool:
+        """Вложить байты, если организация записи и чата не изменилась."""
+        cursor = await self.conn.execute(
+            ATTACH_MEDIA_SQL,
+            (
+                sqlite3.Binary(blob),
+                mime_type,
+                int(chat_id),
+                int(message_id),
+                int(org_id),
+                int(chat_id),
+                int(org_id),
+            ),
+        )
+        saved = cursor.rowcount == 1
+        await cursor.close()
+        await self.conn.commit()
+        return saved
+
+    async def purge(self, *, cutoff: int) -> int:
+        """Удалить записи старше ``cutoff``; сколько строк удалено."""
+        cursor = await self.conn.execute(PURGE_SQL, (int(cutoff),))
+        deleted = max(0, int(cursor.rowcount))
+        await cursor.close()
+        await self.conn.commit()
+        return deleted
+
+
+async def _rollback_quietly(conn: aiosqlite.Connection) -> None:
+    try:
+        await conn.rollback()
+    except sqlite3.Error:  # pragma: no cover - откат после сетевой/дисковой ошибки
+        logger.debug("feed: откат транзакции не удался")
+
+
+def _schema_missing(exc: sqlite3.Error) -> bool:
+    """Схема ленты не готова: нет таблицы или колонки (миграция ещё не применена)."""
+    message = str(exc)
+    return any(marker in message for marker in SCHEMA_MISSING_MARKERS)
+
+
+def _report_db_error(exc: sqlite3.Error) -> bool:
+    """Залогировать сбой БД; ``True``, если схема ленты ещё не готова."""
+    if _schema_missing(exc):
+        logger.info("feed: схема ленты не готова — захват выключен (%s)", exc)
+        return True
+    logger.warning("feed: операция с лентой не удалась: %s", exc)
+    return False
+
+
+class FeedCaptureService:
+    """Захват сообщений в ленту: метаданные сразу, медиа — в фоне.
+
+    Обработка апдейта не ждёт сеть: ``capture`` делает один атомарный INSERT и
+    возвращается. Скачивание идёт отдельной задачей с пределом байтов,
+    таймаутом и ограничением параллельности; ошибки скачивания ленту не
+    ломают, просто у записи остаётся пустое медиа.
+    """
+
+    def __init__(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        bot: Any | None = None,
+        clock: Callable[[], float] = time.time,
+        max_media_bytes: int = MAX_MEDIA_BYTES,
+        download_timeout: float = DOWNLOAD_TIMEOUT,
+        concurrency: int = DOWNLOAD_CONCURRENCY,
+    ) -> None:
+        self.conn = conn
+        self.bot = bot
+        self.clock = clock
+        self.max_media_bytes = int(max_media_bytes)
+        self.download_timeout = float(download_timeout)
+        self.store = FeedStore(conn)
+        self._slots = asyncio.Semaphore(max(1, int(concurrency)))
+        self._pending: set[asyncio.Task[None]] = set()
+        self._schema_missing_reported = False
+
+    # -- захват ------------------------------------------------------------
+    async def capture(self, message: Message) -> bool:
+        """Записать сообщение группы в ленту; ``True``, если строка появилась."""
+        chat = message.chat
+        if chat_type_of(chat) not in GROUP_TYPES:
+            return False
+        media = media_of(message)
+        reply = getattr(message, "reply_to_message", None)
+        reply_user_id, reply_username = reply_author(message)
+        user_id, username = author_of(message)
+        try:
+            org_id = await self.store.insert_metadata(
+                chat_id=chat.id,
+                message_id=message.message_id,
+                chat_title=getattr(chat, "title", None),
+                user_id=user_id,
+                username=username,
+                created_at=message_unix(message, self.clock),
+                text=message_text(message),
+                reply_to_message_id=getattr(reply, "message_id", None),
+                reply_to_user_id=reply_user_id,
+                reply_to_username=reply_username,
+                url=message_url(chat, message.message_id),
+            )
+        except sqlite3.Error as exc:
+            self._note_db_error(exc)
+            return False
+        if org_id is None:
+            return False
+        if media is not None:
+            self._schedule_media(chat.id, message.message_id, org_id, media)
+        return True
+
+    async def mark_group(self, chat_id: int) -> bool:
+        """Отметить чат как группу (пустая группа без сообщений)."""
+        try:
+            return await self.store.mark_group(chat_id)
+        except sqlite3.Error as exc:
+            self._note_db_error(exc)
+            return False
+
+    # -- медиа -------------------------------------------------------------
+    def _schedule_media(self, chat_id: int, message_id: int, org_id: int, media: FeedMedia) -> None:
+        if self.bot is None:
+            return
+        if media.size is not None and media.size > self.max_media_bytes:
+            logger.debug(
+                "feed: вложение %s байт больше предела %s — не скачиваем",
+                media.size,
+                self.max_media_bytes,
+            )
+            return
+        task = asyncio.create_task(self._fetch_media(chat_id, message_id, org_id, media))
+        self._pending.add(task)
+        task.add_done_callback(self._pending.discard)
+
+    async def _fetch_media(
+        self, chat_id: int, message_id: int, org_id: int, media: FeedMedia
+    ) -> None:
+        async with self._slots:
+            blob = await self._download(media)
+            if not blob:
+                return
+            try:
+                await self.store.attach_media(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    org_id=org_id,
+                    blob=blob,
+                    mime_type=media.mime_type,
+                )
+            except sqlite3.Error as exc:
+                self._note_db_error(exc)
+
+    async def _download(self, media: FeedMedia) -> bytes | None:
+        buffer = _BoundedBuffer(self.max_media_bytes)
+        try:
+            await asyncio.wait_for(
+                self.bot.download(media.file_id, destination=buffer),
+                timeout=self.download_timeout,
+            )
+        except MediaTooLarge:
+            logger.warning("feed: вложение превысило %s байт, отклонено", self.max_media_bytes)
+            return None
+        except asyncio.TimeoutError:
+            logger.warning("feed: загрузка вложения не уложилась в таймаут")
+            return None
+        except Exception:
+            # Сеть, права, удалённый файл: лента остаётся без медиа.
+            logger.warning("feed: не удалось скачать вложение", exc_info=True)
+            return None
+        return buffer.getvalue() or None
+
+    # -- обслуживание ------------------------------------------------------
+    async def purge(self, *, now: int | None = None) -> int:
+        """Удалить записи старше 12 часов; без таблицы — просто 0."""
+        return await purge_feed(self.conn, now=now, clock=self.clock)
+
+    async def wait_idle(self) -> None:
+        """Дождаться фоновых загрузок (нужно тестам и аккуратному shutdown)."""
+        while self._pending:
+            await asyncio.gather(*tuple(self._pending), return_exceptions=True)
+
+    async def close(self) -> None:
+        """Отменить незавершённые загрузки, не дожидаясь сети."""
+        for task in tuple(self._pending):
+            task.cancel()
+        if self._pending:
+            await asyncio.gather(*tuple(self._pending), return_exceptions=True)
+        self._pending.clear()
+
+    def _note_db_error(self, exc: sqlite3.Error) -> None:
+        if _schema_missing(exc):
+            if not self._schema_missing_reported:
+                self._schema_missing_reported = True
+                logger.info(
+                    "feed: схема message_feed не готова — захват ленты выключен до миграции"
+                )
+            return
+        logger.warning("feed: операция с лентой не удалась: %s", exc)
+
+
+async def mark_feed_group(conn: aiosqlite.Connection, chat_id: int) -> bool:
+    """Отметить чат как группу для сайта; ошибки БД не выходят наружу.
+
+    Вызывается после привязки чата к организации (событие членства), чтобы в
+    ленте появились и пустые группы. Схему PG не трогает: там нет ``conn``.
+    """
+    try:
+        return await FeedStore(conn).mark_group(chat_id)
+    except sqlite3.Error as exc:
+        _report_db_error(exc)
+        return False
+
+
+async def purge_feed(
+    conn: aiosqlite.Connection,
+    *,
+    now: int | None = None,
+    clock: Callable[[], float] = time.time,
+) -> int:
+    """Удалить записи ленты старше :data:`RETENTION_SECONDS`."""
+    moment = int(clock()) if now is None else int(now)
+    try:
+        return await FeedStore(conn).purge(cutoff=moment - RETENTION_SECONDS)
+    except sqlite3.Error as exc:
+        _report_db_error(exc)
+        return 0
+
+
+__all__ = [
+    "DOWNLOAD_CONCURRENCY",
+    "DOWNLOAD_TIMEOUT",
+    "FALLBACK_MIME",
+    "FeedCaptureService",
+    "FeedMedia",
+    "FeedStore",
+    "GROUP_TYPES",
+    "MAX_MEDIA_BYTES",
+    "MediaTooLarge",
+    "RETENTION_SECONDS",
+    "SAFE_MIME_TYPES",
+    "SCHEMA_MISSING_MARKERS",
+    "author_of",
+    "chat_type_of",
+    "mark_feed_group",
+    "media_of",
+    "message_text",
+    "message_unix",
+    "message_url",
+    "purge_feed",
+    "reply_author",
+    "safe_mime_type",
+]
