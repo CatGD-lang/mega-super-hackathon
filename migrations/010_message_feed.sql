@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS message_feed (
     created_at INTEGER NOT NULL,
     text TEXT,
     reply_to_message_id INTEGER,
+    reply_to_user_id INTEGER,
+    reply_to_username TEXT,
     message_url TEXT,
     media BLOB CHECK (media IS NULL OR length(media) <= 10485760),
     media_type TEXT,

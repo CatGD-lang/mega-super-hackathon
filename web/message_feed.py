@@ -91,7 +91,8 @@ def message_feed_router(db_path: Path) -> APIRouter:
                 raise HTTPException(404, "чат не найден", headers=_PRIVATE)
         async with conn.execute(
             """SELECT message_id, user_id, username, created_at, text, reply_to_message_id,
-                      message_url, media IS NOT NULL AS has_media
+                      reply_to_user_id, reply_to_username, message_url,
+                      media IS NOT NULL AS has_media
                FROM message_feed WHERE chat_id = ? AND org_id = ? AND created_at > ?
                  AND message_id <= ? ORDER BY message_id DESC LIMIT ?""",
             (
@@ -109,6 +110,8 @@ def message_feed_router(db_path: Path) -> APIRouter:
             item["chat_id"] = str(chat_id)
             if item["user_id"] is not None:
                 item["user_id"] = str(item["user_id"])
+            if item["reply_to_user_id"] is not None:
+                item["reply_to_user_id"] = str(item["reply_to_user_id"])
             item["media_url"] = (
                 f"/api/message-feed/chats/{chat_id}/messages/{item['message_id']}/media"
                 if item.pop("has_media")
