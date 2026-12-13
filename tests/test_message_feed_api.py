@@ -24,6 +24,10 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             (org_a, now),
         )
         reader = await portal.create_session(db, 303, active_org_id=org_a)
+        await portal.create_role(db, org_a, 101, "moderator", "Moderator", [portal.PERM_MODERATE])
+        invite = await portal.create_invite_code(db, org_a, 101, "moderator")
+        await portal.redeem_code(db, invite["code"], 404)
+        moderator = await portal.create_session(db, 404, active_org_id=org_a)
         await db.executemany(
             "INSERT INTO chats(chat_id, title, org_id, created_at, updated_at) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -47,6 +51,8 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             client.cookies.set(SESSION_COOKIE, reader)
             assert (await client.get(msgs)).status_code == 403
             assert not (await client.get("/api/auth/me")).json()["capabilities"]["message_feed"]
+            client.cookies.set(SESSION_COOKIE, moderator)
+            assert (await client.get(msgs)).status_code == 200
             client.cookies.set(SESSION_COOKIE, foreign)
             assert (await client.get(msgs)).status_code == 404
             assert (await client.get(f"{msgs}/102/media")).status_code == 404
