@@ -492,6 +492,41 @@
     });
   }
 
+  // --- Раздел «Сообщения» в меню ---------------------------------------
+  //
+  // Пункт меню показывается только профилю с возможностью message_feed
+  // (boolean true для активной организации). Остальным раздел не предлагается.
+
+  function messageFeedEnabled(me) {
+    return Boolean(me && me.capabilities && me.capabilities.message_feed === true);
+  }
+
+  function applyMessagesNav(me) {
+    var nav = document.querySelector(".nav");
+    if (!nav) return;
+    var link = nav.querySelector('a[href="messages.html"]');
+    if (!messageFeedEnabled(me)) {
+      if (link) link.remove();
+      return;
+    }
+    if (!link) {
+      link = el("a", "nav-item");
+      link.href = "messages.html";
+      var icon = el("span", "nav-icon");
+      icon.innerHTML =
+        '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-mail"></use></svg>';
+      link.appendChild(icon);
+      link.appendChild(el("span", "nav-text", "Сообщения"));
+      var journal = nav.querySelector('a[href="journal.html"]');
+      if (journal) nav.insertBefore(link, journal.nextSibling);
+      else nav.appendChild(link);
+    }
+    if ((document.body.getAttribute("data-page") || "") === "messages") {
+      link.classList.add("active");
+      link.setAttribute("aria-current", "page");
+    }
+  }
+
   function applyShell(me) {
     var org = activeOrg(me);
     var orgName = org ? org.name : "Организация не выбрана";
@@ -519,6 +554,7 @@
     setText(".user-role", roleLabel(me) + (org ? " · " + org.name : ""));
     setText(".avatar", "ID");
     setText(".logout-text", "Выйти");
+    applyMessagesNav(me);
 
     Array.prototype.forEach.call(document.querySelectorAll(".sidebar-demo"), function (node) {
       node.hidden = true;
