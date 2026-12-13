@@ -40,6 +40,11 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             [(i, org_a, now, f"message {i}", b"file", "text/html") for i in range(2, 103)]
             + [(1, org_a, now - 43201, "expired", b"old", "image/png")],
         )
+        await db.execute(
+            """UPDATE message_feed SET reply_to_message_id = 101,
+                   reply_to_user_id = 9007199254740993, reply_to_username = 'original'
+               WHERE chat_id = -1001 AND message_id = 102"""
+        )
         await db.commit()
         app = create_app(path, backend="sqlite", serve_site=False)
         async with httpx.AsyncClient(
@@ -64,16 +69,26 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             page = (await client.get(msgs)).raise_for_status().json()
             assert len(page["items"]) == 100
             assert page["items"][0]["text"] == "message 102"
+            assert page["items"][0]["reply_to_message_id"] == 101
+            assert page["items"][0]["reply_to_user_id"] == "9007199254740993"
+            assert page["items"][0]["reply_to_username"] == "original"
             file = (await client.get(page["items"][0]["media_url"])).raise_for_status()
             assert file.content == b"file"
             assert file.headers["Content-Type"] == "application/octet-stream"
             assert file.headers["Content-Disposition"].startswith("attachment;")
             assert "no-store" in file.headers["Cache-Control"]
+            assert file.headers["Cross-Origin-Resource-Policy"] == "same-origin"
             tail = (await client.get(msgs, params={"before": page["next_before"]})).json()
             assert [row["message_id"] for row in tail["items"]] == [2]
             assert tail["next_before"] is None
             assert (await client.get(f"{msgs}/1/media")).status_code == 404
-            await db.execute("UPDATE chats SET org_id = ? WHERE chat_id = -1001", (org_b,))
+            await db.execute("UPDATE chats SET enabled = 0 WHERE chat_id = -1001")
+            await db.commit()
+            assert (await client.get(base)).json()["items"] == []
+            assert (await client.get(f"{msgs}/102/media")).status_code == 404
+            await db.execute(
+                "UPDATE chats SET enabled = 1, org_id = ? WHERE chat_id = -1001", (org_b,)
+            )
             await db.commit()
             assert (await client.get(msgs)).status_code == 404
             client.cookies.set(SESSION_COOKIE, foreign)
