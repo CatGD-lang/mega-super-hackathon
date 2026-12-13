@@ -36,6 +36,7 @@ from pydantic import BaseModel, Field
 from app.db.factory import create_store, resolve_backend
 from app.services import portal
 from web import db_api
+from web.message_feed import message_feed_router
 from web.runtime import LegacyProbe
 from web.runtime import install as install_runtime
 from web.security import clear_session_cookie, set_session_cookie
@@ -230,6 +231,8 @@ def create_app(
             app.mount("/", StaticFiles(directory=SITE_DIR, html=True), name="site")
         return app
 
+    app.include_router(message_feed_router(resolved))
+
     async def _fetch(call: Any) -> Any:
         """Открыть read-only соединение, выполнить запрос, закрыть."""
         if not resolved.exists():
@@ -298,6 +301,7 @@ def create_app(
             "active_org_id": active_org_id,
             "role_key": role_key,
             "permissions": permissions,
+            "capabilities": {"message_feed": portal.PERM_MODERATE in permissions},
         }
 
     # --- Здоровье ----------------------------------------------------------
@@ -366,7 +370,8 @@ def create_app(
         return {"authenticated": False}
 
     @app.get("/api/auth/me")
-    async def me(request: Request) -> dict[str, Any]:
+    async def me(request: Request, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
         async with db_api.open_db_rw(resolved) as conn:
             session = await _session(conn, request)
             if session is None:
