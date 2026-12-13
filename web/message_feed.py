@@ -16,7 +16,11 @@ from web.security import SESSION_COOKIE
 _TTL = 12 * 60 * 60
 _PAGE = 100
 _MAX_ID = 2**63 - 1
-_PRIVATE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+_PRIVATE = {
+    "Cache-Control": "private, no-store",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "X-Content-Type-Options": "nosniff",
+}
 _INLINE = {
     "image/jpeg",
     "image/png",
