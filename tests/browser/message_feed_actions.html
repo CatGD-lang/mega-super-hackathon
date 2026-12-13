@@ -28,6 +28,8 @@
   let releaseTwo = null;
   let deferOne = false;
   let deferTwo = false;
+  let uploaded = false;
+  const now = Math.floor(Date.now() / 1000);
 
   function response(body, status = 200) {
     return { status, ok: status < 400, headers: new Headers(), text: async () => JSON.stringify(body) };
@@ -39,17 +41,18 @@
   function oneFeed() {
     return {
       items: [
-        { chat_id: '@one', message_id: 30, user_id: '5', username: 'ivan', created_at: 1700000030,
+        { chat_id: '@one', message_id: 30, user_id: '5', username: 'ivan', created_at: now - 30,
           text: 'привет ' + markup + ' https://example.com/a) и https://example.com/wiki/Foo_(bar).',
           reply_to_message_id: 11, reply_to_user_id: '9', reply_to_username: 'petr',
           media_url: 'https://evil.example/x.png', message_url: 'https://t.me/c/1/30' },
-        { chat_id: '@one', message_id: 20, user_id: '7', username: null, created_at: 1700000020,
+        { chat_id: '@one', message_id: 20, user_id: '7', username: null, created_at: now - 40,
           text: 'javascript:alert(1) не ссылка', reply_to_message_id: null, reply_to_user_id: null,
           reply_to_username: null, media_url: '/api/message-feed/chats/%40one/messages/20/media',
           message_url: 'javascript:alert(1)' },
-        { chat_id: '@one', message_id: 10, user_id: null, username: null, created_at: 1700000010,
+        { chat_id: '@one', message_id: 10, user_id: null, username: null, created_at: now - 50,
           text: null, reply_to_message_id: 5, reply_to_user_id: null, reply_to_username: null,
-          media_url: null, message_url: null },
+          media_url: uploaded ? '/api/message-feed/chats/%40one/messages/10/media' : null,
+          message_url: null },
       ],
       next_before: 9,
     };
@@ -58,9 +61,9 @@
   function twoFeed() {
     return {
       items: [
-        { chat_id: '@two', message_id: 5, user_id: '1', username: 'olga', created_at: 1700000050,
+        { chat_id: '@two', message_id: 5, user_id: '1', username: 'olga', created_at: now - 30,
           text: 'второй чат', reply_to_message_id: null, media_url: null, message_url: null },
-        { chat_id: '@two', message_id: 4, user_id: '1', username: 'olga', created_at: 1700000040,
+        { chat_id: '@two', message_id: 4, user_id: '1', username: 'olga', created_at: now - 40,
           text: 'и ещё', reply_to_message_id: null, media_url: null, message_url: null },
       ],
       next_before: null,
@@ -83,7 +86,7 @@
     }
     if (url === '/api/message-feed/chats/%40one/messages?before=9') {
       return json({ items: [{ chat_id: '@one', message_id: 9, user_id: '5', username: 'ivan',
-        created_at: 1700000009, text: 'самое старое', reply_to_message_id: null,
+        created_at: now - 43200 + 60, text: 'самое старое', reply_to_message_id: null,
         media_url: null, message_url: null }], next_before: null });
     }
     if (url === '/api/message-feed/chats/%40two/messages') {
@@ -160,7 +163,7 @@
 
     const second = list()[1];
     check(!second.querySelector('.feed-text a'), 'javascript: url stays text');
-    check(second.querySelector('.feed-media').getAttribute('src') ===
+    check(second.querySelector('a.feed-link').getAttribute('href') ===
       '/api/message-feed/chats/%40one/messages/20/media', 'media goes through same-origin API');
     check(!second.querySelector('.feed-foot'), 'unsafe message_url is dropped');
 
@@ -183,6 +186,18 @@
     check(more().hidden === true, 'more button hidden at the end');
     const paged = calls.filter(call => call.url === '/api/message-feed/chats/%40one/messages?before=9')[0];
     check(Boolean(paged), 'before cursor is sent');
+
+    // Новое медиа дополняет уже показанное сообщение; старые строки исчезают.
+    uploaded = true;
+    const realNow = Date.now;
+    Date.now = () => (now + 90) * 1000;
+    try {
+      await tick();
+      check(ids().join(',') === '30,20,10', 'expired paged message removed');
+      check(list()[2].querySelector('a.feed-link'), 'attachment appears after upload');
+    } finally {
+      Date.now = realNow;
+    }
 
     // Смена чата: чужие сообщения не остаются, поздний ответ игнорируется.
     deferTwo = true;

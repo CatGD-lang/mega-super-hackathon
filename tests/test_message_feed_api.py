@@ -1,11 +1,14 @@
 import time
 
-import httpx
+import pytest
 
-from app.db.database import connect, init_db
-from app.services import portal
-from web.app import create_app
-from web.security import SESSION_COOKIE
+pytest.importorskip("fastapi")
+httpx = pytest.importorskip("httpx")
+
+from app.db.database import connect, init_db  # noqa: E402
+from app.services import portal  # noqa: E402
+from web.app import create_app  # noqa: E402
+from web.security import SESSION_COOKIE  # noqa: E402
 
 
 async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
