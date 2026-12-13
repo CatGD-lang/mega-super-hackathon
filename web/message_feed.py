@@ -1,0 +1,153 @@
+"""Private 12-hour message feed for the standalone SQLite deployment."""
+
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Annotated
+
+import aiosqlite
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from starlette.responses import JSONResponse
+
+from app.services import portal
+from web import db_api
+from web.security import SESSION_COOKIE
+
+_TTL = 12 * 60 * 60
+_PAGE = 100
+_MAX_ID = 2**63 - 1
+_PRIVATE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+_INLINE = {
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "video/mp4",
+    "video/webm",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/ogg",
+}
+
+
+def message_feed_router(db_path: Path) -> APIRouter:
+    router = APIRouter(prefix="/api/message-feed")
+
+    async def authorized(request: Request) -> AsyncIterator[tuple[aiosqlite.Connection, int]]:
+        token = request.cookies.get(SESSION_COOKIE)
+        if not token:
+            raise HTTPException(401, "нужен вход на сайт", headers=_PRIVATE)
+        try:
+            async with db_api.open_db(db_path) as conn:
+                # Session, permission and current chat ownership share one read snapshot.
+                await conn.execute("BEGIN")
+                session = await portal.resolve_session(conn, token)
+                if session is None:
+                    raise HTTPException(401, "нужен вход на сайт", headers=_PRIVATE)
+                org_id = session.get("active_org_id")
+                if not org_id or portal.PERM_MODERATE not in await portal.member_permissions(
+                    conn, org_id, session["telegram_id"]
+                ):
+                    raise HTTPException(403, "недостаточно прав", headers=_PRIVATE)
+                yield conn, int(org_id)
+        except aiosqlite.Error as exc:
+            raise HTTPException(503, "лента пока недоступна", headers=_PRIVATE) from exc
+
+    @router.get("/chats")
+    async def chats(scope: Annotated[tuple[aiosqlite.Connection, int], Depends(authorized)]):
+        conn, org_id = scope
+        async with conn.execute(
+            """SELECT c.chat_id, c.title FROM chats c
+               JOIN message_feed_groups g ON g.chat_id = c.chat_id
+               WHERE c.org_id = ? AND c.enabled = 1 ORDER BY c.title, c.chat_id""",
+            (org_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return JSONResponse(
+            {
+                "items": [
+                    {"chat_id": str(row["chat_id"]), "title": row["title"] or str(row["chat_id"])}
+                    for row in rows
+                ]
+            },
+            headers=_PRIVATE,
+        )
+
+    @router.get("/chats/{chat_id}/messages")
+    async def messages(
+        chat_id: int,
+        scope: Annotated[tuple[aiosqlite.Connection, int], Depends(authorized)],
+        before: Annotated[int | None, Query(gt=0, le=_MAX_ID)] = None,
+    ):
+        conn, org_id = scope
+        if not -_MAX_ID <= chat_id < 0:
+            raise HTTPException(404, "чат не найден", headers=_PRIVATE)
+        async with conn.execute(
+            """SELECT 1 FROM chats c JOIN message_feed_groups g ON g.chat_id = c.chat_id
+               WHERE c.chat_id = ? AND c.org_id = ? AND c.enabled = 1""",
+            (chat_id, org_id),
+        ) as cur:
+            if await cur.fetchone() is None:
+                raise HTTPException(404, "чат не найден", headers=_PRIVATE)
+        async with conn.execute(
+            """SELECT message_id, user_id, username, created_at, text, reply_to_message_id,
+                      message_url, media IS NOT NULL AS has_media
+               FROM message_feed WHERE chat_id = ? AND org_id = ? AND created_at > ?
+                 AND message_id <= ? ORDER BY message_id DESC LIMIT ?""",
+            (
+                chat_id,
+                org_id,
+                int(time.time()) - _TTL,
+                before - 1 if before else _MAX_ID,
+                _PAGE + 1,
+            ),
+        ) as cur:
+            rows = await cur.fetchall()
+        items = []
+        for row in rows[:_PAGE]:
+            item = dict(row)
+            item["chat_id"] = str(chat_id)
+            if item["user_id"] is not None:
+                item["user_id"] = str(item["user_id"])
+            item["media_url"] = (
+                f"/api/message-feed/chats/{chat_id}/messages/{item['message_id']}/media"
+                if item.pop("has_media")
+                else None
+            )
+            items.append(item)
+        return JSONResponse(
+            {
+                "items": items,
+                "next_before": items[-1]["message_id"] if len(rows) > _PAGE else None,
+            },
+            headers=_PRIVATE,
+        )
+
+    @router.get("/chats/{chat_id}/messages/{message_id}/media")
+    async def media(
+        chat_id: int,
+        message_id: int,
+        scope: Annotated[tuple[aiosqlite.Connection, int], Depends(authorized)],
+    ):
+        conn, org_id = scope
+        if not (-_MAX_ID <= chat_id < 0 and 0 < message_id <= _MAX_ID):
+            raise HTTPException(404, "файл не найден", headers=_PRIVATE)
+        async with conn.execute(
+            """SELECT f.media, f.media_type FROM message_feed f
+               JOIN chats c ON c.chat_id = f.chat_id AND c.org_id = f.org_id
+               JOIN message_feed_groups g ON g.chat_id = c.chat_id
+               WHERE f.chat_id = ? AND f.message_id = ? AND f.org_id = ? AND f.created_at > ?
+                 AND c.enabled = 1 AND f.media IS NOT NULL""",
+            (chat_id, message_id, org_id, int(time.time()) - _TTL),
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            raise HTTPException(404, "файл не найден", headers=_PRIVATE)
+        mime = row["media_type"]
+        headers = {**_PRIVATE, "Content-Security-Policy": "default-src 'none'; sandbox"}
+        if mime not in _INLINE:
+            mime = "application/octet-stream"
+            headers["Content-Disposition"] = f'attachment; filename="telegram-{message_id}"'
+        return Response(row["media"], media_type=mime, headers=headers)
+
+    return router

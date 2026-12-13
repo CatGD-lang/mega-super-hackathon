@@ -1,0 +1,77 @@
+import time
+
+import httpx
+
+from app.db.database import connect, init_db
+from app.services import portal
+from web.app import create_app
+from web.security import SESSION_COOKIE
+
+
+async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
+    path = tmp_path / "feed.db"
+    now = int(time.time())
+    db = await connect(path)
+    try:
+        await init_db(db)
+        org_a = (await portal.create_org(db, 101))["id"]
+        org_b = (await portal.create_org(db, 202))["id"]
+        owner = await portal.create_session(db, 101, active_org_id=org_a)
+        foreign = await portal.create_session(db, 202, active_org_id=org_b)
+        await db.execute(
+            "INSERT INTO portal_members(org_id, telegram_id, role_key, created_at) "
+            "VALUES (?, 303, 'admin', ?)",
+            (org_a, now),
+        )
+        reader = await portal.create_session(db, 303, active_org_id=org_a)
+        await db.executemany(
+            "INSERT INTO chats(chat_id, title, org_id, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [(-1001, "Own", org_a, now, now), (-1002, "Foreign", org_b, now, now)],
+        )
+        await db.execute("INSERT INTO message_feed_groups(chat_id) VALUES (-1001), (-1002)")
+        await db.executemany(
+            """INSERT INTO message_feed(chat_id,message_id,org_id,created_at,text,media,media_type)
+               VALUES (-1001,?,?,?,?,?,?)""",
+            [(i, org_a, now, f"message {i}", b"file", "text/html") for i in range(2, 103)]
+            + [(1, org_a, now - 43201, "expired", b"old", "image/png")],
+        )
+        await db.commit()
+        app = create_app(path, backend="sqlite", serve_site=False)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            base = "/api/message-feed/chats"
+            msgs = f"{base}/-1001/messages"
+            assert (await client.get(base)).status_code == 401
+            client.cookies.set(SESSION_COOKIE, reader)
+            assert (await client.get(msgs)).status_code == 403
+            assert not (await client.get("/api/auth/me")).json()["capabilities"]["message_feed"]
+            client.cookies.set(SESSION_COOKIE, foreign)
+            assert (await client.get(msgs)).status_code == 404
+            assert (await client.get(f"{msgs}/102/media")).status_code == 404
+            client.cookies.set(SESSION_COOKIE, owner)
+            assert (await client.get(base)).json() == {
+                "items": [{"chat_id": "-1001", "title": "Own"}],
+            }
+            assert (await client.get("/api/auth/me")).json()["capabilities"]["message_feed"]
+            page = (await client.get(msgs)).raise_for_status().json()
+            assert len(page["items"]) == 100
+            assert page["items"][0]["text"] == "message 102"
+            file = (await client.get(page["items"][0]["media_url"])).raise_for_status()
+            assert file.content == b"file"
+            assert file.headers["Content-Type"] == "application/octet-stream"
+            assert file.headers["Content-Disposition"].startswith("attachment;")
+            assert "no-store" in file.headers["Cache-Control"]
+            tail = (await client.get(msgs, params={"before": page["next_before"]})).json()
+            assert [row["message_id"] for row in tail["items"]] == [2]
+            assert tail["next_before"] is None
+            assert (await client.get(f"{msgs}/1/media")).status_code == 404
+            await db.execute("UPDATE chats SET org_id = ? WHERE chat_id = -1001", (org_b,))
+            await db.commit()
+            assert (await client.get(msgs)).status_code == 404
+            client.cookies.set(SESSION_COOKIE, foreign)
+            assert (await client.get(msgs)).json()["items"] == []
+            assert (await client.get(f"{msgs}/102/media")).status_code == 404
+    finally:
+        await db.close()
