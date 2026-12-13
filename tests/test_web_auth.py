@@ -285,6 +285,7 @@ def test_endpoints_require_session(client) -> None:
 LIVE_PAGES = (
     "dashboard",
     "journal",
+    "messages",
     "quarantine",
     "rules",
     "users",

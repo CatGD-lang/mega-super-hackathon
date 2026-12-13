@@ -1,0 +1,243 @@
+<!doctype html>
+<!-- Serve the repo root: python -m http.server 8000, then open this page. -->
+<html lang="ru" data-api="/api">
+<meta charset="utf-8">
+<title>Message feed browser test</title>
+<body data-page="messages">
+<main id="main-content"></main>
+<nav class="nav" aria-label="Основная навигация">
+  <a class="nav-item" href="journal.html">Журнал</a>
+</nav>
+<pre id="result">pending</pre>
+<script>
+  const me = { authenticated: true, active_org_id: 7, orgs: [{ id: 7, name: 'Test' }], permissions: [] };
+  const markup = '<img src=x onerror="window.injected=true">';
+  const calls = [];
+  const realSetTimeout = window.setTimeout;
+  const realClearTimeout = window.clearTimeout;
+  const timers = new Map();
+  let nextTimer = -1;
+  window.setTimeout = (fn, delay) => {
+    if (delay < 1500) return realSetTimeout(fn, delay);
+    timers.set(nextTimer, fn);
+    return nextTimer--;
+  };
+  window.clearTimeout = id => id < 0 ? timers.delete(id) : realClearTimeout(id);
+
+  let releaseOne = null;
+  let releaseTwo = null;
+  let deferOne = false;
+  let deferTwo = false;
+
+  function response(body, status = 200) {
+    return { status, ok: status < 400, headers: new Headers(), text: async () => JSON.stringify(body) };
+  }
+  function json(body, status = 200) {
+    return Promise.resolve(response(body, status));
+  }
+
+  function oneFeed() {
+    return {
+      items: [
+        { chat_id: '@one', message_id: 30, user_id: '5', username: 'ivan', created_at: 1700000030,
+          text: 'привет ' + markup + ' https://example.com/a) и https://example.com/wiki/Foo_(bar).',
+          reply_to_message_id: 11, reply_to_user_id: '9', reply_to_username: 'petr',
+          media_url: 'https://evil.example/x.png', message_url: 'https://t.me/c/1/30' },
+        { chat_id: '@one', message_id: 20, user_id: '7', username: null, created_at: 1700000020,
+          text: 'javascript:alert(1) не ссылка', reply_to_message_id: null, reply_to_user_id: null,
+          reply_to_username: null, media_url: '/api/message-feed/chats/%40one/messages/20/media',
+          message_url: 'javascript:alert(1)' },
+        { chat_id: '@one', message_id: 10, user_id: null, username: null, created_at: 1700000010,
+          text: null, reply_to_message_id: 5, reply_to_user_id: null, reply_to_username: null,
+          media_url: null, message_url: null },
+      ],
+      next_before: 9,
+    };
+  }
+
+  function twoFeed() {
+    return {
+      items: [
+        { chat_id: '@two', message_id: 5, user_id: '1', username: 'olga', created_at: 1700000050,
+          text: 'второй чат', reply_to_message_id: null, media_url: null, message_url: null },
+        { chat_id: '@two', message_id: 4, user_id: '1', username: 'olga', created_at: 1700000040,
+          text: 'и ещё', reply_to_message_id: null, media_url: null, message_url: null },
+      ],
+      next_before: null,
+    };
+  }
+
+  window.fetch = (url, init) => {
+    calls.push({ url, init });
+    if (url === '/api/auth/me') return json({ ...me, capabilities: { message_feed: true } });
+    if (url === '/api/message-feed/chats') {
+      return json({ items: [
+        { chat_id: '@one', title: 'Чат один' },
+        { chat_id: '@two', title: 'Второй чат' },
+        { chat_id: '@bad', title: 'Сломанный' },
+      ] });
+    }
+    if (url === '/api/message-feed/chats/%40one/messages') {
+      if (deferOne) return new Promise(resolve => { releaseOne = () => resolve(response(oneFeed())); });
+      return json(oneFeed());
+    }
+    if (url === '/api/message-feed/chats/%40one/messages?before=9') {
+      return json({ items: [{ chat_id: '@one', message_id: 9, user_id: '5', username: 'ivan',
+        created_at: 1700000009, text: 'самое старое', reply_to_message_id: null,
+        media_url: null, message_url: null }], next_before: null });
+    }
+    if (url === '/api/message-feed/chats/%40two/messages') {
+      if (deferTwo) return new Promise(resolve => { releaseTwo = () => resolve(response(twoFeed())); });
+      return json(twoFeed());
+    }
+    if (url === '/api/message-feed/chats/%40bad/messages') return json({ detail: markup }, 503);
+    return json({ detail: 'unexpected ' + url }, 500);
+  };
+</script>
+<script src="../../web/site/assets/js/shield-api.js"></script>
+<script src="../../web/site/assets/js/live-core.js"></script>
+<script src="../../web/site/assets/js/live/messages.js"></script>
+<script>
+  const result = document.getElementById('result');
+  const list = () => [...document.querySelectorAll('.feed-list article')];
+  const ids = () => list().map(node => node.dataset.messageId);
+  const tabs = () => [...document.querySelectorAll('.tab')];
+  const more = () => document.querySelector('.filter-actions .btn');
+  const status = () => document.querySelector('.feed-status');
+  const wait = () => new Promise(resolve => realSetTimeout(resolve, 0));
+  const tick = async () => {
+    for (const [id, fn] of [...timers]) { timers.delete(id); fn(); }
+    await wait();
+  };
+  const render = user => ShieldLive.pages.messages(user);
+  const enabled = { ...me, capabilities: { message_feed: true } };
+
+  function check(ok, label) { if (!ok) throw new Error(label); }
+
+  (async () => {
+    await ShieldApi.ready;
+    await wait();
+
+    // Пункт меню появляется только вместе с возможностью.
+    const navLink = document.querySelector('.nav a[href="messages.html"]');
+    check(Boolean(navLink), 'menu item appears with capability');
+    check(navLink.classList.contains('active') && navLink.getAttribute('aria-current') === 'page',
+      'menu item marks the current page');
+    check(navLink.querySelector('.nav-icon use').getAttribute('href') === '#i-mail',
+      'menu item has an icon');
+
+    // Возможность включается только строгим boolean true.
+    await render({ ...me, capabilities: {} });
+    check(!document.querySelector('.tab-list'), 'no capability: no chat tabs');
+    check(/Сообщения закрыты/.test(document.getElementById('main-content').textContent),
+      'no capability: closed card');
+    await render({ ...me, capabilities: { message_feed: 'true' } });
+    check(!document.querySelector('.tab-list'), 'capability must be boolean true');
+
+    // Лента чата: вкладки, порядок, безопасный рендер.
+    await render(enabled);
+    check(tabs().length === 3 && tabs()[0].textContent === 'Чат один', 'chat tabs from API');
+    check(tabs()[0].classList.contains('active') && tabs()[0].getAttribute('aria-selected') === 'true',
+      'first chat is active');
+    check(ids().join(',') === '30,20,10', 'newest first');
+
+    const first = list()[0];
+    const firstText = first.querySelector('.feed-text');
+    check(!firstText.querySelector('img') && firstText.textContent.includes(markup) && !window.injected,
+      'message text is rendered as text');
+    const links = [...firstText.querySelectorAll('a')];
+    check(links.length === 2, 'only http(s) urls become links');
+    check(links[0].getAttribute('href') === 'https://example.com/a' &&
+      links[1].getAttribute('href') === 'https://example.com/wiki/Foo_(bar)',
+      'trailing punctuation stays text, balanced paren kept');
+    check(links[0].target === '_blank' && links[0].rel === 'noopener noreferrer nofollow',
+      'links open safely');
+    check(first.querySelector('.feed-reply').textContent === 'ответ на @petr (#11)',
+      'reply author from reply_to_username');
+    check(/внешней ссылке/.test(first.querySelector('.feed-media-note').textContent) &&
+      !first.querySelector('.feed-media'), 'external media is not loaded');
+    check(first.querySelector('.feed-foot a').rel === 'noopener noreferrer', 'message_url link is safe');
+
+    const second = list()[1];
+    check(!second.querySelector('.feed-text a'), 'javascript: url stays text');
+    check(second.querySelector('.feed-media').getAttribute('src') ===
+      '/api/message-feed/chats/%40one/messages/20/media', 'media goes through same-origin API');
+    check(!second.querySelector('.feed-foot'), 'unsafe message_url is dropped');
+
+    const third = list()[2];
+    check(third.querySelector('.feed-muted').textContent === 'Без текста', 'empty text placeholder');
+    check(third.querySelector('.feed-reply').textContent === 'ответ на #5',
+      'reply without author falls back to message id');
+    check(third.querySelector('.feed-author').textContent === 'отправитель неизвестен',
+      'unknown sender is not invented');
+
+    const head = calls.filter(call => call.url === '/api/message-feed/chats/%40one/messages')[0];
+    check(head.init.cache === 'no-store' && head.init.credentials === 'same-origin' &&
+      !head.init.signal.aborted, 'fresh GET with active signal');
+
+    // «Показать ещё» листает историю по next_before.
+    check(more().hidden === false, 'more button is available');
+    more().click();
+    await wait();
+    check(ids().join(',') === '30,20,10,9', 'older messages appended');
+    check(more().hidden === true, 'more button hidden at the end');
+    const paged = calls.filter(call => call.url === '/api/message-feed/chats/%40one/messages?before=9')[0];
+    check(Boolean(paged), 'before cursor is sent');
+
+    // Смена чата: чужие сообщения не остаются, поздний ответ игнорируется.
+    deferTwo = true;
+    tabs()[1].click();
+    check(ids().length === 0, 'feed cleared immediately on chat switch');
+    tabs()[0].click();
+    await wait();
+    check(ids().join(',') === '30,20,10', 'previous chat reloaded');
+    releaseTwo();
+    await wait();
+    check(ids().join(',') === '30,20,10', 'late response from left chat is ignored');
+    deferTwo = false;
+
+    // Ошибка чата без данных: старых сообщений не остаётся.
+    tabs()[2].click();
+    await wait();
+    check(ids().length === 0, 'failed chat shows no stale messages');
+    check(status().querySelector('.callout') &&
+      status().querySelector('.callout').textContent.includes(markup) && !window.injected,
+      'chat error is reported as text');
+
+    // Уход со страницы: запросы отменяются, таймеры снимаются.
+    deferOne = true;
+    tabs()[0].click();
+    const pending = calls.filter(call => call.url === '/api/message-feed/chats/%40one/messages').pop();
+    check(!pending.init.signal.aborted, 'pending request is alive while page is open');
+    check(timers.size === 1, 'autorefresh is scheduled once');
+    window.dispatchEvent(new Event('pagehide'));
+    check(pending.init.signal.aborted, 'request aborted on pagehide');
+    check(timers.size === 0, 'timers cleared on pagehide');
+    releaseOne();
+    await wait();
+    check(ids().length === 0, 'response after pagehide is ignored');
+    deferOne = false;
+
+    // Смена организации: прежние таймеры снимаются, состояние строится заново.
+    await render(enabled);
+    check(timers.size === 1, 'autorefresh is scheduled once per page');
+    const otherOrg = { ...me, active_org_id: 8, orgs: [{ id: 8, name: 'Other' }], capabilities: { message_feed: true } };
+    await render(otherOrg);
+    check(timers.size === 1, 'previous timers replaced on org change');
+    check(ids().join(',') === '30,20,10', 'feed rebuilt for the new org');
+
+    // Скрытая вкладка не опрашивает API: тик только переносит следующий опрос.
+    const beforeHidden = calls.length;
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    await tick();
+    check(calls.length === beforeHidden, 'hidden tab does not poll the API');
+    check(timers.size === 1, 'hidden tab reschedules instead of polling');
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    await tick();
+    check(calls.length > beforeHidden, 'visible tab polls again');
+
+    result.textContent = 'PASS message feed';
+  })().catch(error => { result.textContent = 'FAIL ' + error.message; });
+</script>
+</body>
+</html>
