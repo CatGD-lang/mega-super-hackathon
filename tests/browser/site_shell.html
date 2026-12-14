@@ -321,17 +321,24 @@
       const tip = doc.querySelector('.chart-tooltip');
       const wrap = cols[1].querySelector('.chart-bar-wrap');
       const bar = cols[1].querySelector('.chart-bar');
+      const hitbox = wrap.querySelector('.chart-hitbox');
       const barRect = bar.getBoundingClientRect();
+      const hitRect = hitbox.getBoundingClientRect();
+      if (Math.abs(hitRect.left - barRect.left) > 1 || Math.abs(hitRect.width - barRect.width) > 1 ||
+          Math.abs(hitRect.top - shortChart.getBoundingClientRect().top) > 1 ||
+          Math.abs(hitRect.bottom - barRect.bottom) > 1) {
+        fail(name, 'хитбокс должен совпадать по ширине со столбцом и доходить до верха графика');
+      }
       wrap.dispatchEvent(new win.PointerEvent('pointerenter'));
       if (!tip.hidden) fail(name, 'подсказка открылась вне столбца');
-      bar.dispatchEvent(new win.PointerEvent('pointerenter'));
+      hitbox.dispatchEvent(new win.PointerEvent('pointerenter'));
       const tipRect = tip.getBoundingClientRect();
       if (tip.hidden || tip.querySelector('.chart-tooltip-date').textContent !== '16.12' ||
           tip.querySelector('.chart-tooltip-value').textContent.replace(/\s/g, '') !== '5600' ||
           tipRect.bottom >= barRect.top || !cols[1].classList.contains('chart-col-active')) {
         fail(name, 'подсказка не показывает дату и число над активным столбцом');
       }
-      bar.dispatchEvent(new win.PointerEvent('pointerleave'));
+      hitbox.dispatchEvent(new win.PointerEvent('pointerleave'));
       if (!tip.hidden) fail(name, 'подсказка не скрылась после ухода курсора');
       cols[1].focus();
       if (tip.hidden) fail(name, 'подсказка не открылась с клавиатуры');
