@@ -144,10 +144,20 @@ class CrossOriginGuard:
 
     UNSAFE = UNSAFE_METHODS
 
-    def __init__(self, app: Any, *, csrf: bool = False, allowed: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        csrf: bool = False,
+        allowed: set[str] | None = None,
+        csrf_paths: set[str] | frozenset[str] | None = None,
+    ) -> None:
         self.app = app
         self.csrf = csrf
         self.allowed = allowed
+        # Пути, на которых CSRF-cookie выдаётся даже при выключенном общем
+        # toggle: иначе форма, требующая CSRF всегда, не получит токен.
+        self.csrf_paths = frozenset(csrf_paths or ())
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
@@ -168,7 +178,7 @@ class CrossOriginGuard:
                 return
             await self.app(scope, receive, send)
             return
-        if not self.csrf:
+        if not self.csrf and scope.get("path") not in self.csrf_paths:
             await self.app(scope, receive, send)
             return
         # GET/HEAD: выдаём CSRF-cookie, если её нет (JS прочитает и запомнит).
@@ -221,6 +231,7 @@ def install(
     with_metrics: bool = True,
     csrf: bool = False,
     allowed_origins: set[str] | None = None,
+    csrf_paths: set[str] | frozenset[str] | None = None,
 ) -> None:
     """Подключить инфраструктурные middleware и служебные роуты.
 
@@ -237,6 +248,7 @@ def install(
         CrossOriginGuard,
         csrf=csrf,
         allowed=allowed_origins,
+        csrf_paths=csrf_paths,
     )
     if with_metrics:
         app.include_router(metrics_router())
