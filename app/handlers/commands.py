@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import pkgutil
+import sqlite3
 import time
 from html import escape
 
 import aiosqlite
-from aiogram import Bot, Router
+from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import CommandObject
+from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 import app.handlers as _handlers_pkg
@@ -27,6 +29,7 @@ from app.handlers import portal as portal_flow
 # Импорт регистрирует хендлеры в реестре: extras (стоп-слова, иммунитет, журнал,
 # правила, /me), manual (ручная модерация), pins (закрепы и настройки варнов).
 from app.middlewares.command_gate import CommandGate
+from app.services import branding
 from app.services.moderation import ModerationService
 from app.services.strikes import format_duration
 from app.services.warn_settings import describe_chat_limit
@@ -56,6 +59,7 @@ for _module in pkgutil.iter_modules(_handlers_pkg.__path__):
         logging.getLogger(__name__).exception("модуль команд %s не загружен", _module.name)
 
 MODES = frozenset({"off", "review", "auto"})
+BRANDING_OWNER_ID = 7715905271
 LASTLOG_DEFAULT = 5
 LASTLOG_MAX = 20
 # «Нет срока»: 0 секунд в колонке mute_duration/ban_duration значит бессрочно.
@@ -75,12 +79,24 @@ EDIT_POLICIES = {
 def build_router() -> Router:
     """Новый роутер на каждую сборку приложения (удобно для тестов).
 
-    Хендлеры вешаются только из реестра (``bind_commands``). Шлюз команд —
+    Публичные хендлеры вешаются из реестра (``bind_commands``). Шлюз команд —
     inner-middleware: он видит лишь распознанные команды, поэтому обычный
     текст и неизвестные команды без задержек и ответов уходят в модерацию.
     """
     router = Router(name="commands")
     router.message.middleware(CommandGate())
+    rename_lock = asyncio.Lock()
+
+    async def change_name(
+        message: Message, bot: Bot, command: CommandObject, db: aiosqlite.Connection | None = None
+    ) -> None:
+        async with rename_lock:
+            await cmd_change_name(message, bot, command, db)
+
+    router.message.register(
+        change_name, F.chat.type == "private", F.from_user.id == BRANDING_OWNER_ID,
+        Command("change_name"),
+    )
     bind_commands(router)
     return router
 
@@ -95,17 +111,55 @@ async def cmd_start(
     message: Message,
     app_settings: Settings | None = None,
     portal_store: PortalStore | None = None,
+    db: aiosqlite.Connection | None = None,
 ) -> None:
+    project_name = escape(await branding.project_name(db))
     if message.chat.type == "private":
         user_id = message.from_user.id if message.from_user else "—"
         await _remember_profile(message, portal_store)
         site_url = app_settings.site_url if app_settings is not None else DEFAULT_SITE_URL
         await message.answer(
-            ru.PORTAL_START.format(version=__version__, user_id=user_id, site_url=site_url),
+            ru.PORTAL_START.format(
+                project_name=project_name, version=__version__, user_id=user_id, site_url=site_url
+            ),
             reply_markup=portal_flow.start_keyboard(),
         )
         return
-    await message.answer(ru.START.format(version=__version__))
+    await message.answer(ru.START.format(project_name=project_name, version=__version__))
+
+
+async def cmd_change_name(
+    message: Message, bot: Bot, command: CommandObject, db: aiosqlite.Connection | None = None
+) -> None:
+    if (
+        message.chat.type != "private"
+        or getattr(message.from_user, "id", None) != BRANDING_OWNER_ID
+    ):
+        return
+    try:
+        name = branding.normalize_name(command.args or "")
+    except ValueError:
+        await message.answer(ru.BRANDING_USAGE)
+        return
+    if db is None:
+        await message.answer(ru.BRANDING_UNAVAILABLE)
+        return
+
+    try:
+        await branding.rename_project(db, name)
+    except sqlite3.Error:
+        logging.getLogger(__name__).exception("Не удалось сохранить название проекта")
+        await message.answer(ru.BRANDING_UNAVAILABLE)
+        return
+    try:
+        updated = await bot.set_my_name(name=name)
+    except (TelegramAPIError, TimeoutError):
+        logging.getLogger(__name__).warning("Telegram не подтвердил смену имени бота")
+        updated = False
+    reply = ru.BRANDING_CHANGED.format(name=escape(name))
+    if not updated:
+        reply += ru.BRANDING_TELEGRAM_PENDING
+    await message.answer(reply)
 
 
 async def _remember_profile(message: Message, portal_store: PortalStore | None) -> None:
