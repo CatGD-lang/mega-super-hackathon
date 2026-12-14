@@ -133,11 +133,14 @@ class SqlitePortalStore:
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self.conn = conn
 
-    async def register_account(self, telegram_id, password, *, now=None):
-        return await portal.register_account(self.conn, telegram_id, password, now=now)
+    async def register_account(self, telegram_id, email, password, *, now=None):
+        return await portal.register_account(self.conn, telegram_id, email, password, now=now)
 
-    async def authenticate(self, telegram_id, password):
-        return await portal.authenticate(self.conn, telegram_id, password)
+    async def authenticate(self, login, password):
+        return await portal.authenticate(self.conn, login, password)
+
+    async def get_account_email(self, telegram_id):
+        return await portal.get_account_email(self.conn, telegram_id)
 
     async def create_org(self, owner_id, *, name=None, now=None):
         return await portal.create_org(self.conn, owner_id, name=name, now=now)

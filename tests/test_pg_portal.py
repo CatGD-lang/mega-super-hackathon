@@ -28,6 +28,9 @@ NOW = 1_700_000_000
 OWNER = 555_000_111
 GUEST = 555_000_222
 CHAT = -1_001_234_567_890
+OWNER_EMAIL = "owner@example.com"
+GUEST_EMAIL = "guest@example.com"
+OWNER_PASSWORD = "Str0ng-Pass!42"
 
 pytestmark = pytest.mark.skipif(not available(), reason="SHIELD_PG_DSN не задан")
 
@@ -99,7 +102,7 @@ async def portal(pool: asyncpg.Pool) -> PgPortalStore:
 
 @pytest_asyncio.fixture
 async def owner(portal: PgPortalStore) -> int:
-    await portal.register_account(OWNER, "Str0ng-Pass!42", now=NOW)
+    await portal.register_account(OWNER, OWNER_EMAIL, OWNER_PASSWORD, now=NOW)
     return OWNER
 
 
@@ -123,27 +126,35 @@ async def test_implements_portal_store_protocol(pool: asyncpg.Pool) -> None:
 async def test_register_and_authenticate(
     portal: PgPortalStore, owner: int, pool: asyncpg.Pool
 ) -> None:
-    assert await portal.authenticate(OWNER, "Str0ng-Pass!42") == OWNER
+    assert await portal.authenticate(OWNER, OWNER_PASSWORD) == OWNER
 
     with pytest.raises(PortalError) as wrong_password:
         await portal.authenticate(OWNER, "Wr0ng-Pass!99")
     assert _error(wrong_password) == "bad_credentials"
 
     with pytest.raises(PortalError) as unknown:
-        await portal.authenticate(GUEST, "Str0ng-Pass!42")
+        await portal.authenticate(GUEST, OWNER_PASSWORD)
     assert _error(unknown) == "bad_credentials"
 
     with pytest.raises(PortalError) as duplicate:
-        await portal.register_account(OWNER, "Str0ng-Pass!42", now=NOW)
+        await portal.register_account(OWNER, "second@example.com", OWNER_PASSWORD, now=NOW)
     assert _error(duplicate) == "account_exists"
 
     with pytest.raises(PortalError) as weak:
-        await portal.register_account(GUEST, "short1", now=NOW)
+        await portal.register_account(GUEST, GUEST_EMAIL, "short1", now=NOW)
     assert _error(weak) == "weak_password"
 
     with pytest.raises(PortalError) as bad_id:
-        await portal.register_account(0, "Str0ng-Pass!42", now=NOW)
+        await portal.register_account(0, GUEST_EMAIL, OWNER_PASSWORD, now=NOW)
     assert _error(bad_id) == "bad_telegram_id"
+
+    with pytest.raises(PortalError) as bad_email:
+        await portal.register_account(GUEST, "not-an-email", OWNER_PASSWORD, now=NOW)
+    assert _error(bad_email) == "bad_email"
+
+    with pytest.raises(PortalError) as duplicate_email:
+        await portal.register_account(GUEST, " OWNER@example.com ", OWNER_PASSWORD, now=NOW)
+    assert _error(duplicate_email) == "email_exists"
 
     async with pool.acquire() as conn:
         stored = await conn.fetchval(
@@ -152,9 +163,63 @@ async def test_register_and_authenticate(
         created_at = await conn.fetchval(
             "SELECT created_at FROM portal_accounts WHERE telegram_id = $1", OWNER
         )
+        email = await conn.fetchval(
+            "SELECT email FROM portal_accounts WHERE telegram_id = $1", OWNER
+        )
     assert stored.startswith("$argon2id$")
     assert "Str0ng-Pass!42" not in stored
     assert created_at == NOW
+    assert email == OWNER_EMAIL
+
+
+async def test_login_by_email_and_get_account_email(
+    portal: PgPortalStore, owner: int, pool: asyncpg.Pool
+) -> None:
+    """Вход по email (регистр/пробелы не важны) и email в профиле."""
+    assert await portal.authenticate(OWNER_EMAIL, OWNER_PASSWORD) == OWNER
+    assert await portal.authenticate(f"  {OWNER_EMAIL.upper()} ", OWNER_PASSWORD) == OWNER
+    assert await portal.authenticate(str(OWNER), OWNER_PASSWORD) == OWNER
+    assert await portal.get_account_email(OWNER) == OWNER_EMAIL
+
+    with pytest.raises(PortalError) as unknown_email:
+        await portal.authenticate("nobody@example.com", OWNER_PASSWORD)
+    assert _error(unknown_email) == "bad_credentials"
+
+    with pytest.raises(PortalError) as garbage:
+        await portal.authenticate("without-at", OWNER_PASSWORD)
+    assert _error(garbage) == "bad_credentials"
+
+    # Старый аккаунт без почты (row-level: колонка nullable) входит по ID.
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO portal_accounts(telegram_id, password_hash, created_at) "
+            "SELECT $1, password_hash, $2 FROM portal_accounts WHERE telegram_id = $3",
+            GUEST,
+            NOW,
+            OWNER,
+        )
+    assert await portal.authenticate(GUEST, OWNER_PASSWORD) == GUEST
+    assert await portal.get_account_email(GUEST) is None
+    with pytest.raises(PortalError) as no_email:
+        await portal.authenticate(GUEST_EMAIL, OWNER_PASSWORD)
+    assert _error(no_email) == "bad_credentials"
+
+
+async def test_register_email_unique_index_catches_race(
+    portal: PgPortalStore, owner: int
+) -> None:
+    """Параллельные регистрации одного email — ровно один успех (409-код)."""
+    results = await asyncio.gather(
+        *[
+            portal.register_account(GUEST + i, "race@example.com", OWNER_PASSWORD, now=NOW)
+            for i in range(4)
+        ],
+        return_exceptions=True,
+    )
+    created = [row for row in results if row is None]
+    failed = [row for row in results if isinstance(row, BaseException)]
+    assert len(created) == 1, "email должен достаться ровно одному аккаунту"
+    assert all(_error_info(row) == "email_exists" for row in failed)
 
 
 # --- организации ------------------------------------------------------------
@@ -203,7 +268,7 @@ async def test_org_limit_survives_concurrent_creation(portal: PgPortalStore, own
 
 
 async def test_org_limit_with_many_parallel_requests(portal: PgPortalStore) -> None:
-    await portal.register_account(OWNER, "Str0ng-Pass!42", now=NOW)
+    await portal.register_account(OWNER, OWNER_EMAIL, OWNER_PASSWORD, now=NOW)
     results = await asyncio.gather(
         *[portal.create_org(OWNER, now=NOW + i) for i in range(MAX_ORGS_PER_OWNER + 2)],
         return_exceptions=True,

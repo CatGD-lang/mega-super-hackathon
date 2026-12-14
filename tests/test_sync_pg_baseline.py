@@ -99,7 +99,7 @@ async def test_pg_bot_event_is_visible_only_to_its_org(
     try:
         await worker.store.chats.get_or_create(CHAT_ID, title="Тестовый чат")
         for owner in (OWNER, FOREIGN_OWNER):
-            await worker.portal.register_account(owner, PASSWORD)
+            await worker.portal.register_account(owner, f"owner{owner}@example.com", PASSWORD)
             await worker.portal.create_org(owner, name=f"Организация {owner}")
         await worker.portal.link_chat(CHAT_ID, OWNER)
 
@@ -182,7 +182,7 @@ async def test_site_delete_routes_to_origin_and_reports_confirmed_outcome(
     try:
         await worker.store.chats.get_or_create(CHAT_ID, title="Тестовый чат")
         for owner in (OWNER, FOREIGN_OWNER):
-            await worker.portal.register_account(owner, PASSWORD)
+            await worker.portal.register_account(owner, f"owner{owner}@example.com", PASSWORD)
             await worker.portal.create_org(owner, name=f"Организация {owner}")
         await worker.portal.link_chat(CHAT_ID, OWNER)
         settings = Settings(bot_token=FAKE_TOKEN, allowed_chat_ids=(), database_path=sqlite_path)

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 
 import pytest
@@ -49,11 +50,11 @@ async def seeded(db):
         FOREIGN_CHAT, verdict="review", score=40, rule_id="spam_ad", now=base - 800
     )
 
-    await portal.register_account(db, OWNER, PASSWORD)
+    await portal.register_account(db, OWNER, "owner@example.com", PASSWORD)
     org = await portal.create_org(db, OWNER, "Щит · Университет")
     await portal.link_chat(db, ORG_CHAT, OWNER)
 
-    await portal.register_account(db, INVITEE, PASSWORD)
+    await portal.register_account(db, INVITEE, "invitee@example.com", PASSWORD)
     other = await portal.create_org(db, STRANGER, "Чужая")
 
     connect = await portal.create_connect_code(db, org["id"], OWNER)
@@ -80,13 +81,23 @@ def client(seeded) -> TestClient:
     return TestClient(create_app(seeded["path"]))
 
 
-def login(client: TestClient, telegram_id: int, password: str = PASSWORD):
-    return client.post("/api/auth/login", json={"telegram_id": telegram_id, "password": password})
+def login(client: TestClient, telegram_id: int | str, password: str = PASSWORD):
+    return client.post("/api/auth/login", json={"login": str(telegram_id), "password": password})
 
 
-def register(client: TestClient, telegram_id: int, password: str = PASSWORD):
+def register(
+    client: TestClient,
+    telegram_id: int,
+    password: str = PASSWORD,
+    email: str | None = None,
+):
     return client.post(
-        "/api/auth/register", json={"telegram_id": telegram_id, "password": password}
+        "/api/auth/register",
+        json={
+            "telegram_id": telegram_id,
+            "email": f"user{telegram_id}@example.com" if email is None else email,
+            "password": password,
+        },
     )
 
 
@@ -120,6 +131,7 @@ def test_register_sets_cookie_and_starts_empty(client, seeded) -> None:
     me = client.get("/api/auth/me").json()
     assert me["authenticated"] is True
     assert me["telegram_id"] == INVITEE + 100
+    assert me["email"] == f"user{INVITEE + 100}@example.com"
     assert me["orgs"] == []
     assert me["permissions"] == []
 
@@ -140,6 +152,50 @@ def test_register_sets_cookie_and_starts_empty(client, seeded) -> None:
 def test_register_rejects_weak_and_duplicate(client) -> None:
     assert register(client, INVITEE + 101, "short1").status_code == 400
     assert register(client, OWNER).status_code == 409
+    # Занятый email — тоже 409; кривой email — 400.
+    assert register(client, INVITEE + 102, email="owner@example.com").status_code == 409
+    assert register(client, INVITEE + 103, email="not-an-email").status_code == 400
+    assert register(client, INVITEE + 104, email="").status_code == 400
+
+
+def test_login_by_email_and_legacy_payload(client, seeded) -> None:
+    # Новый клиент: одно поле login — email или Telegram ID.
+    by_email = client.post(
+        "/api/auth/login", json={"login": " OWNER@example.com ", "password": PASSWORD}
+    )
+    assert by_email.status_code == 200
+    assert by_email.json()["email"] == "owner@example.com"
+    assert client.post(
+        "/api/auth/login", json={"login": str(OWNER), "password": PASSWORD}
+    ).status_code == 200
+
+    # Старые клиенты: {telegram_id, password} и {email, password}.
+    assert client.post(
+        "/api/auth/login", json={"telegram_id": OWNER, "password": PASSWORD}
+    ).status_code == 200
+    assert client.post(
+        "/api/auth/login", json={"email": "owner@example.com", "password": PASSWORD}
+    ).status_code == 200
+
+    assert client.post(
+        "/api/auth/login", json={"login": "nobody@example.com", "password": PASSWORD}
+    ).status_code == 401
+    assert client.post(
+        "/api/auth/login", json={"password": PASSWORD}
+    ).status_code == 400
+
+
+def test_legacy_account_without_email_logs_in_by_id(client, seeded) -> None:
+    with sqlite3.connect(seeded["path"]) as conn:
+        conn.execute(
+            "INSERT INTO portal_accounts(telegram_id, password_hash, created_at) "
+            "VALUES (?, ?, ?)",
+            (STRANGER + 1, portal.hash_password(PASSWORD), 1),
+        )
+    assert login(client, STRANGER + 1).status_code == 200
+    me = client.get("/api/auth/me").json()
+    assert me["telegram_id"] == STRANGER + 1
+    assert me["email"] is None
 
 
 def test_me_without_cookie(client) -> None:

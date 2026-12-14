@@ -30,7 +30,7 @@ async def seeded(db, tmp_path):
     repos = Repositories.from_connection(db)
     base = int(time.time())  # свежие метки: /api/dashboard считает окно от «сейчас»
     await repos.chats.get_or_create(CHAT_ID, title="Студенты · чат", now=base - 1000)
-    await portal.register_account(db, OWNER, PASSWORD)
+    await portal.register_account(db, OWNER, "owner@example.com", PASSWORD)
     await portal.create_org(db, OWNER, name="Студенты")
     await portal.link_chat(db, CHAT_ID, OWNER)
     await repos.filters.upsert(CHAT_ID, "keywords", weight=1.2, threshold=40)

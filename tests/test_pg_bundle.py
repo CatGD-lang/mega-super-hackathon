@@ -174,8 +174,10 @@ async def test_bundle_store_portal_analytics_really_answer(
     assert health["tables"]["chats"] == 1
 
     # Портал: аккаунт, вход и сессия — тем же бандлом, без сторонних клиентов.
-    await pg_bundle.portal.register_account(USER, PASSWORD, now=NOW)
+    await pg_bundle.portal.register_account(USER, "user@example.com", PASSWORD, now=NOW)
     assert await pg_bundle.portal.authenticate(USER, PASSWORD) == USER
+    assert await pg_bundle.portal.authenticate("user@example.com", PASSWORD) == USER
+    assert await pg_bundle.portal.get_account_email(USER) == "user@example.com"
     token = await pg_bundle.portal.create_session(USER, now=NOW)
     resolved = await pg_bundle.portal.resolve_session(token, now=NOW)
     assert resolved is not None

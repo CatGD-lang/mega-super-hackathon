@@ -11,7 +11,8 @@
 так же, как в эталонном ``app/db/pg/portal.py``.
 
 Термины:
-  * аккаунт — пара ``telegram_id`` + пароль; телеграм-id бот присылает в ЛС;
+  * аккаунт — ``telegram_id`` + обязательный email + пароль; телеграм-id бот
+    присылает в ЛС, вход на сайт — по ID или по email;
   * организация — набор чатов и участников; у владельца их до 10;
   * роль — набор прав (пресет из ``PRESETS`` или кастомная из БД);
   * код: ``connect`` (5 мин, владельцу для привязки аккаунта) или
@@ -24,6 +25,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -212,38 +214,159 @@ def normalize_telegram_id(raw: Any) -> int:
     return value
 
 
+# Почта — второй идентификатор входа. Ограничения намеренно консервативные:
+# одна «собака», непустые части, точка в домене и вменяемая длина. Полную
+# проверку RFC 5322 не делаем — доставляемость всё равно проверяется письмом,
+# а формат нужен лишь чтобы отсечь опечатки вроде «user@».
+MAX_EMAIL_LENGTH = 254
+MAX_EMAIL_LOCAL = 64
+_EMAIL_LOCAL_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$")
+_EMAIL_DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$")
+
+
+def normalize_email(raw: Any) -> str:
+    """Привести email к каноническому виду: trim + нижний регистр.
+
+    Хранится и сравнивается только каноническая форма, поэтому
+    ``User@Example.COM `` и ``user@example.com`` — один аккаунт. Неверный
+    формат — ``PortalError("bad_email")``: API отдаёт 400.
+    """
+    value = raw.strip().lower() if isinstance(raw, str) else ""
+    if not value:
+        raise PortalError("bad_email", "укажите email")
+    if len(value) > MAX_EMAIL_LENGTH:
+        raise PortalError("bad_email", "слишком длинный email")
+    local, _, domain = value.rpartition("@")
+    if not local or not domain:
+        raise PortalError("bad_email", "email должен быть вида name@example.com")
+    if len(local) > MAX_EMAIL_LOCAL or not _EMAIL_LOCAL_RE.fullmatch(local):
+        raise PortalError("bad_email", "некорректный email")
+    if not _EMAIL_DOMAIN_RE.fullmatch(domain) or ".." in value:
+        raise PortalError("bad_email", "некорректный домен email")
+    return value
+
+
+def looks_like_email(raw: str) -> bool:
+    """Похоже ли поле входа на email (есть ``@``), а не на Telegram ID."""
+    return "@" in raw
+
+
+def login_identifier(login: Any = None, telegram_id: Any = None, email: Any = None) -> Any:
+    """Выбрать единственный идентификатор входа из полей запроса.
+
+    Новый клиент шлёт ``login`` (одно поле «Telegram ID или email»), старый —
+    ``telegram_id``, некоторые — ``email``. Приоритет: ``login`` -> ``telegram_id``
+    -> ``email``; пустые значения пропускаются. Ничего не выбрано — ``bad_login``
+    (400): это ошибка запроса, а не неверные учётные данные.
+    """
+    for candidate in (login, telegram_id, email):
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        if isinstance(candidate, str) and not candidate.strip():
+            continue
+        return candidate.strip() if isinstance(candidate, str) else candidate
+    raise PortalError("bad_login", "укажите Telegram ID или email")
+
+
+
 # --- Аккаунты -----------------------------------------------------------------
 
 
 async def register_account(
     conn: aiosqlite.Connection,
     telegram_id: int,
+    email: str,
     password: str,
     *,
     now: int | None = None,
 ) -> None:
     telegram_id = normalize_telegram_id(telegram_id)
+    email = normalize_email(email)
     check_password_strength(password)
     async with conn.execute(
         "SELECT 1 FROM portal_accounts WHERE telegram_id = ?", (telegram_id,)
     ) as cur:
         if await cur.fetchone() is not None:
             raise PortalError("account_exists", "аккаунт уже зарегистрирован")
-    await conn.execute(
-        "INSERT INTO portal_accounts(telegram_id, password_hash, created_at) VALUES (?, ?, ?)",
-        (
-            telegram_id,
-            # Argon2id намеренно «дорогой» (64 МиБ, 3 прохода): десятки
-            # миллисекунд в event loop заблокировали бы остальные запросы.
-            await asyncio.to_thread(hash_password, password),
-            _now(now),
-        ),
-    )
+    # Проверка до вставки — чтобы отдать понятный код; уникальный индекс
+    # на таблице остаётся вторым рубежом против гонки двух регистраций.
+    async with conn.execute(
+        "SELECT 1 FROM portal_accounts WHERE email = ?", (email,)
+    ) as cur:
+        if await cur.fetchone() is not None:
+            raise PortalError("email_exists", "этот email уже зарегистрирован")
+    try:
+        await conn.execute(
+            "INSERT INTO portal_accounts(telegram_id, email, password_hash, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                telegram_id,
+                email,
+                # Argon2id намеренно «дорогой» (64 МиБ, 3 прохода): десятки
+                # миллисекунд в event loop заблокировали бы остальные запросы.
+                await asyncio.to_thread(hash_password, password),
+                _now(now),
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        await conn.rollback()
+        raise PortalError("email_exists", "этот email уже зарегистрирован") from exc
     await conn.commit()
 
 
-async def authenticate(conn: aiosqlite.Connection, telegram_id: int, password: str) -> int:
-    telegram_id = normalize_telegram_id(telegram_id)
+async def account_telegram_id_by_email(conn: aiosqlite.Connection, email: str) -> int | None:
+    """Telegram ID по уже нормализованному email; ``None`` если не найден."""
+    async with conn.execute(
+        "SELECT telegram_id FROM portal_accounts WHERE email = ?", (email,)
+    ) as cur:
+        row = await cur.fetchone()
+    return None if row is None else int(row["telegram_id"])
+
+
+async def get_account_email(conn: aiosqlite.Connection, telegram_id: int) -> str | None:
+    """Email аккаунта (``None`` у старых аккаунтов, созданных до почты)."""
+    async with conn.execute(
+        "SELECT email FROM portal_accounts WHERE telegram_id = ?", (telegram_id,)
+    ) as cur:
+        row = await cur.fetchone()
+    return None if row is None or row["email"] is None else str(row["email"])
+
+
+async def resolve_login(conn: aiosqlite.Connection, login: Any) -> int:
+    """Telegram ID по строке входа: числа — как ID, с ``@`` — как email.
+
+    Старые аккаунты без почты входят по ID и работают без изменений.
+    Неверная строка/неизвестный аккаунт — ``bad_credentials`` (401): форма
+    ответа не подсказывает, что именно не подошло.
+    """
+    try:
+        if isinstance(login, bool):
+            raise ValueError
+        if isinstance(login, int):
+            return normalize_telegram_id(login)
+        text = str(login).strip()
+        if not text:
+            raise ValueError
+        if looks_like_email(text):
+            found = await account_telegram_id_by_email(conn, normalize_email(text))
+            if found is None:
+                raise PortalError("bad_credentials", "неверный id или пароль")
+            return found
+        return normalize_telegram_id(int(text))
+    except (PortalError, TypeError, ValueError) as exc:
+        if isinstance(exc, PortalError) and exc.code == "bad_credentials":
+            raise
+        raise PortalError("bad_credentials", "неверный id или пароль") from exc
+
+
+async def authenticate(conn: aiosqlite.Connection, login: Any, password: str) -> int:
+    """Проверить пароль и вернуть Telegram ID.
+
+    ``login`` — Telegram ID (int или строка из цифр) либо email. Старый
+    вызов ``authenticate(conn, 123, pw)`` и вход ``"user@example.com"``
+    проходят через одно и то же разрешение идентификатора.
+    """
+    telegram_id = await resolve_login(conn, login)
     async with conn.execute(
         "SELECT password_hash FROM portal_accounts WHERE telegram_id = ?", (telegram_id,)
     ) as cur:

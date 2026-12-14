@@ -359,7 +359,7 @@ async def portal_client(db) -> TestClient:
     from app.services import portal
     from web.app import create_app
 
-    await portal.register_account(db, TELEGRAM_ID, PORTAL_PASSWORD)
+    await portal.register_account(db, TELEGRAM_ID, "portal@example.com", PORTAL_PASSWORD)
     cur = await db.execute("PRAGMA database_list")
     path = (await cur.fetchall())[0]["file"]
     # Прод-режим: cookie сессии обязана быть Secure (флаг SHIELD_COOKIE_SECURE).

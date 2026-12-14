@@ -296,8 +296,10 @@ async def check_immunities(store: Any) -> None:
 
 
 async def check_portal_core(portal: Any) -> None:
-    await portal.register_account(USER, "Secret123", now=NOW)
+    await portal.register_account(USER, "user@example.com", "Secret123", now=NOW)
     assert await portal.authenticate(USER, "Secret123") == USER
+    assert await portal.authenticate("user@example.com", "Secret123") == USER
+    assert await portal.get_account_email(USER) == "user@example.com"
     org = await portal.create_org(USER, name="Org A", now=NOW)
     assert org["name"] == "Org A"
     assert [row["id"] for row in await portal.list_orgs(USER)] == [org["id"]]
@@ -323,8 +325,8 @@ async def check_analytics_scope(store: Any, analytics: Any, portal: Any) -> None
     """
     await store.chats.get_or_create(CHAT, title="Org A chat", now=NOW)
     await store.chats.get_or_create(CHAT + 1, title="Org B chat", now=NOW)
-    await portal.register_account(USER, "Secret123", now=NOW)
-    await portal.register_account(OTHER, "Secret123", now=NOW)
+    await portal.register_account(USER, "user@example.com", "Secret123", now=NOW)
+    await portal.register_account(OTHER, "other@example.com", "Secret123", now=NOW)
     org_a = await portal.create_org(USER, name="Org A", now=NOW)
     org_b = await portal.create_org(OTHER, name="Org B", now=NOW)
     assert await portal.link_chat(CHAT, USER, now=NOW) == org_a["id"]
