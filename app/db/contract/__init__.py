@@ -19,6 +19,7 @@ from app.db.contract.errors import (
 from app.db.contract.models import (
     Chat,
     ChatFilter,
+    ChatRole,
     ChatRule,
     Event,
     Immunity,
@@ -52,6 +53,7 @@ __all__ = [
     "AnalyticsStore",
     "Chat",
     "ChatFilter",
+    "ChatRole",
     "ChatRule",
     "ChatStore",
     "Conflict",

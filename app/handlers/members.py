@@ -16,6 +16,7 @@ from aiogram.enums import ChatMemberStatus
 from aiogram.types import ChatMemberUpdated
 
 from app.db.repositories import Repositories
+from app.services.chat_roles import ChatRoleIndex
 
 logger = logging.getLogger(__name__)
 
@@ -66,3 +67,17 @@ async def on_member_update(event: ChatMemberUpdated, bot: Bot, repos: Repositori
         )
     except Exception:
         logger.exception("seen_users: не удалось записать %s в чате %s", user.id, event.chat.id)
+    # Роль в чате меняется этим же событием: повышение сразу даёт иммунитет
+    # от модерации, понижение — сразу его снимает. Без этого пришлось бы
+    # ждать TTL индекса ролей.
+    roles = getattr(repos, "chat_roles", None)
+    if roles is not None:
+        index = ChatRoleIndex(roles)
+        if _is_member(event.new_chat_member):
+            await index.record_status(
+                event.chat.id, user.id, event.new_chat_member.status
+            )
+        else:
+            # Вышел или исключён: админом быть не может, а старую запись
+            # «administrator» держать нельзя — сбрасываем её.
+            await index.forget(event.chat.id, user.id)

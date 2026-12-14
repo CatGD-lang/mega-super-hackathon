@@ -22,6 +22,7 @@ from aiogram.types import (
 
 from app.db.event_provenance import trusted_bot_id
 from app.filters.chat import SupportedChatFilter
+from app.services.chat_roles import sender_is_chat_admin
 from app.services.moderation import ModerationRequest, ModerationService
 
 
@@ -57,13 +58,15 @@ async def on_message(
     moderation: ModerationService,
     seen_user_is_new: bool = False,
     bot: Bot | None = None,
+    repos: object | None = None,
 ) -> None:
     """Обработать новое сообщение.
 
     ``seen_user_is_new`` выставляет ``SeenUsersMiddleware``: оно говорит,
     что автор пишет в этот чат впервые (для политики первого сообщения).
     ``bot`` кладёт диспетчер: это доверенный источник ``Bot.id`` для
-    provenance события, payload апдейта для этого не читается.
+    provenance события, payload апдейта для этого не читается. ``repos`` —
+    хранилище индекса ролей: по нему определяется, админ ли автор.
     """
     await moderation.handle(
         _build_request(
@@ -71,6 +74,7 @@ async def on_message(
             is_edit=False,
             is_first_message=seen_user_is_new,
             bot_id=trusted_bot_id(bot),
+            sender_is_admin=await _sender_is_admin(bot, message, repos),
         )
     )
 
@@ -79,9 +83,32 @@ async def on_edited_message(
     message: Message,
     moderation: ModerationService,
     bot: Bot | None = None,
+    repos: object | None = None,
 ) -> None:
     """Обработать изменённое сообщение с учётом ``chats.edit_policy``."""
-    await moderation.handle(_build_request(message, is_edit=True, bot_id=trusted_bot_id(bot)))
+    await moderation.handle(
+        _build_request(
+            message,
+            is_edit=True,
+            bot_id=trusted_bot_id(bot),
+            sender_is_admin=await _sender_is_admin(bot, message, repos),
+        )
+    )
+
+
+async def _sender_is_admin(
+    bot: Bot | None,
+    message: Message,
+    repos: object | None,
+) -> bool:
+    """Админ ли автор; нет доступа к индексу — считаем, что нет (fail-closed).
+
+    Хранилища может не быть (прямой вызов в тестах, усечённая подмена
+    репозиториев): тогда срабатывает только то, что Telegram сообщил сам
+    (анонимный админ), а обычный участник остаётся обычным участником.
+    """
+    roles = getattr(repos, "chat_roles", None)
+    return await sender_is_chat_admin(bot, message, roles)
 
 
 def _build_request(
@@ -90,6 +117,7 @@ def _build_request(
     is_edit: bool,
     is_first_message: bool = False,
     bot_id: int | None = None,
+    sender_is_admin: bool = False,
 ) -> ModerationRequest:
     text = message.text or message.caption or ""
     user = message.from_user
@@ -109,6 +137,7 @@ def _build_request(
         is_first_message=is_first_message,
         is_edit=is_edit,
         bot_id=bot_id,
+        sender_is_admin=sender_is_admin,
     )
 
 

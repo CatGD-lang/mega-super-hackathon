@@ -110,6 +110,10 @@ class SqliteStore:
     def queue_store(self) -> SqliteQueueStore:
         return SqliteQueueStore(self._repos)
 
+    @property
+    def chat_roles(self) -> repos.ChatRoleRepository:
+        return self._repos.chat_roles
+
     # -- lifecycle ---------------------------------------------------------
     async def ping(self) -> bool:
         try:

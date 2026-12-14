@@ -165,6 +165,28 @@ class SeenUser:
 
 
 @dataclass(frozen=True, slots=True)
+class ChatRole:
+    """Последний известный статус участника в чате Telegram.
+
+    ``status`` — значение ``ChatMemberStatus`` (``creator``, ``administrator``…),
+    ``is_admin`` — True только для владельца/администратора. Это кеш ответа
+    Telegram, а не роль сотрудника (``staff``) и не роль организации.
+    """
+
+    chat_id: int
+    user_id: int
+    status: str
+    is_admin: bool
+    checked_at: int
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> ChatRole:
+        data = dict(row)
+        data["is_admin"] = bool(data["is_admin"])
+        return cls(**data)
+
+
+@dataclass(frozen=True, slots=True)
 class PunishmentRecord:
     id: int
     chat_id: int
