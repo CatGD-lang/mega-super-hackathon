@@ -36,6 +36,7 @@ from pydantic import BaseModel, Field
 from app.db.factory import create_store, resolve_backend
 from app.services import portal
 from web import db_api
+from web.feed_actions import feed_actions_router
 from web.message_feed import message_feed_router
 from web.runtime import LegacyProbe
 from web.runtime import install as install_runtime
@@ -47,6 +48,10 @@ WEB_DIR = Path(__file__).resolve().parent
 SITE_DIR = WEB_DIR / "site"
 
 SESSION_COOKIE = "portal_sid"
+
+#: GET, на которых CSRF-cookie выдаётся даже при выключенном ``SHIELD_CSRF``.
+#: Нужны эндпоинтам, которые требуют CSRF всегда (ручные действия ленты).
+CSRF_ISSUE_PATHS = frozenset({"/api/auth/me", "/api/message-feed/chats"})
 
 # Сколько соединений держать в пуле PostgreSQL (режим контракта).
 DEFAULT_PG_POOL = 10
@@ -215,6 +220,7 @@ def create_app(
         probe=_probe,
         csrf=app.state.csrf_required,
         allowed_origins=_allowed_origins_from_env(),
+        csrf_paths=CSRF_ISSUE_PATHS,
     )
 
     if contract_mode:
@@ -232,6 +238,7 @@ def create_app(
         return app
 
     app.include_router(message_feed_router(resolved))
+    app.include_router(feed_actions_router(resolved))
 
     async def _fetch(call: Any) -> Any:
         """Открыть read-only соединение, выполнить запрос, закрыть."""
@@ -297,7 +304,10 @@ def create_app(
             "active_org_id": active_org_id,
             "role_key": role_key,
             "permissions": permissions,
-            "capabilities": {"message_feed": portal.PERM_MODERATE in permissions},
+            "capabilities": {
+                "message_feed": portal.PERM_MODERATE in permissions,
+                "message_feed_actions": portal.PERM_MODERATE in permissions,
+            },
         }
 
     # --- Здоровье ----------------------------------------------------------

@@ -28,6 +28,7 @@ from app.middlewares.seen_users import SeenUsersMiddleware
 from app.services.actions import ActionExecutor
 from app.services.cooldown import Cooldown
 from app.services.feed import FeedCaptureService, purge_feed
+from app.services.feed_actions import FeedActionConsumer
 from app.services.lockdown import LockdownService
 from app.services.moderation import ModerationService
 from app.services.telegram_executor import TelegramActionExecutor
@@ -54,7 +55,10 @@ class App:
     router: object | None = None
     # Захват сообщений в ленту демо-сайта; ``None``, если лента не собиралась.
     feed: FeedCaptureService | None = None
+    # Потребитель очереди ручных действий ленты; ``None`` в точечных сборках.
+    feed_actions: FeedActionConsumer | None = None
     _maintenance: asyncio.Task[None] | None = None
+    _feed_actions_task: asyncio.Task[None] | None = None
 
     def start_maintenance(self) -> None:
         """Фоновые задачи: снятие истёкших блокировок без участия админа.
@@ -65,6 +69,18 @@ class App:
         """
         if self._maintenance is None:
             self._maintenance = asyncio.create_task(self._expire_loop())
+        if self.feed_actions is not None and self._feed_actions_task is None:
+            self._feed_actions_task = asyncio.create_task(self._feed_actions_loop())
+
+    async def _feed_actions_loop(self) -> None:
+        """Единственный потребитель очереди: отдельное соединение и свои паузы."""
+        assert self.feed_actions is not None
+        try:
+            await self.feed_actions.run_forever()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("цикл ручных действий ленты остановился")
 
     async def _expire_loop(self) -> None:
         while True:
@@ -95,6 +111,15 @@ class App:
                 logger.exception("не удалось почистить ленту сообщений")
 
     async def close(self) -> None:
+        if self._feed_actions_task is not None:
+            self._feed_actions_task.cancel()
+            try:
+                await self._feed_actions_task
+            except asyncio.CancelledError:
+                pass
+            self._feed_actions_task = None
+        if self.feed_actions is not None:
+            await self.feed_actions.close()
         if self.feed is not None:
             # Незавершённые загрузки медиа держат соединение: снимаем их до conn.
             await self.feed.close()
@@ -237,6 +262,13 @@ async def build_app(settings: Settings) -> App:
     await executor.start()
     router = create_llm_router()
     feed = FeedCaptureService(conn, bot=bot)
+    # Очередь ручных действий живёт на отдельном соединении: её транзакция
+    # захвата не конкурирует с записями репозиториев/ленты этого процесса.
+    feed_actions = FeedActionConsumer(
+        bot,
+        db_path=settings.database_path,
+        allowed_chat_ids=settings.allowed_chat_ids,
+    )
     return App(
         settings=settings,
         conn=conn,
@@ -247,4 +279,5 @@ async def build_app(settings: Settings) -> App:
         executor=executor,
         router=router,
         feed=feed,
+        feed_actions=feed_actions,
     )
