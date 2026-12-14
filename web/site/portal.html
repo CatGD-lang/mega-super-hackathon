@@ -16,8 +16,10 @@
     .portal-brand svg { width: 30px; height: 33px; color: var(--accent); }
     .portal-brand small { display: block; font-weight: 500; color: var(--muted, #5c6f86); font-size: 12px; }
     .portal-nav { display: flex; gap: 8px; flex-wrap: wrap; }
-    .portal-main { max-width: 1080px; margin: 0 auto; padding: 28px 20px 64px; display: grid; gap: 20px; }
-    .portal-grid { display: grid; gap: 20px; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
+    .portal-main { max-width: 1080px; margin: 0 auto; padding: 28px 20px 40px; display: grid; gap: var(--section-gap); }
+    .portal-stack { display: grid; gap: var(--section-gap); }
+    .portal-card-stack { display: grid; gap: var(--group-gap); }
+    .portal-grid { display: grid; gap: var(--section-gap); grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
     @media (max-width: 860px) { .portal-grid { grid-template-columns: 1fr; } }
     .portal-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
       box-shadow: var(--shadow-sm); padding: 20px; }
@@ -33,21 +35,22 @@
       border-radius: 10px; background: #fff; color: var(--text); }
     .portal-form input:focus, .portal-form select:focus { outline: 2px solid var(--accent-line); border-color: var(--accent); }
     .portal-hint { font-size: 12px; color: #5c6f86; }
-    .portal-status { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; font-size: 14px;
+    .portal-status { padding: 10px 14px; border-radius: 10px; font-size: 14px;
       background: var(--slate-soft); color: #33475f; border: 1px solid var(--line); }
     .portal-status.is-error { background: var(--red-soft); border-color: var(--red-line); color: var(--red); }
     .portal-status.is-success { background: var(--green-soft); border-color: var(--green-line); color: var(--green); }
     .org-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
     .org-chips { display: flex; gap: 8px; flex-wrap: wrap; }
+    .org-chips:empty { display: none; }
     .org-chip { font: inherit; font-size: 13px; padding: 7px 12px; border-radius: 999px; cursor: pointer;
       border: 1px solid var(--line-strong); background: #fff; color: #33475f; }
     .org-chip.is-active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-strong); font-weight: 600; }
-    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--group-gap); }
     @media (max-width: 640px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .kpi { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: var(--bg-deep); }
     .kpi strong { display: block; font-size: 24px; color: var(--navy); }
     .kpi span { font-size: 12px; color: #5c6f86; }
-    .empty-state { margin-top: 16px; padding: 22px; text-align: center; border: 1px dashed var(--line-strong);
+    .empty-state { padding: 22px; text-align: center; border: 1px dashed var(--line-strong);
       border-radius: 12px; background: #fbfdff; }
     .empty-state strong { display: block; font-size: 16px; color: var(--navy); margin-bottom: 6px; }
     .empty-state p { margin: 0 auto; max-width: 460px; }
@@ -132,8 +135,8 @@
     </section>
 
     <!-- Кабинет -->
-    <section id="account-view" hidden>
-      <div class="portal-card">
+    <section class="portal-stack" id="account-view" hidden>
+      <div class="portal-card portal-card-stack">
         <div class="org-bar">
           <div>
             <h2>Организации</h2>
@@ -143,7 +146,7 @@
           <button class="btn btn-ghost btn-sm" type="button" id="logout">Выйти</button>
         </div>
 
-        <div class="org-chips" id="org-list" style="margin-top: 14px"></div>
+        <div class="org-chips" id="org-list"></div>
 
         <div class="empty-state" id="org-empty" hidden>
           <strong>Организаций пока нет</strong>
@@ -151,7 +154,7 @@
             и получите код подключения. Затем введите код ниже — организация появится здесь.</p>
         </div>
 
-        <div class="portal-grid" style="margin-top: 18px" id="org-actions">
+        <div class="portal-grid" id="org-actions">
           <form class="portal-form" id="create-org">
             <label>Новая организация
               <input id="new-org-name" type="text" maxlength="120" placeholder="Например, «Щит · Университет»">
@@ -169,7 +172,7 @@
         </div>
       </div>
 
-      <div class="portal-card" id="org-panel" hidden style="margin-top: 20px">
+      <div class="portal-card portal-card-stack" id="org-panel" hidden>
         <div class="org-bar">
           <div>
             <h2 id="org-name">—</h2>
@@ -177,7 +180,7 @@
           </div>
         </div>
 
-        <form class="portal-form" id="rename-org" hidden style="margin-top: 12px">
+        <form class="portal-form" id="rename-org" hidden>
           <label>Название организации
             <input id="org-rename-name" type="text" maxlength="120" required>
           </label>
@@ -197,7 +200,7 @@
             кто его добавил. После этого здесь появятся события, карантин и участники.</p>
         </div>
 
-        <div class="portal-grid" style="margin-top: 20px">
+        <div class="portal-grid">
           <div>
             <h3 style="margin: 0 0 6px; font-size: 15px; color: var(--navy)">Роли и коды входа</h3>
             <p class="portal-hint" style="margin-bottom: 8px">Код приглашения даёт человеку вход в эту панель с выбранными правами.</p>

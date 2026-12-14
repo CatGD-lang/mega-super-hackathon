@@ -28,6 +28,8 @@
   --slate-soft: #eef2f7;
   --radius: 12px;
   --radius-sm: 10px;
+  --section-gap: 24px;
+  --group-gap: 16px;
   --shadow-sm: 0 1px 2px rgba(15, 39, 71, 0.04);
   --shadow-md: 0 16px 40px -28px rgba(15, 39, 71, 0.4);
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Roboto", "Helvetica Neue", Arial, sans-serif;
@@ -1228,6 +1230,9 @@ img, svg {
   width: 100%;
   max-width: 1480px;
   flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--section-gap);
   margin: 0 auto;
   padding: 26px 28px 34px;
 }
@@ -1237,7 +1242,6 @@ img, svg {
   align-items: flex-end;
   justify-content: space-between;
   gap: 24px;
-  margin-bottom: 22px;
 }
 
 .page-head-main {
@@ -1357,8 +1361,7 @@ img, svg {
 .stats-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
-  margin-bottom: 18px;
+  gap: var(--group-gap);
 }
 
 .stat-card {
@@ -1454,8 +1457,7 @@ img, svg {
 .dashboard-main-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
-  gap: 18px;
-  margin-bottom: 18px;
+  gap: var(--group-gap);
 }
 
 .dashboard-three-grid {
@@ -2338,7 +2340,6 @@ img, svg {
 }
 
 .filter-card {
-  margin-bottom: 18px;
   padding: 14px 16px;
 }
 
@@ -2353,6 +2354,10 @@ img, svg {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.filter-actions:has(> button:only-child[hidden]) {
+  display: none;
 }
 
 .filter-summary {
@@ -4634,6 +4639,11 @@ body.drawer-open .drawer {
 }
 
 @media (max-width: 760px) {
+  :root {
+    --section-gap: 18px;
+    --group-gap: 12px;
+  }
+
   .topbar-right {
     gap: 6px;
   }
@@ -4926,14 +4936,15 @@ body.drawer-open .drawer {
 
 /* --- Лента сообщений (messages.html) ---------------------------------- */
 
+.messages-card > .card-body {
+  display: grid;
+  gap: var(--group-gap);
+}
+
 .feed-tools {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.feed-status {
-  margin-bottom: 12px;
 }
 
 .feed-status:empty {
@@ -4949,7 +4960,7 @@ body.drawer-open .drawer {
 .feed-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--group-gap);
   min-height: 24px;
 }
 
