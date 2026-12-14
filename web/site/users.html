@@ -30,8 +30,8 @@
       </a>
 
       <div class="sidebar-tenant">
-        <div class="sidebar-tenant-label">Текущий чат</div>
-        <div class="sidebar-tenant-name">Академия ТОП</div>
+        <div class="sidebar-tenant-label">Организация</div>
+        <div class="sidebar-tenant-name">Организация</div>
         <div class="sidebar-tenant-meta">
           <span class="sidebar-plan"></span>
         </div>
@@ -82,6 +82,13 @@
           
         </a>
         
+        <div class="nav-label">Аккаунт</div>
+
+        <a class="nav-item" href="portal.html">
+          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-building"></use></svg></span>
+          <span class="nav-text">Кабинет организации</span>
+        </a>
+
       </nav>
 
       <div class="sidebar-foot">
@@ -108,11 +115,11 @@
         <div class="topbar-right">
           
 
-          <div class="topbar-user" title="admin@academy-top.ru · Админ чата">
-            <span class="avatar">ИС</span>
+          <div class="topbar-user" title="Профиль">
+            <span class="avatar">—</span>
             <span class="user-meta">
-              <span class="user-name">Ирина Соколова</span>
-              <span class="user-role">Админ чата</span>
+              <span class="user-name">—</span>
+              <span class="user-role">—</span>
             </span>
           </div>
 
@@ -124,239 +131,7 @@
       </header>
 
       <main class="content" id="main-content">
-        <div class="page-head">
-          <div class="page-head-main">
-            <div class="page-eyebrow"><span class="eyebrow-dot"></span>Доступ сотрудников · Академия ТОП</div>
-            <h1 class="page-title">Пользователи</h1>
-            <p class="page-subtitle">Сотрудники чата, их роли и последняя активность. Публичной регистрации нет.</p>
-          </div>
-          <div class="page-actions">
-            
-  <span class="badge badge-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-users"></use></svg> 5 в чате</span>
-  <button class="btn btn-primary btn-sm" type="button" data-modal-open="user-modal"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg> Пригласить пользователя</button>
-
-          </div>
-        </div>
-
-        
-<section class="user-stats">
-  <article class="mini-stat">
-    <span class="mini-stat-icon mini-stat-blue"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-users"></use></svg></span>
-    <div><span class="mini-stat-value">5</span><span class="mini-stat-label">всего сотрудников</span></div>
-  </article>
-  <article class="mini-stat">
-    <span class="mini-stat-icon mini-stat-green"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-check-circle"></use></svg></span>
-    <div><span class="mini-stat-value">3</span><span class="mini-stat-label">активны</span></div>
-  </article>
-  <article class="mini-stat">
-    <span class="mini-stat-icon mini-stat-amber"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-mail"></use></svg></span>
-    <div><span class="mini-stat-value">1</span><span class="mini-stat-label">ожидают входа</span></div>
-  </article>
-  <article class="mini-stat">
-    <span class="mini-stat-icon mini-stat-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg></span>
-    <div><span class="mini-stat-value">4</span><span class="mini-stat-label">роли доступа</span></div>
-  </article>
-</section>
-
-<section class="card users-card">
-  <div class="card-head users-card-head">
-    <div>
-      <h2>Сотрудники чата</h2>
-      <p class="card-subtitle">Роль определяет доступ к разделам кабинета</p>
-    </div>
-    <div class="input-with-icon input-with-icon-sm users-search">
-      <span class="input-icon" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg></span>
-      <input class="input input-sm" type="search" placeholder="Поиск по имени или почте" aria-label="Поиск пользователей" data-table-filter="users-table">
-    </div>
-  </div>
-
-  <div class="users-toolbar">
-    <div class="chips" data-role-filter="users-table" role="group" aria-label="Фильтр по роли">
-      <button class="chip active" type="button" data-role="all">Все</button>
-      <button class="chip" type="button" data-role="tenant_admin">Администраторы</button>
-      <button class="chip" type="button" data-role="moderator">Модераторы</button>
-      <button class="chip" type="button" data-role="auditor">Аудиторы</button>
-    </div>
-    <span class="toolbar-note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg> Пользователи создаются только внутри текущего чата.</span>
-  </div>
-
-  <div class="table-wrap">
-    <table class="table table-roomy" id="users-table">
-      <caption class="sr-only">Пользователи чата</caption>
-      <thead>
-        <tr>
-          <th>Сотрудник</th>
-          <th>Почта</th>
-          <th>Роль</th>
-          <th>Статус</th>
-          <th>Последний вход</th>
-          <th>Создан</th>
-          <th></th>
-        </tr>
-      </thead>
-      <tbody>
-        
-        <tr data-role="tenant_admin">
-          <td>
-            <div class="user-cell">
-              <span class="user-avatar">И</span>
-              <span class="cell-main">Ирина Соколова</span>
-            </div>
-          </td>
-          <td><span class="cell-sub">admin@academy-top.ru</span></td>
-          <td><span class="badge badge-green">Админ чата</span></td>
-          <td><span class="badge badge-green"><span class="badge-dot"></span>Активен</span></td>
-          <td>05.12.2026 08:12</td>
-          <td>12.09.2026</td>
-          <td class="cell-tail">
-            <div class="row-actions">
-              <button class="btn btn-ghost btn-xs" type="button">Изменить</button>
-              
-              <button class="btn btn-ghost btn-xs btn-text-danger" type="button" data-confirm data-confirm-title="Деактивировать пользователя?" data-confirm-text="Ирина Соколова потеряет доступ к кабинету. Активные сессии будут завершены." data-confirm-done="Пользователь Ирина Соколова деактивирован.">Деактивировать</button>
-              
-            </div>
-          </td>
-        </tr>
-        
-        <tr data-role="moderator">
-          <td>
-            <div class="user-cell">
-              <span class="user-avatar">П</span>
-              <span class="cell-main">Павел Морозов</span>
-            </div>
-          </td>
-          <td><span class="cell-sub">moderator@academy-top.ru</span></td>
-          <td><span class="badge badge-amber">Модератор</span></td>
-          <td><span class="badge badge-green"><span class="badge-dot"></span>Активен</span></td>
-          <td>05.12.2026 09:40</td>
-          <td>14.09.2026</td>
-          <td class="cell-tail">
-            <div class="row-actions">
-              <button class="btn btn-ghost btn-xs" type="button">Изменить</button>
-              
-              <button class="btn btn-ghost btn-xs btn-text-danger" type="button" data-confirm data-confirm-title="Деактивировать пользователя?" data-confirm-text="Павел Морозов потеряет доступ к кабинету. Активные сессии будут завершены." data-confirm-done="Пользователь Павел Морозов деактивирован.">Деактивировать</button>
-              
-            </div>
-          </td>
-        </tr>
-        
-        <tr data-role="auditor">
-          <td>
-            <div class="user-cell">
-              <span class="user-avatar">Е</span>
-              <span class="cell-main">Елена Ветрова</span>
-            </div>
-          </td>
-          <td><span class="cell-sub">auditor@academy-top.ru</span></td>
-          <td><span class="badge badge-slate">Аудитор</span></td>
-          <td><span class="badge badge-green"><span class="badge-dot"></span>Активен</span></td>
-          <td>04.12.2026 17:22</td>
-          <td>01.10.2026</td>
-          <td class="cell-tail">
-            <div class="row-actions">
-              <button class="btn btn-ghost btn-xs" type="button">Изменить</button>
-              
-              <button class="btn btn-ghost btn-xs btn-text-danger" type="button" data-confirm data-confirm-title="Деактивировать пользователя?" data-confirm-text="Елена Ветрова потеряет доступ к кабинету. Активные сессии будут завершены." data-confirm-done="Пользователь Елена Ветрова деактивирован.">Деактивировать</button>
-              
-            </div>
-          </td>
-        </tr>
-        
-        <tr data-role="moderator">
-          <td>
-            <div class="user-cell">
-              <span class="user-avatar">Д</span>
-              <span class="cell-main">Дмитрий Орлов</span>
-            </div>
-          </td>
-          <td><span class="cell-sub">d.orlov@academy-top.ru</span></td>
-          <td><span class="badge badge-amber">Модератор</span></td>
-          <td><span class="badge badge-blue"><span class="badge-dot"></span>Приглашён</span></td>
-          <td>ещё не входил</td>
-          <td>04.12.2026</td>
-          <td class="cell-tail">
-            <div class="row-actions">
-              <button class="btn btn-ghost btn-xs" type="button">Изменить</button>
-              
-              <button class="btn btn-ghost btn-xs" type="button">Пригласить снова</button>
-              
-            </div>
-          </td>
-        </tr>
-        
-        <tr data-role="tenant_admin">
-          <td>
-            <div class="user-cell">
-              <span class="user-avatar">О</span>
-              <span class="cell-main">Ольга Ким</span>
-            </div>
-          </td>
-          <td><span class="cell-sub">o.kim@academy-top.ru</span></td>
-          <td><span class="badge badge-green">Админ чата</span></td>
-          <td><span class="badge badge-slate"><span class="badge-dot"></span>Отключён</span></td>
-          <td>28.11.2026 11:05</td>
-          <td>20.09.2026</td>
-          <td class="cell-tail">
-            <div class="row-actions">
-              <button class="btn btn-ghost btn-xs" type="button">Изменить</button>
-              
-              <button class="btn btn-ghost btn-xs" type="button">Включить</button>
-              
-            </div>
-          </td>
-        </tr>
-        
-      </tbody>
-    </table>
-  </div>
-
-  <div class="card-foot">
-    <span><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg> Пароли назначает администратор организации.</span>
-    <a class="link-more" href="journal.html">Аудит действий <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-arrow-right"></use></svg></a>
-  </div>
-</section>
-
-
-
-<div class="modal" id="user-modal" role="dialog" aria-modal="true" aria-labelledby="user-modal-title" hidden>
-  <button class="modal-backdrop" type="button" data-modal-close aria-label="Закрыть окно"></button>
-  <div class="modal-dialog">
-    <div class="modal-head">
-      <h2 id="user-modal-title">Пригласить пользователя</h2>
-      <button class="icon-btn" type="button" data-modal-close aria-label="Закрыть"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
-    </div>
-    <form class="modal-body" id="user-create-form">
-      <div class="form-grid">
-        <div class="field">
-          <label for="user-name">ФИО</label>
-          <input class="input" type="text" id="user-name" name="name" placeholder="Иван Петров" required>
-        </div>
-        <div class="field">
-          <label for="user-email">Рабочая почта</label>
-          <input class="input" type="email" id="user-email" name="email" placeholder="name@academy-top.ru" required>
-        </div>
-      </div>
-      <div class="field">
-        <label for="user-role">Роль</label>
-        <select class="select" id="user-role" name="role">
-          <option value="moderator">Модератор — обзор, карантин, журнал, граф</option>
-          <option value="auditor">Аудитор — только чтение</option>
-          <option value="tenant_admin">Админ чата — все разделы</option>
-        </select>
-        <span class="field-hint">Роль можно изменить после первого входа.</span>
-      </div>
-      <div class="callout callout-blue">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-mail"></use></svg>
-        <p>В рабочей версии пользователь получит приглашение. Публичная регистрация отключена, пароль задаёт администратор.</p>
-      </div>
-      <div class="modal-foot modal-foot-inline">
-        <button class="btn btn-secondary" type="button" data-modal-close>Отмена</button>
-        <button class="btn btn-primary" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-send"></use></svg> Создать и пригласить</button>
-      </div>
-    </form>
-  </div>
-</div>
-
+        <div class="live-loading"><span class="live-loading-dot"></span>Загружаем данные…</div>
       </main>
 
       <footer class="app-footer">

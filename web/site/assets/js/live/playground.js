@@ -18,6 +18,11 @@
     var main = document.getElementById("main-content");
     if (!main) return null;
 
+    var orgBadge = document.getElementById("pg-org-name");
+    if (orgBadge) {
+      orgBadge.textContent = org ? org.name : "нет организации";
+    }
+
     Array.prototype.forEach.call(document.querySelectorAll(".page-eyebrow"), function (node) {
       node.textContent = "";
       node.appendChild(el("span", "eyebrow-dot"));
