@@ -535,6 +535,8 @@ RULES_SHOW = """<b>Правила чата</b>
 {text}"""
 SETRULES_USAGE = """<b>Правила чата</b>
 Задать: <code>/setrules текст правил</code> (до {limit} символов, переносы строк сохраняются).
+HTML: <code>&lt;b&gt;жирный&lt;/b&gt;</code>, <code>&lt;i&gt;курсив&lt;/i&gt;</code>,
+<code>&lt;a href="https://example.com"&gt;ссылка&lt;/a&gt;</code>.
 Очистить: <code>/setrules off</code>.
 Сейчас: {current}"""
 SETRULES_CURRENT_NONE = "не заданы"
@@ -543,6 +545,11 @@ SETRULES_SET = "Правила сохранены ({length} символов). �
 SETRULES_CLEARED = "Правила чата очищены."
 SETRULES_NOTHING = "Правила и так не заданы."
 SETRULES_TOO_LONG = "Слишком длинно: {length} символов, максимум {limit}."
+SETRULES_BAD_HTML = (
+    "Правила не изменены: проверь HTML. Закрывай теги в обратном порядке, "
+    "для ссылок используй http:// или https://. Чтобы показать тег как текст, "
+    "замени угловые скобки на <code>&amp;lt;</code> и <code>&amp;gt;</code>."
+)
 
 STATUS_SELF = "<b>Статус в чате</b>"
 STATUS_OTHER = "<b>Статус участника</b> {who}"

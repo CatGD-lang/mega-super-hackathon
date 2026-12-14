@@ -20,7 +20,7 @@ import time
 
 import aiosqlite
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import CommandObject
 from aiogram.types import ChatPermissions, Message
 
@@ -35,7 +35,12 @@ from app.analysis.stopwords import (
 from app.commands import Access, get_spec, handler
 from app.db.repositories import Repositories
 from app.filters.roles import ensure_allowed, is_chat_admin
-from app.services.chat_rules import CLEAR_WORDS, RULES_MAX_LENGTH, RulesRepository
+from app.services.chat_rules import (
+    CLEAR_WORDS,
+    RULES_MAX_LENGTH,
+    RulesRepository,
+    render_rules_html,
+)
 from app.services.directory import MemberStatus, member_status
 from app.services.immunity import ImmunityService
 from app.services.manual import (
@@ -432,7 +437,17 @@ async def cmd_rules(
     if text is None:
         await message.answer(ru.RULES_EMPTY)
         return
-    await message.answer(ru.RULES_SHOW.format(text=html.escape(text)))
+    plain = html.escape(text)
+    try:
+        formatted = render_rules_html(text)
+    except ValueError:
+        formatted = plain  # Старые правила могли содержать текст, похожий на HTML.
+    try:
+        await message.answer(ru.RULES_SHOW.format(text=formatted))
+    except TelegramBadRequest as exc:
+        if formatted == plain or "can't parse entities" not in str(exc).lower():
+            raise
+        await message.answer(ru.RULES_SHOW.format(text=plain))
 
 
 @handler("setrules")
@@ -470,6 +485,11 @@ async def cmd_setrules(
         return
     if len(text) > RULES_MAX_LENGTH:
         await message.answer(ru.SETRULES_TOO_LONG.format(length=len(text), limit=RULES_MAX_LENGTH))
+        return
+    try:
+        render_rules_html(text)
+    except ValueError:
+        await message.answer(ru.SETRULES_BAD_HTML)
         return
     updated_by = message.from_user.id if message.from_user else None
     await rules.set(message.chat.id, text, updated_by=updated_by)
