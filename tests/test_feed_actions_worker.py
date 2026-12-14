@@ -43,6 +43,7 @@ class FakeBot:
         self.calls: list[tuple] = []
         self.members: dict[int, object] = {}
         self.action_error: Exception | None = None
+        self.notice_error: Exception | None = None
 
     def member(self, user_id: int, status: str, **rights: bool) -> None:
         self.members[user_id] = SimpleNamespace(status=status, **rights)
@@ -64,6 +65,11 @@ class FakeBot:
 
     async def delete_message(self, chat_id: int, message_id: int) -> bool:
         return await self._act("delete_message", chat_id, message_id)
+
+    async def send_message(self, *, chat_id: int, text: str, request_timeout: int) -> None:
+        self.calls.append(("send_message", chat_id, text))
+        if self.notice_error is not None:
+            raise self.notice_error
 
     async def pin_chat_message(
         self, chat_id: int, message_id: int, **kwargs: object
@@ -205,7 +211,10 @@ async def test_delete_success(seeds):
         assert await worker.run_once() is True
         row = await seeds.row(action_id)
         assert (row["status"], row["error_code"], row["attempts"]) == ("succeeded", None, 1)
-        assert ("delete_message", CHAT, 10) in bot.calls
+        assert bot.calls[-2:] == [
+            ("delete_message", CHAT, 10),
+            ("send_message", CHAT, "Модерация: Сообщение №10 удалено."),
+        ]
         # Очередь пуста, повторной отправки нет.
         assert await worker.run_once() is False
         assert [c[0] for c in bot.calls].count("delete_message") == 1
@@ -222,7 +231,11 @@ async def test_unpin_targets_the_selected_message(seeds):
         assert await worker.run_once() is True
         row = await seeds.row(action_id)
         assert (row["status"], row["error_code"], row["attempts"]) == ("succeeded", None, 1)
-        assert bot.calls == [("get_chat_member", CHAT, BOT_ID), ("unpin_chat_message", CHAT, 10)]
+        assert bot.calls == [
+            ("get_chat_member", CHAT, BOT_ID),
+            ("unpin_chat_message", CHAT, 10),
+            ("send_message", CHAT, "Модерация: Сообщение №10 откреплено."),
+        ]
     finally:
         await worker.close()
 
@@ -239,6 +252,23 @@ async def test_unknown_network_error_is_never_retried(seeds):
         assert (row["status"], row["error_code"]) == ("unknown", "network")
         assert await worker.run_once() is False
         assert [c[0] for c in bot.calls].count("delete_message") == 1
+        assert not [c for c in bot.calls if c[0] == "send_message"]
+    finally:
+        await worker.close()
+
+
+async def test_notice_failure_does_not_change_success_or_retry(seeds):
+    bot = FakeBot()
+    bot.member(BOT_ID, "administrator", can_pin_messages=True)
+    bot.notice_error = TimeoutError()
+    worker = consumer(seeds, bot)
+    action_id = await seeds.enqueue("pin", target=None)
+    try:
+        assert await worker.run_once() is True
+        row = await seeds.row(action_id)
+        assert (row["status"], row["error_code"], row["attempts"]) == ("succeeded", None, 1)
+        assert await worker.run_once() is False
+        assert [c[0] for c in bot.calls] == ["get_chat_member", "pin_chat_message", "send_message"]
     finally:
         await worker.close()
 
@@ -256,6 +286,9 @@ async def test_kick_uses_single_unban(seeds):
         assert len(unban) == 1
         assert ("only_if_banned", False) in unban[0]
         assert not [c for c in bot.calls if c[0] == "ban_chat_member"]
+        assert bot.calls[-1] == (
+            "send_message", CHAT, f"Модерация: Участник (ID {TARGET}) исключён из чата."
+        )
     finally:
         await worker.close()
 
@@ -271,6 +304,7 @@ async def test_admin_target_is_not_punished(seeds):
         row = await seeds.row(action_id)
         assert (row["status"], row["error_code"]) == ("failed", "target_is_admin")
         assert not [c for c in bot.calls if c[0] == "ban_chat_member"]
+        assert not [c for c in bot.calls if c[0] == "send_message"]
     finally:
         await worker.close()
 

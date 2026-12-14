@@ -2,8 +2,8 @@
 
 Веб кладёт работу в таблицу ``feed_actions`` и ничего не знает про Telegram.
 Этот модуль — обратная сторона: один процесс бота атомарно забирает строку
-``queued``, заново проверяет права/скоуп/срок и исполняет ровно один вызов
-Bot API.
+``queued``, заново проверяет права/скоуп/срок и выполняет действие один раз.
+После записи успеха бот отдельно сообщает о действии в том же чате.
 
 Инварианты:
 
@@ -65,6 +65,15 @@ TARGET_ACTIONS = frozenset({"mute", "ban", "kick"})
 DELETE_ACTIONS = frozenset({"delete"})
 #: Действия, которым нужно право закреплять сообщения.
 PIN_ACTIONS = frozenset({"pin", "unpin"})
+
+_ACTION_NOTICES = {
+    "mute": "Участник (ID {user_id}) не может отправлять сообщения в течение 1 часа.",
+    "ban": "Участник (ID {user_id}) заблокирован в чате.",
+    "kick": "Участник (ID {user_id}) исключён из чата.",
+    "pin": "Сообщение №{message_id} закреплено.",
+    "unpin": "Сообщение №{message_id} откреплено.",
+    "delete": "Сообщение №{message_id} удалено.",
+}
 
 _ADMIN_STATUSES = frozenset({"administrator", "creator"})
 _MUTE_PERMISSIONS = ChatPermissions(
@@ -375,6 +384,21 @@ class FeedActionConsumer:
             return None, error
         return user_id, None
 
+    async def _announce(self, claimed: ClaimedAction, user_id: int | None) -> None:
+        text = _ACTION_NOTICES[claimed.action].format(
+            user_id=user_id, message_id=claimed.message_id
+        )
+        try:
+            await self.bot.send_message(
+                chat_id=claimed.chat_id, text=f"Модерация: {text}", request_timeout=5
+            )
+        except Exception as exc:
+            # Не меняем уже записанный успех и не повторяем ни действие, ни уведомление.
+            logger.warning(
+                "доставка уведомления о действии %s не подтверждена: %s",
+                claimed.id, type(exc).__name__,
+            )
+
     async def process(self, claimed: ClaimedAction) -> None:
         """Выполнить захваченное действие и записать терминальный статус."""
         if claimed.action not in ACTIONS:
@@ -388,6 +412,7 @@ class FeedActionConsumer:
         error = await self._call(claimed, user_id)
         if error is None:
             await self._finish(claimed, "succeeded", None)
+            await self._announce(claimed, user_id)
             return
         status, _, code = error.partition(":")
         await self._finish(claimed, status, code or None)
