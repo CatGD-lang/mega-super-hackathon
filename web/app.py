@@ -133,12 +133,22 @@ READ_PERMISSIONS = {
 
 class RegisterBody(BaseModel):
     telegram_id: int
+    email: str
     password: str
 
 
 class LoginBody(BaseModel):
-    telegram_id: int
+    """Вход: ``login`` (Telegram ID или email) — новый клиент.
+
+    Старые клиенты шлют ``telegram_id``, часть — ``email``. Все три поля
+    необязательны на уровне модели, выбор и проверка — в
+    ``portal.login_identifier`` (нет идентификатора -> 400 ``bad_login``).
+    """
+
     password: str
+    login: str | None = None
+    telegram_id: int | str | None = None
+    email: str | None = None
 
 
 class OrgBody(BaseModel):
@@ -297,6 +307,9 @@ def create_app(
         return {
             "authenticated": True,
             "telegram_id": telegram_id,
+            # Почта показывается только в своём кабинете; у старых аккаунтов
+            # её нет — клиент подставляет «—».
+            "email": await portal.get_account_email(conn, telegram_id),
             "display_name": (await portal.get_profile(conn, telegram_id) or {}).get(
                 "display_name"
             ),
@@ -323,7 +336,8 @@ def create_app(
     async def register(body: RegisterBody, response: Response) -> dict[str, Any]:
         async with db_api.open_db_rw(resolved) as conn:
             try:
-                await portal.register_account(conn, body.telegram_id, body.password)
+                email = portal.normalize_email(body.email)
+                await portal.register_account(conn, body.telegram_id, email, body.password)
                 orgs = await portal.list_orgs(conn, body.telegram_id)
                 token = await portal.create_session(
                     conn,
@@ -331,7 +345,7 @@ def create_app(
                     active_org_id=orgs[-1]["id"] if orgs else None,
                 )
             except portal.PortalError as exc:
-                status = 409 if exc.code == "account_exists" else 400
+                status = 409 if exc.code in {"account_exists", "email_exists"} else 400
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
         set_session_cookie(
             response,
@@ -339,15 +353,17 @@ def create_app(
             secure=app.state.secure_cookies,
             max_age=portal.SESSION_TTL,
         )
-        return {"authenticated": True, "telegram_id": body.telegram_id}
+        return {"authenticated": True, "telegram_id": body.telegram_id, "email": email}
 
     @app.post("/api/auth/login")
     async def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
         async with db_api.open_db_rw(resolved) as conn:
             try:
-                telegram_id = await portal.authenticate(conn, body.telegram_id, body.password)
+                identifier = portal.login_identifier(body.login, body.telegram_id, body.email)
+                telegram_id = await portal.authenticate(conn, identifier, body.password)
             except portal.PortalError as exc:
-                raise HTTPException(status_code=401, detail=str(exc)) from exc
+                status = 400 if exc.code == "bad_login" else 401
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
             old = session_token(request)
             if old:
                 await portal.destroy_session(conn, old)
@@ -381,7 +397,7 @@ def create_app(
         async with db_api.open_db_rw(resolved) as conn:
             session = await _session(conn, request)
             if session is None:
-                return {"authenticated": False, "telegram_id": None, "orgs": []}
+                return {"authenticated": False, "telegram_id": None, "email": None, "orgs": []}
             return await _me_payload(conn, session)
 
     @app.post("/api/auth/redeem")

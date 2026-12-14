@@ -316,10 +316,12 @@ class PortalStore(ChatLinker, Protocol):
     """
 
     async def register_account(
-        self, telegram_id: int, password: str, *, now: int | None = None
+        self, telegram_id: int, email: str, password: str, *, now: int | None = None
     ) -> None: ...
 
-    async def authenticate(self, telegram_id: int, password: str) -> int: ...
+    async def authenticate(self, login: int | str, password: str) -> int: ...
+
+    async def get_account_email(self, telegram_id: int) -> str | None: ...
 
     async def create_org(
         self, owner_id: int, *, name: str | None = None, now: int | None = None

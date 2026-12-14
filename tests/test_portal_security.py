@@ -100,10 +100,12 @@ def test_password_needs_rehash_for_argon2id_is_false() -> None:
 
 
 async def test_register_account_stores_argon2id(db) -> None:
-    await portal.register_account(db, OWNER, PASSWORD)
+    await portal.register_account(db, OWNER, "owner@example.com", PASSWORD)
     stored = await _stored_hash(db, OWNER)
     assert stored.startswith("$argon2id$")
     assert await portal.authenticate(db, OWNER, PASSWORD) == OWNER
+    # Вход по email тоже работает.
+    assert await portal.authenticate(db, "owner@example.com", PASSWORD) == OWNER
 
 
 async def test_authenticate_upgrades_legacy_hash(db) -> None:
@@ -119,7 +121,7 @@ async def test_authenticate_upgrades_legacy_hash(db) -> None:
 
 
 async def test_authenticate_does_not_rehash_argon2id(db) -> None:
-    await portal.register_account(db, OWNER, PASSWORD)
+    await portal.register_account(db, OWNER, "owner@example.com", PASSWORD)
     first = await _stored_hash(db, OWNER)
 
     assert await portal.authenticate(db, OWNER, PASSWORD) == OWNER
@@ -156,7 +158,7 @@ def test_check_password_strength_accepts_strong_password() -> None:
 
 async def test_register_account_rejects_leaked_password(db) -> None:
     with pytest.raises(portal.PortalError) as error:
-        await portal.register_account(db, GUEST, "password1")
+        await portal.register_account(db, GUEST, "guest@example.com", "password1")
     assert error.value.code == "weak_password"
 
 

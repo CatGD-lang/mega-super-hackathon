@@ -23,6 +23,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+import aiosqlite
 import pytest
 import pytest_asyncio
 
@@ -107,11 +108,11 @@ async def seed_bundle(bundle: Any) -> dict[str, Any]:
         ORG_CHAT, MEMBER, "mute", source="auto", event_id=block, now=base - 400
     )
 
-    await bundle.portal.register_account(OWNER, PASSWORD)
+    await bundle.portal.register_account(OWNER, f"owner{OWNER}@example.com", PASSWORD)
     org = await bundle.portal.create_org(OWNER, name="Щит · Университет")
     await bundle.portal.link_chat(ORG_CHAT, OWNER)
-    await bundle.portal.register_account(INVITEE, PASSWORD)
-    await bundle.portal.register_account(STRANGER, PASSWORD)
+    await bundle.portal.register_account(INVITEE, f"invitee{INVITEE}@example.com", PASSWORD)
+    await bundle.portal.register_account(STRANGER, f"stranger{STRANGER}@example.com", PASSWORD)
     other = await bundle.portal.create_org(STRANGER, name="Чужая")
     connect = await bundle.portal.create_connect_code(int(org["id"]), OWNER)
     invite = await bundle.portal.create_invite_code(int(org["id"]), OWNER, "viewer")
@@ -208,10 +209,20 @@ async def login(client: AsyncClient, telegram_id: int, password: str = PASSWORD)
     )
 
 
-async def register(client: AsyncClient, telegram_id: int, password: str = PASSWORD):
+async def register(
+    client: AsyncClient,
+    telegram_id: int,
+    password: str = PASSWORD,
+    email: str | None = None,
+):
     """Регистрация нового аккаунта (ставит cookie сессии в клиент)."""
     return await client.post(
-        "/api/auth/register", json={"telegram_id": telegram_id, "password": password}
+        "/api/auth/register",
+        json={
+            "telegram_id": telegram_id,
+            "email": email if email is not None else f"user{telegram_id}@example.com",
+            "password": password,
+        },
     )
 
 
@@ -365,6 +376,7 @@ async def test_register_starts_empty(client) -> None:
     assert me == {
         "authenticated": True,
         "telegram_id": 777,
+        "email": "user777@example.com",
         "orgs": [],
         "active_org_id": None,
         "role_key": None,
@@ -379,9 +391,14 @@ async def test_register_starts_empty(client) -> None:
 
 
 async def test_register_duplicate_and_weak(client) -> None:
-    """Слабый пароль — 400, занятый telegram_id — 409 (как в эталоне)."""
+    """Слабый пароль/битый email — 400, занятый telegram_id/email — 409."""
     assert (await register(client, 778, "short1")).status_code == 400
+    assert (await register(client, 778, email="not-an-email")).status_code == 400
     assert (await register(client, OWNER)).status_code == 409
+    # Тот же email, что у OWNER, но другой telegram_id — тоже 409.
+    duplicate = await register(client, 779, email=f"owner{OWNER}@example.com")
+    assert duplicate.status_code == 409
+    assert "email" in duplicate.json()["detail"].lower()
 
 
 async def test_login_and_me(client, env) -> None:
@@ -391,12 +408,60 @@ async def test_login_and_me(client, env) -> None:
     payload = response.json()
     assert payload["authenticated"] is True
     assert payload["telegram_id"] == OWNER
+    assert payload["email"] == f"owner{OWNER}@example.com"
     assert [org["id"] for org in payload["orgs"]] == [env["org_id"]]
     assert payload["active_org_id"] == env["org_id"]
     assert payload["role_key"] == "owner"
     assert set(portal.ALL_PERMS) <= set(payload["permissions"])
     me = (await client.get("/api/auth/me")).json()
     assert me["telegram_id"] == OWNER
+    assert me["email"] == f"owner{OWNER}@example.com"
+
+
+async def test_login_by_email_and_legacy_payload(client) -> None:
+    """``login`` принимает email и Telegram ID; старые поля тоже работают."""
+    by_email = await client.post(
+        "/api/auth/login",
+        json={"login": f" OWNER{OWNER}@example.com ", "password": PASSWORD},
+    )
+    assert by_email.status_code == 200
+    assert by_email.json()["telegram_id"] == OWNER
+
+    by_id = await client.post(
+        "/api/auth/login", json={"login": str(OWNER), "password": PASSWORD}
+    )
+    assert by_id.status_code == 200
+
+    legacy_email = await client.post(
+        "/api/auth/login",
+        json={"email": f"owner{OWNER}@example.com", "password": PASSWORD},
+    )
+    assert legacy_email.status_code == 200
+
+    unknown = await client.post(
+        "/api/auth/login", json={"login": "nobody@example.com", "password": PASSWORD}
+    )
+    assert unknown.status_code == 401
+
+    missing = await client.post("/api/auth/login", json={"password": PASSWORD})
+    assert missing.status_code == 400
+
+
+async def test_legacy_account_without_email_logs_in_by_id(client, env) -> None:
+    """Старый аккаунт без email входит по Telegram ID; в ``me`` — ``email: None``."""
+    async with aiosqlite.connect(env["path"]) as conn:
+        await conn.execute(
+            "INSERT INTO portal_accounts(telegram_id, password_hash, created_at) "
+            "SELECT ?, password_hash, ? FROM portal_accounts WHERE telegram_id = ?",
+            (MEMBER, int(time.time()), OWNER),
+        )
+        await conn.commit()
+    response = await login(client, MEMBER)
+    assert response.status_code == 200
+    assert response.json()["email"] is None
+    me = (await client.get("/api/auth/me")).json()
+    assert me["email"] is None
+    assert me["telegram_id"] == MEMBER
 
 
 async def test_login_bad_credentials(client) -> None:
@@ -409,7 +474,7 @@ async def test_login_bad_credentials(client) -> None:
 async def test_me_guest(client) -> None:
     """Без cookie ``/api/auth/me`` отвечает гостем, а не ошибкой."""
     data = (await client.get("/api/auth/me")).json()
-    assert data == {"authenticated": False, "telegram_id": None, "orgs": []}
+    assert data == {"authenticated": False, "telegram_id": None, "email": None, "orgs": []}
 
 
 async def test_logout_clears_session(client) -> None:
@@ -718,8 +783,8 @@ async def seed_pg(bundle: Any, raw: PgRaw) -> dict[str, Any]:
         (THIRD_CHAT, "Третий чат"),
     ):
         await store.chats.get_or_create(chat_id, title=title, now=base - 1000)
-    await bundle.portal.register_account(OWNER, PASSWORD)
-    await bundle.portal.register_account(INVITEE, PASSWORD)
+    await bundle.portal.register_account(OWNER, f"owner{OWNER}@example.com", PASSWORD)
+    await bundle.portal.register_account(INVITEE, f"invitee{INVITEE}@example.com", PASSWORD)
     rows = await raw.fetch(
         "INSERT INTO portal_orgs(owner_telegram_id, name, created_at) "
         "VALUES ($1, $2, $3) RETURNING id",

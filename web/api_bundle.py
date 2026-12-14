@@ -69,12 +69,17 @@ Bundle = Annotated[Any, Depends(get_bundle)]
 
 class RegisterBody(BaseModel):
     telegram_id: int
+    email: str
     password: str
 
 
 class LoginBody(BaseModel):
-    telegram_id: int
+    """Вход: ``login`` (Telegram ID или email) либо легаси ``telegram_id``/``email``."""
+
     password: str
+    login: str | None = None
+    telegram_id: int | str | None = None
+    email: str | None = None
 
 
 class OrgBody(BaseModel):
@@ -168,6 +173,8 @@ async def _me_payload(bundle: Any, session: dict[str, Any]) -> dict[str, Any]:
     return {
         "authenticated": True,
         "telegram_id": telegram_id,
+        # Почта аккаунта (``None`` у старых аккаунтов без неё).
+        "email": await _adapted(bundle.portal.get_account_email(telegram_id)),
         "orgs": orgs,
         "active_org_id": active_org_id,
         "role_key": role_key,
@@ -249,9 +256,10 @@ def bundle_router(*, secure: bool | None = None) -> APIRouter:
 
     @router.post("/api/auth/register")
     async def register(body: RegisterBody, response: Response, bundle: Bundle) -> dict[str, Any]:
-        """Создать аккаунт и сразу открыть сессию (cookie ``portal_sid``)."""
+        """Создать аккаунт (ID + email + пароль) и сразу открыть сессию."""
         try:
-            await _adapted(bundle.portal.register_account(body.telegram_id, body.password))
+            email = portal.normalize_email(body.email)
+            await _adapted(bundle.portal.register_account(body.telegram_id, email, body.password))
             orgs = await _adapted(bundle.portal.list_orgs(body.telegram_id))
             token = await _adapted(
                 bundle.portal.create_session(
@@ -260,22 +268,22 @@ def bundle_router(*, secure: bool | None = None) -> APIRouter:
                 )
             )
         except portal.PortalError as exc:
-            status = 409 if exc.code == "account_exists" else 400
+            status = 409 if exc.code in {"account_exists", "email_exists"} else 400
             raise HTTPException(status_code=status, detail=str(exc)) from exc
         set_session_cookie(response, token, secure=cookie_secure, max_age=portal.SESSION_TTL)
-        return {"authenticated": True, "telegram_id": body.telegram_id}
+        return {"authenticated": True, "telegram_id": body.telegram_id, "email": email}
 
     @router.post("/api/auth/login")
     async def login(
         body: LoginBody, request: Request, response: Response, bundle: Bundle
     ) -> dict[str, Any]:
-        """Войти по паролю: старую сессию гасим, новую отдаём в cookie."""
+        """Войти по Telegram ID или email: старую сессию гасим, новую — в cookie."""
         try:
-            telegram_id = await _adapted(
-                bundle.portal.authenticate(body.telegram_id, body.password)
-            )
+            identifier = portal.login_identifier(body.login, body.telegram_id, body.email)
+            telegram_id = await _adapted(bundle.portal.authenticate(identifier, body.password))
         except portal.PortalError as exc:
-            raise HTTPException(status_code=401, detail=str(exc)) from exc
+            status = 400 if exc.code == "bad_login" else 401
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
         old = _token(request)
         if old:
             await _adapted(bundle.portal.destroy_session(old))
@@ -306,7 +314,7 @@ def bundle_router(*, secure: bool | None = None) -> APIRouter:
         """Кто я: организации, активная, роль и права (гость — ``authenticated=False``)."""
         session = await _session(bundle, request)
         if session is None:
-            return {"authenticated": False, "telegram_id": None, "orgs": []}
+            return {"authenticated": False, "telegram_id": None, "email": None, "orgs": []}
         profile = await _me_payload(bundle, session)
         if (
             getattr(request.app.state, QUEUE_STATE, None) is not None

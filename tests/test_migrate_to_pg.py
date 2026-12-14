@@ -173,8 +173,8 @@ async def _insert_extra_rows(conn: Any, chat_id: int) -> None:
             (event_id, chat_id, NOW - 200),
         ),
         (
-            "INSERT INTO portal_accounts (telegram_id, password_hash, created_at) "
-            "VALUES (555000111, 'argon2-hash', ?)",
+            "INSERT INTO portal_accounts (telegram_id, email, password_hash, created_at) "
+            "VALUES (555000111, 'owner@example.com', 'argon2-hash', ?)",
             (NOW - 1000,),
         ),
         (
@@ -445,6 +445,25 @@ async def test_verify_digests_match_for_every_table(transfer: Transfer) -> None:
         assert (s_rows, d_rows) == (src_rows, dst_rows), f"{name}: счётчики"
         assert s_rows > 0
         assert s_hash == d_hash, f"{name}: дайджесты источника и приёмника разошлись"
+
+
+@pg_required
+async def test_portal_email_is_transferred(transfer: Transfer) -> None:
+    """Email аккаунта — обычная колонка пересечения: переносится и сверяется.
+
+    Старые аккаунты без почты (``email IS NULL``) переносятся как есть —
+    ``NULL`` не ошибка, вход по Telegram ID продолжает работать.
+    """
+    rows = await _pg_fetch(
+        "SELECT telegram_id, email FROM portal_accounts WHERE telegram_id = 555000111"
+    )
+    assert rows == [{"telegram_id": 555000111, "email": "owner@example.com"}]
+    source = await _sqlite_rows(
+        transfer.sqlite,
+        "SELECT email FROM portal_accounts WHERE telegram_id = ?",
+        (555000111,),
+    )
+    assert source[0]["email"] == rows[0]["email"]
 
 
 @pg_required

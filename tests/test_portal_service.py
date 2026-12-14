@@ -13,6 +13,8 @@ from app.services import portal
 
 OWNER = 101
 MEMBER = 202
+OWNER_EMAIL = "owner@example.com"
+MEMBER_EMAIL = "member@example.com"
 
 
 async def test_password_hash_and_strength() -> None:
@@ -31,20 +33,71 @@ async def test_password_hash_and_strength() -> None:
 
 
 async def test_register_login_and_duplicates(db) -> None:
-    await portal.register_account(db, OWNER, "secret123")
+    await portal.register_account(db, OWNER, OWNER_EMAIL, "secret123")
     assert await portal.authenticate(db, OWNER, "secret123") == OWNER
+    # Вход по email (регистр и пробелы нормализуются).
+    assert await portal.authenticate(db, "  Owner@Example.COM ", "secret123") == OWNER
+    assert await portal.authenticate(db, str(OWNER), "secret123") == OWNER
 
     with pytest.raises(portal.PortalError) as error:
-        await portal.register_account(db, OWNER, "secret123")
+        await portal.register_account(db, OWNER, "other@example.com", "secret123")
     assert error.value.code == "account_exists"
+
+    # Тот же email в другом регистре — тоже дубликат.
+    with pytest.raises(portal.PortalError) as error:
+        await portal.register_account(db, MEMBER, " OWNER@example.com ", "secret123")
+    assert error.value.code == "email_exists"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.register_account(db, MEMBER, "not-an-email", "secret123")
+    assert error.value.code == "bad_email"
 
     with pytest.raises(portal.PortalError) as error:
         await portal.authenticate(db, OWNER, "wrong123")
     assert error.value.code == "bad_credentials"
 
     with pytest.raises(portal.PortalError) as error:
-        await portal.register_account(db, 0, "secret123")
+        await portal.authenticate(db, "nobody@example.com", "secret123")
+    assert error.value.code == "bad_credentials"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.authenticate(db, "not-an-identifier", "secret123")
+    assert error.value.code == "bad_credentials"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.register_account(db, 0, OWNER_EMAIL, "secret123")
     assert error.value.code == "bad_telegram_id"
+
+    assert await portal.get_account_email(db, OWNER) == OWNER_EMAIL
+
+
+async def test_normalize_email_rejects_garbage() -> None:
+    assert portal.normalize_email(" User@Example.COM ") == "user@example.com"
+    for bad in ("", "user", "user@", "@example.com", "user@localhost", "a b@example.com",
+                "user@example..com", "x" * 65 + "@example.com"):
+        with pytest.raises(portal.PortalError) as error:
+            portal.normalize_email(bad)
+        assert error.value.code == "bad_email"
+
+
+async def test_legacy_account_without_email_logs_in_by_id(db) -> None:
+    await db.execute(
+        "INSERT INTO portal_accounts(telegram_id, password_hash, created_at) VALUES (?, ?, ?)",
+        (OWNER, portal.hash_password("secret123"), 1),
+    )
+    await db.commit()
+    assert await portal.get_account_email(db, OWNER) is None
+    assert await portal.authenticate(db, OWNER, "secret123") == OWNER
+
+
+async def test_login_identifier_picks_single_value() -> None:
+    assert portal.login_identifier(" 123 ") == "123"
+    assert portal.login_identifier(None, 123) == 123
+    assert portal.login_identifier(None, None, " User@Example.com ") == "User@Example.com"
+    assert portal.login_identifier("user@example.com", 123, "other@example.com") == "user@example.com"
+    with pytest.raises(portal.PortalError) as error:
+        portal.login_identifier("  ", None, "")
+    assert error.value.code == "bad_login"
 
 
 async def test_create_org_adds_owner_and_limits(db) -> None:
@@ -89,7 +142,7 @@ async def test_chat_links_to_newest_org(db) -> None:
 
 async def test_connect_code_is_one_time_and_owner_only(db) -> None:
     org = await portal.create_org(db, OWNER)
-    await portal.register_account(db, MEMBER, "secret123")
+    await portal.register_account(db, MEMBER, "member@example.com", "secret123")
 
     with pytest.raises(portal.PortalError):
         await portal.create_connect_code(db, org["id"], MEMBER)
@@ -120,7 +173,7 @@ async def test_code_expires_after_five_minutes(db) -> None:
 
 async def test_invite_code_grants_role_permissions(db) -> None:
     org = await portal.create_org(db, OWNER)
-    await portal.register_account(db, MEMBER, "secret123")
+    await portal.register_account(db, MEMBER, "member@example.com", "secret123")
 
     issued = await portal.create_invite_code(db, org["id"], OWNER, "viewer")
     result = await portal.redeem_code(db, issued["code"], MEMBER)
@@ -225,7 +278,7 @@ async def test_insert_code_retries_on_collision(db, monkeypatch: pytest.MonkeyPa
 
 async def test_members_feed_reflects_invites(db) -> None:
     org = await portal.create_org(db, OWNER)
-    await portal.register_account(db, MEMBER, "secret123")
+    await portal.register_account(db, MEMBER, "member@example.com", "secret123")
     code = await portal.create_invite_code(db, org["id"], OWNER, "analyst")
     await portal.redeem_code(db, code["code"], MEMBER)
 
@@ -241,7 +294,7 @@ async def test_rename_org_owner_and_settings_permission(db) -> None:
     assert (await portal.get_org(db, org["id"]))["name"] == "Новое имя"
 
     # Право settings есть у admin-пресета: переименование разрешено.
-    await portal.register_account(db, MEMBER, "secret123")
+    await portal.register_account(db, MEMBER, "member@example.com", "secret123")
     code = await portal.create_invite_code(db, org["id"], OWNER, "admin")
     await portal.redeem_code(db, code["code"], MEMBER)
     await portal.rename_org(db, org["id"], MEMBER, "Имя от админа")

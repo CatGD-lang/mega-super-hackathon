@@ -30,6 +30,7 @@ import secrets
 from typing import Any
 
 import asyncpg
+from asyncpg.exceptions import UniqueViolationError
 
 from app.db.contract.errors import Unavailable
 from app.db.contract.models import now_ts
@@ -87,28 +88,74 @@ class PgPortalStore:
 
     # -- аккаунты ----------------------------------------------------------
     async def register_account(
-        self, telegram_id: int, password: str, *, now: int | None = None
+        self, telegram_id: int, email: str, password: str, *, now: int | None = None
     ) -> None:
         telegram_id = domain.normalize_telegram_id(telegram_id)
+        email = domain.normalize_email(email)
         domain.check_password_strength(password)
         # Argon2id — десятки миллисекунд; считаем в потоке,
         # чтобы не блокировать event loop.
         password_hash = await asyncio.to_thread(domain.hash_password, password)
         async with self.pool.acquire() as conn:
-            inserted = await conn.fetchval(
-                "INSERT INTO portal_accounts(telegram_id, password_hash, created_at) "
-                "VALUES ($1, $2, $3) "
-                "ON CONFLICT (telegram_id) DO NOTHING "
-                "RETURNING telegram_id",
-                telegram_id,
-                password_hash,
-                now_ts(now),
+            # Предпроверки ради понятного кода (порядок как в SQLite-эталоне:
+            # сначала telegram_id, потом email); уникальные индексы на
+            # ``telegram_id`` и ``lower(email)`` остаются вторым рубежом против гонки.
+            same_id = await conn.fetchval(
+                "SELECT 1 FROM portal_accounts WHERE telegram_id = $1", telegram_id
             )
+            if same_id is not None:
+                raise PortalError("account_exists", "аккаунт уже зарегистрирован")
+            taken = await conn.fetchval(
+                "SELECT 1 FROM portal_accounts WHERE lower(email) = $1", email
+            )
+            if taken is not None:
+                raise PortalError("email_exists", "этот email уже зарегистрирован")
+            try:
+                inserted = await conn.fetchval(
+                    "INSERT INTO portal_accounts(telegram_id, email, password_hash, created_at) "
+                    "VALUES ($1, $2, $3, $4) "
+                    "ON CONFLICT (telegram_id) DO NOTHING "
+                    "RETURNING telegram_id",
+                    telegram_id,
+                    email,
+                    password_hash,
+                    now_ts(now),
+                )
+            except UniqueViolationError as exc:
+                raise PortalError("email_exists", "этот email уже зарегистрирован") from exc
         if inserted is None:
             raise PortalError("account_exists", "аккаунт уже зарегистрирован")
 
-    async def authenticate(self, telegram_id: int, password: str) -> int:
+    async def get_account_email(self, telegram_id: int) -> str | None:
+        """Email аккаунта (``None`` у старых аккаунтов без почты)."""
         telegram_id = domain.normalize_telegram_id(telegram_id)
+        async with self.pool.acquire() as conn:
+            email = await conn.fetchval(
+                "SELECT email FROM portal_accounts WHERE telegram_id = $1", telegram_id
+            )
+        return None if email is None else str(email)
+
+    async def _telegram_id_by_email(self, email: str) -> int | None:
+        async with self.pool.acquire() as conn:
+            found = await conn.fetchval(
+                "SELECT telegram_id FROM portal_accounts WHERE lower(email) = $1", email
+            )
+        return None if found is None else int(found)
+
+    async def authenticate(self, login: int | str, password: str) -> int:
+        """Вход по Telegram ID или email: старые аккаунты входят по ID."""
+        if isinstance(login, bool):
+            raise PortalError("bad_credentials", "неверный id или пароль")
+        text = str(login).strip()
+        if text and domain.looks_like_email(text):
+            telegram_id = await self._telegram_id_by_email(domain.normalize_email(text))
+            if telegram_id is None:
+                raise PortalError("bad_credentials", "неверный id или пароль")
+        else:
+            try:
+                telegram_id = domain.normalize_telegram_id(text)
+            except PortalError as exc:
+                raise PortalError("bad_credentials", "неверный id или пароль") from exc
         async with self.pool.acquire() as conn:
             stored = await conn.fetchval(
                 "SELECT password_hash FROM portal_accounts WHERE telegram_id = $1",
