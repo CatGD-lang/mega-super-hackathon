@@ -119,9 +119,13 @@ async def test_bot_event_is_visible_to_site_api(tmp_path, isolated_env) -> None:
         assert bot_event.verdict == "review"
 
         # Отдельное приложение сайта читает тот же файл через настоящий ASGI.
+        org = await portal.create_org(conn, USER_ID)
+        await portal.link_chat(conn, CHAT_ID, USER_ID)
+        token = await portal.create_session(conn, USER_ID, active_org_id=org["id"])
         app = create_app(db_path)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            client.cookies.set(SESSION_COOKIE, token)
             events = (await client.get("/api/events")).json()
             assert events["total"] == 1
             item = events["items"][0]

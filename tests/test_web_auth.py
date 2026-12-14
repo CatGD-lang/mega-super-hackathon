@@ -93,13 +93,22 @@ def register(client: TestClient, telegram_id: int, password: str = PASSWORD):
 # --- Гость и регистрация -------------------------------------------------
 
 
-def test_guest_dashboard_stays_global(client) -> None:
-    """Без cookie демо-сайт видит общий обзор — совместимость с прежним API."""
-    data = client.get("/api/dashboard").json()
-    assert data["scoped"] is False
-    assert data["kpis"]["chats_total"] == 2
-    assert data["kpis"]["events_total"] == 2
-    assert client.get("/api/chats").json()["total"] == 2
+@pytest.mark.parametrize(
+    "path",
+    [
+        "dashboard",
+        "chats",
+        f"chats/{ORG_CHAT}",
+        "events",
+        "quarantine",
+        "rules",
+        "graph",
+        "users",
+        "punishments",
+    ],
+)
+def test_dashboard_data_requires_login(client, path: str) -> None:
+    assert client.get(f"/api/{path}").status_code == 401
 
 
 def test_register_sets_cookie_and_starts_empty(client, seeded) -> None:
