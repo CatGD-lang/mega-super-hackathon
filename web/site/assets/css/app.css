@@ -1357,8 +1357,19 @@ img, svg {
   padding: 18px;
 }
 
-.card-body-flush {
+.card-body.card-body-flush {
   padding: 0;
+}
+
+.graph-legend-body,
+.rules-live-slot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--group-gap);
+}
+
+.graph-legend-body > :first-child {
+  margin: var(--group-gap) var(--group-gap) 0;
 }
 
 .card-foot {
@@ -2465,6 +2476,12 @@ img, svg {
   border-top: 1px solid var(--line-soft);
   color: var(--text-3);
   font-size: 11.5px;
+}
+
+[data-page="integrations"] .filter-summary {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
 
 .filter-summary span:first-child {

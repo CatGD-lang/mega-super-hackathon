@@ -287,9 +287,7 @@
         var date = el("span", "page-date");
         date.appendChild(ui.icon("calendar"));
         date.appendChild(el("time", "", todayLabel()));
-        var link = live.linkButton("quarantine.html", "Карантин", "primary");
-        link.appendChild(ui.icon("arrow-right"));
-        return [date, link];
+        return [date];
       },
     });
     if (!main) return null;
