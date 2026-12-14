@@ -76,6 +76,13 @@
       body.appendChild(ui.empty("Сообщений за период нет", "Как только бот начнёт проверять сообщения, здесь появится поток по дням."));
     } else {
       var frame = el("div", "chart-frame");
+      var tooltip = el("div", "chart-tooltip");
+      tooltip.hidden = true;
+      tooltip.setAttribute("aria-hidden", "true");
+      var tooltipDate = el("span", "chart-tooltip-date");
+      var tooltipValue = el("strong", "chart-tooltip-value");
+      tooltip.appendChild(tooltipDate);
+      tooltip.appendChild(tooltipValue);
       var axis = el("div", "chart-axis");
       var step = chartStep(max);
       axis.setAttribute("aria-hidden", "true");
@@ -89,14 +96,20 @@
       scroll.setAttribute("aria-label", "График по дням, с горизонтальной прокруткой на узком экране");
       var cols = el("div", "chart-cols");
       cols.style.setProperty("--chart-days", daily.length);
-      cols.setAttribute("role", "img");
-      var descriptions = [];
+      var activeCol = null;
+
+      function hideTooltip(col) {
+        if (col && col !== activeCol) return;
+        if (activeCol) activeCol.classList.remove("chart-col-active");
+        activeCol = null;
+        tooltip.hidden = true;
+      }
+
       daily.forEach(function (day) {
         var col = el("div", "chart-col");
-        col.title =
+        col.setAttribute("aria-label",
           day.date + ": " + day.total + " сообщений · " + day.blocks +
-          " блокировок · " + day.reviews + " в карантине";
-        descriptions.push(col.title);
+          " блокировок · " + day.reviews + " в карантине");
         var wrap = el("div", "chart-bar-wrap");
         if (day.total > 0) {
           var plot = document.createElementNS(SVG_NS, "svg");
@@ -113,14 +126,40 @@
           bar.setAttribute("rx", "3");
           plot.appendChild(bar);
           wrap.appendChild(plot);
+          col.tabIndex = 0;
+          col.setAttribute("role", "img");
+          function showTooltip() {
+            if (activeCol && activeCol !== col) hideTooltip();
+            activeCol = col;
+            col.classList.add("chart-col-active");
+            tooltipDate.textContent = day.date;
+            tooltipValue.textContent = fmt.number(day.total);
+            tooltip.hidden = false;
+            var bounds = frame.getBoundingClientRect();
+            var rect = bar.getBoundingClientRect();
+            var x = rect.left - bounds.left + rect.width / 2 - tooltip.offsetWidth / 2;
+            var y = rect.top - bounds.top - tooltip.offsetHeight - 8;
+            tooltip.style.left = Math.max(0, Math.min(x, bounds.width - tooltip.offsetWidth)) + "px";
+            tooltip.style.top = y + "px";
+          }
+          wrap.addEventListener("pointerenter", showTooltip);
+          wrap.addEventListener("pointerleave", function () {
+            if (document.activeElement !== col) hideTooltip(col);
+          });
+          col.addEventListener("focus", showTooltip);
+          col.addEventListener("blur", function () { hideTooltip(col); });
+          col.addEventListener("keydown", function (event) {
+            if (event.key === "Escape") hideTooltip(col);
+          });
         }
         col.appendChild(wrap);
         col.appendChild(el("span", "chart-label", day.date));
         cols.appendChild(col);
       });
-      cols.setAttribute("aria-label", descriptions.join("; "));
       scroll.appendChild(cols);
+      scroll.addEventListener("scroll", function () { hideTooltip(); });
       frame.appendChild(scroll);
+      frame.appendChild(tooltip);
       body.appendChild(frame);
       var summary = el("div", "chart-summary");
       summary.appendChild(html("span", "<strong>" + fmt.number(total) + "</strong> за период"));

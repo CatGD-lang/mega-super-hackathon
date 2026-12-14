@@ -1518,10 +1518,11 @@ img, svg {
 
 .chart-frame {
   --chart-height: 190px;
+  position: relative;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: 8px;
-  padding-top: 8px;
+  padding-top: 48px;
 }
 
 .chart-axis {
@@ -1582,11 +1583,37 @@ img, svg {
 
 .chart-bar {
   fill: var(--accent);
-  transition: filter 0.15s ease;
+  transition: fill 0.15s ease;
 }
 
-.chart-col:hover .chart-bar {
-  filter: saturate(1.18) brightness(0.95);
+.chart-col-active .chart-bar {
+  fill: #8dbcf9;
+}
+
+.chart-tooltip {
+  position: absolute;
+  z-index: 1;
+  display: grid;
+  gap: 2px;
+  min-width: 88px;
+  padding: 6px 10px;
+  border: 1px solid #3b4e68;
+  border-radius: 8px;
+  background: #192638;
+  color: #fff;
+  box-shadow: 0 4px 12px rgba(15, 39, 71, 0.2);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  pointer-events: none;
+}
+
+.chart-tooltip-date {
+  color: #b6c8df;
+  font-size: 11px;
+}
+
+.chart-tooltip-value {
+  font-size: 15px;
 }
 
 .chart-incident {
