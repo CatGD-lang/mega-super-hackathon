@@ -92,7 +92,7 @@
     const jsonBlock = $("#pg-json");
     const requestIdLabel = $("#pg-request-id");
     const journalLink = $("#pg-journal-link");
-    const tenant = form.dataset.tenant || "Академия ТОП";
+    const tenant = form.dataset.tenant || "Песочница";
     const cards = $$(".preset-card");
 
     let selectedPreset = null;

@@ -551,6 +551,9 @@
     setText(".user-role", roleLabel(me) + (org ? " · " + org.name : ""));
     setText(".avatar", initials(displayName));
     setText(".logout-text", "Выйти");
+    Array.prototype.forEach.call(document.querySelectorAll(".topbar-user"), function (node) {
+      node.title = "Профиль · Telegram ID " + me.telegram_id;
+    });
     applyMessagesNav(me);
 
     Array.prototype.forEach.call(document.querySelectorAll(".sidebar-demo"), function (node) {

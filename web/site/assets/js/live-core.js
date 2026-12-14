@@ -111,7 +111,7 @@
   function loading(main) {
     var node = el("div", "live-loading");
     node.appendChild(el("span", "live-loading-dot"));
-    node.appendChild(document.createTextNode("Загружаем данные из БД…"));
+    node.appendChild(document.createTextNode("Загружаем данные…"));
     main.appendChild(node);
     return node;
   }
