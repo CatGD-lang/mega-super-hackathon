@@ -22,19 +22,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import sqlite3
 from contextlib import asynccontextmanager
+from html import escape
 from pathlib import Path
 from typing import Any
 
+import anyio
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
+from starlette.staticfiles import NotModifiedResponse
 
 from app.db.factory import create_store, resolve_backend
-from app.services import portal
+from app.services import branding, portal
 from web import db_api
 from web.feed_actions import feed_actions_router
 from web.message_feed import message_feed_router
@@ -49,10 +55,50 @@ SITE_DIR = WEB_DIR / "site"
 
 
 class SiteFiles(StaticFiles):
-    """Revalidate unversioned site files before reusing a cached copy."""
+    """Render project branding in HTML; revalidate other static files as usual."""
+
+    def __init__(self, *, db_path: Path | None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.db_path = db_path
+
+    def file_response(
+        self,
+        full_path: os.PathLike,
+        stat_result: os.stat_result,
+        scope: Any,
+        status_code: int = 200,
+    ) -> Response:
+        if self.db_path is not None and Path(full_path).suffix == ".html":
+            # HTML depends on current DB state, not just the file's mtime or ETag.
+            return FileResponse(full_path, stat_result=stat_result, status_code=status_code)
+        return super().file_response(full_path, stat_result, scope, status_code)
 
     async def get_response(self, path: str, scope: Any) -> Response:
         response = await super().get_response(path, scope)
+        if (
+            self.db_path is not None
+            and isinstance(response, FileResponse)
+            and Path(response.path).suffix == ".html"
+        ):
+            name = branding.DEFAULT_NAME
+            if self.db_path.is_file():
+                try:
+                    async with db_api.open_db(self.db_path) as conn:
+                        name = await branding.project_name(conn)
+                except sqlite3.Error as exc:
+                    logger.warning("Не удалось прочитать название сайта: %s", exc)
+            template = await anyio.Path(response.path).read_text(encoding="utf-8")
+            rendered = HTMLResponse(
+                template.replace(branding.DEFAULT_NAME, escape(name)),
+                status_code=response.status_code,
+                headers={"Cache-Control": "no-cache"},
+            )
+            rendered.headers["ETag"] = '"' + hashlib.sha256(rendered.body).hexdigest() + '"'
+            if self.is_not_modified(rendered.headers, Headers(scope=scope)):
+                cached = NotModifiedResponse(rendered.headers)
+                cached.headers["Cache-Control"] = "no-cache"
+                return cached
+            return rendered
         if response.status_code in {200, 206, 304}:
             response.headers["Cache-Control"] = "no-cache"
         return response
@@ -255,7 +301,9 @@ def create_app(
             set_sync_actions_queue(app, sync_actions_queue)
             app.include_router(actions_router())
         if serve_site:
-            app.mount("/", SiteFiles(directory=SITE_DIR, html=True), name="site")
+            app.mount(
+                "/", SiteFiles(directory=SITE_DIR, html=True, db_path=None), name="site"
+            )
         return app
 
     app.include_router(message_feed_router(resolved))
@@ -689,7 +737,7 @@ def create_app(
         return await _fetch(call)
 
     # Статику монтируем последней: маршруты /api/* имеют приоритет.
-    app.mount("/", SiteFiles(directory=SITE_DIR, html=True), name="site")
+    app.mount("/", SiteFiles(directory=SITE_DIR, html=True, db_path=resolved), name="site")
     return app
 
 
