@@ -5,7 +5,7 @@
 
 ## Подготовка
 
-1. Убедиться, что `/diag` показывает `administrator`, `can_delete: да`, `can_restrict: да`.
+1. В настройках группы убедиться, что у бота есть права удалять сообщения и блокировать участников.
 2. Установить режим: `/mode auto`.
 3. Проверить пороги: `/threshold` → review=30, block=70 (или установить `/threshold 30 70`).
 
@@ -136,7 +136,6 @@ score 30 попадает в диапазон 30–69. Раньше правил
 /lastlog 10   — последние 10 событий с временем, вердиктом и score
 /settings     — режим, пороги, матрица наказаний
 /check <текст> — разбор произвольного текста без удаления
-/diag         — права бота, кол-во правил и доменов
 ```
 
 ## Чек-лист демо (из ROADMAP, раздел 7)
@@ -164,7 +163,7 @@ score 30 попадает в диапазон 30–69. Раньше правил
 |---|---|
 | `/start`, `/help` | `tests/test_handlers.py::test_start_and_help` |
 | `/stats`, `/lastlog` (журнал событий) | `tests/test_admin_commands.py::test_stats_counts_events_and_warnings`, `::test_lastlog_lists_recent_events` |
-| `/mode`, `/check`, `/settings`, `/threshold`, `/muteduration`, `/banduration`, `/editpolicy`, `/wl`, `/diag` | `tests/test_admin_commands.py` |
+| `/mode`, `/check`, `/settings`, `/threshold`, `/muteduration`, `/banduration`, `/editpolicy`, `/wl` | `tests/test_admin_commands.py` |
 | Ссылка `t.me/+...` распознаётся и даёт правило `recr_invite_link` | `tests/test_links_detector.py`, `tests/test_manager.py::test_manager_invite_link_triggers`, `tests/test_links.py` |
 | Обфусцированная ссылка `t . me / +...` | `tests/test_normalize.py`, `tests/test_links_detector.py` (`link_obfuscated`), `tests/test_rules_recall.py::test_spaced_invite_blocks` (вердикт block) |
 | Сокращатели (`bit.ly`) | `tests/test_links.py`, `tests/test_links_detector.py` (`link_shortener`) |

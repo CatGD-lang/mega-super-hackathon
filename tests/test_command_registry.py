@@ -70,8 +70,8 @@ FORBIDDEN_NAMES = frozenset(
 )
 # Что точно реализовано: тест не должен молча «потерять» ядро при правке реестра.
 CORE_IMPLEMENTED = frozenset(
-    {"start", "help", "ping", "id", "health", "mode", "on", "off", "check", "stats", "wl"}
-    | {"settings", "threshold", "lastlog", "diag", "mute", "unmute", "ban", "unban", "kick"}
+    {"start", "help", "ping", "id", "mode", "on", "off", "check", "stats", "wl"}
+    | {"settings", "threshold", "lastlog", "mute", "unmute", "ban", "unban", "kick"}
     | {"warn", "unwarn", "dm", "pin", "npin", "unpin", "unpinall", "warnlimit", "warnaction"}
 )
 
@@ -379,6 +379,11 @@ async def test_other_prefixes_do_not_work(stand: Stand, text: str) -> None:
         "/pingg",
         "/purge",
         "/mute_media",
+        "/health",
+        "/diag",
+        "!здоровье",
+        "!диагностика",
+        ".диаг",
         "...",
         "!!!",
         ".net — круто",
@@ -501,7 +506,7 @@ def _slash_commands(text: str) -> set[str]:
 def test_help_for_regular_user() -> None:
     text = render_help(Access.ALL)
     assert _slash_commands(text) == names_for(Access.ALL)
-    assert {"start", "help", "ping", "id", "health"} <= _slash_commands(text)
+    assert {"start", "help", "ping", "id"} <= _slash_commands(text)
     assert ru.HELP_STAFF not in text
     assert ru.HELP_ADMIN not in text
     assert ru.HELP_ADMIN_TAIL not in text
@@ -511,7 +516,7 @@ def test_help_for_regular_user() -> None:
 def test_help_for_staff() -> None:
     text = render_help(Access.MODERATOR)
     shown = _slash_commands(text)
-    assert {"ping", "check", "stats", "lastlog", "diag", "wl", "settings"} <= shown
+    assert {"ping", "check", "stats", "lastlog", "wl", "settings"} <= shown
     assert not {"mode", "on", "off", "threshold", "warnlimit", "warnaction"} & shown
     assert {"mute", "ban", "warn", "pin"} <= shown  # меры — уровень модератора
     assert shown == names_for(Access.MODERATOR)
@@ -528,6 +533,7 @@ def test_help_for_staff() -> None:
 def test_help_for_admin() -> None:
     text = render_help(Access.ADMIN)
     assert _slash_commands(text) == implemented_names() == names_for(Access.ADMIN)
+    assert not {"health", "diag"} & _slash_commands(text)
     assert ru.HELP_ADMIN in text
     assert ru.HELP_ADMIN_TAIL in text
     assert "режим" in text
@@ -541,7 +547,7 @@ def test_help_differs_by_role() -> None:
 
 def test_help_in_private_hides_group_only_commands() -> None:
     shown = _slash_commands(render_help(Access.ADMIN, chat_type="private"))
-    assert {"check", "stats", "diag", "lastlog"} <= shown
+    assert {"check", "stats", "lastlog"} <= shown
     assert not {"mode", "settings", "wl", "threshold", "on", "off", "mute", "ban"} & shown
     assert shown == names_for(Access.ADMIN, "private")
 
@@ -594,7 +600,7 @@ def test_menu_is_latin_only(access: Access, scope: Scope | None) -> None:
 def test_menu_content_by_level() -> None:
     everyone = {command.command for command in menu_commands(Access.ALL)}
     assert everyone == names_for(Access.ALL)
-    assert {"start", "help", "ping", "id", "health"} <= everyone
+    assert {"start", "help", "ping", "id"} <= everyone
     admin = {command.command for command in menu_commands(Access.ADMIN)}
     assert admin == implemented_names()
     group = {command.command for command in menu_commands(Access.ADMIN, scope=Scope.GROUP)}
@@ -621,6 +627,7 @@ async def test_publish_bot_commands_sends_latin_menus() -> None:
     for commands, _ in sent:
         assert commands
         assert all(MENU_NAME.fullmatch(command.command) for command in commands)
+        assert not {"health", "diag"} & {command.command for command in commands}
 
 
 def test_visible_commands_respect_scope() -> None:

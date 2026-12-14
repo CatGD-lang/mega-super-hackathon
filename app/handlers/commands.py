@@ -18,8 +18,6 @@ from aiogram.types import Message
 
 import app.handlers as _handlers_pkg
 from app import __version__
-from app.analysis.lists import load_link_lists
-from app.analysis.rules import load_ruleset
 from app.commands import Access, bind_commands, get_spec, handler, render_help
 from app.db.contract.protocol import PortalStore
 from app.db.repositories import Repositories
@@ -197,29 +195,6 @@ async def cmd_id(message: Message) -> None:
             chat_id=message.chat.id,
             chat_type=message.chat.type,
             user_id=user_id,
-        )
-    )
-
-
-@handler("health")
-async def cmd_health(
-    message: Message,
-    db: aiosqlite.Connection,
-) -> None:
-    try:
-        async with db.execute("SELECT COUNT(*) AS n FROM chats") as cur:
-            chats = (await cur.fetchone())["n"]
-        async with db.execute("SELECT COUNT(*) AS n FROM events") as cur:
-            events = (await cur.fetchone())["n"]
-    except Exception:
-        await message.answer(ru.HEALTH_FAIL)
-        return
-
-    await message.answer(
-        ru.HEALTH.format(
-            version=__version__,
-            chats=chats,
-            events=events,
         )
     )
 
@@ -682,74 +657,3 @@ async def cmd_lastlog(
         for event in events
     )
     await message.answer(ru.LASTLOG.format(events=lines))
-
-
-@handler("diag")
-async def cmd_diag(
-    message: Message,
-    bot: Bot,
-    db: aiosqlite.Connection,
-    repos: Repositories,
-    access: Access | None = None,
-) -> None:
-    """Диагностика: БД, правила, списки и права бота в чате."""
-    if not await _allowed(message, bot, "diag", access):
-        return
-
-    chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
-    try:
-        async with db.execute("SELECT COUNT(*) AS n FROM chats") as cur:
-            chats = int((await cur.fetchone())["n"])
-        async with db.execute("SELECT COUNT(*) AS n FROM events") as cur:
-            events = int((await cur.fetchone())["n"])
-        async with db.execute(
-            """
-            SELECT COUNT(*) AS n FROM warnings
-            WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-            """,
-            (int(time.time()),),
-        ) as cur:
-            warnings = int((await cur.fetchone())["n"])
-    except Exception:
-        await message.answer(ru.DIAG_FAIL)
-        return
-
-    rules = len(load_ruleset().select())
-    domains = len(load_link_lists().deny_domains)
-    status, can_delete, can_restrict = await _bot_rights(bot, chat.chat_id)
-
-    await message.answer(
-        ru.DIAG.format(
-            version=__version__,
-            db="ok",
-            chats=chats,
-            events=events,
-            warnings=warnings,
-            rules=rules,
-            domains=domains,
-            bot_status=status,
-            can_delete=_yes_no(can_delete),
-            can_restrict=_yes_no(can_restrict),
-        )
-    )
-    if status not in {"administrator", "creator"}:
-        await message.answer(ru.DIAG_BOT_MISSING)
-
-
-async def _bot_rights(bot: Bot, chat_id: int) -> tuple[str, bool, bool]:
-    """Статус бота в чате и ключевые права для модерации."""
-    try:
-        member = await bot.get_chat_member(chat_id, bot.id)
-    except TelegramAPIError:
-        return "unknown", False, False
-
-    raw_status = getattr(member, "status", "unknown")
-    status = str(getattr(raw_status, "value", raw_status))
-    owner = status == "creator"
-    can_delete = owner or bool(getattr(member, "can_delete_messages", False))
-    can_restrict = owner or bool(getattr(member, "can_restrict_members", False))
-    return status, can_delete, can_restrict
-
-
-def _yes_no(value: bool) -> str:
-    return "да" if value else "нет"

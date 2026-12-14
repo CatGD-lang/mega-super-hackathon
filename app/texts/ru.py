@@ -38,21 +38,11 @@ chat_id: <code>{chat_id}</code>
 chat_type: <code>{chat_type}</code>
 user_id: <code>{user_id}</code>"""
 
-HEALTH = """<b>Состояние</b>
-Версия: <code>{version}</code>
-БД: <code>ok</code>
-Чатов: <code>{chats}</code>
-Событий: <code>{events}</code>"""
-
-HEALTH_FAIL = """<b>Состояние</b>
-БД: <code>error</code>
-Подробности в логах."""
-
 BOT_ADDED = """<b>Подключено</b>
 chat_id: <code>{chat_id}</code>
 
 Я в чате. Для удаления сообщений и наказаний нужны права
-администратора. Проверить связь: /ping, /id, /health.
+администратора. Проверить связь: /ping.
 Режим модерации: /mode review (по умолчанию) или /mode auto."""
 
 # --- Портал «Щит-Контур» (личные сообщения) ----------------------------
@@ -297,25 +287,6 @@ LASTLOG_ENTRY = (
     "score <code>{score}</code> · {rule_id} · {action}"
 )
 
-DIAG = """<b>Диагностика</b>
-Версия: <code>{version}</code>
-БД: <code>{db}</code>
-Чатов: <code>{chats}</code>
-Событий: <code>{events}</code>
-Активных варнов: <code>{warnings}</code>
-Правил: <code>{rules}</code>
-Запрещённых доменов: <code>{domains}</code>
-Бот в чате: <code>{bot_status}</code>
-Удаление: <code>{can_delete}</code>
-Ограничение: <code>{can_restrict}</code>"""
-
-DIAG_BOT_MISSING = """<b>Права бота</b>
-Бот не администратор: удалять сообщения и наказывать не получится.
-Выдай права администратора и проверь /diag снова."""
-
-DIAG_FAIL = """<b>Диагностика</b>
-Не удалось прочитать БД. Подробности в логах."""
-
 WL_USAGE = """<b>Белый список</b>
 <code>/wl</code> — показать список
 <code>/wl add [user_id]</code> — добавить
@@ -504,7 +475,7 @@ UN_USAGE = """<b>Иммунитет</b>
 
 UN_GRANTED = "Иммунитет для {who} на {minutes} мин., до {until}. Фильтры его не трогают."
 UN_LIFTED = "Ограничение с {who} снято."
-UN_LIFT_FAILED = "Ограничение снять не удалось: проверь права бота (<code>/diag</code>)."
+UN_LIFT_FAILED = "Ограничение снять не удалось: проверь права бота в настройках группы."
 
 LOG_USAGE = """<b>Журнал-канал</b>
 <code>/setlog -1001234567890</code> или <code>/setlog @канал</code> — привязать
