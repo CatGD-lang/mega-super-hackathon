@@ -669,7 +669,7 @@ async def list_users(
     after: str | None = None,
     org_id: int | None = None,
 ) -> dict[str, Any]:
-    """Участники (seen_users) + активные наказания и роль в штате.
+    """Участники (seen_users), активные наказания и отдельные роли чата и штата.
 
     Keyset-курсор ``after`` строится по ``(last_seen, chat_id, user_id)`` —
     это полный ключ сортировки, поэтому страницы не перекрываются при
@@ -698,6 +698,7 @@ async def list_users(
         SELECT u.chat_id, u.user_id, u.username, u.full_name,
                u.first_seen, u.last_seen, u.joined_at,
                s.role AS staff_role,
+               r.status AS telegram_chat_status,
                (SELECT COUNT(*) FROM warnings w WHERE w.chat_id = u.chat_id
                   AND w.user_id = u.user_id AND w.revoked_at IS NULL
                   AND (w.expires_at IS NULL OR w.expires_at > ?)) AS warnings_active,
@@ -707,6 +708,7 @@ async def list_users(
                   AND (p.until IS NULL OR p.until > ?)) AS punishments_active
         FROM seen_users u
         LEFT JOIN staff s ON s.chat_id = u.chat_id AND s.user_id = u.user_id
+        LEFT JOIN chat_roles r ON r.chat_id = u.chat_id AND r.user_id = u.user_id
         {where}
         ORDER BY u.last_seen DESC, u.chat_id DESC, u.user_id DESC
         LIMIT ?

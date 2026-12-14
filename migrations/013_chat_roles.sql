@@ -1,4 +1,4 @@
--- 011_chat_roles.sql -- index of Telegram chat participant roles (owner/admin).
+-- 013_chat_roles.sql -- index of Telegram chat participant roles (owner/admin).
 --
 -- This table is deliberately independent of `staff` (moderator/auditor) and of
 -- `portal_roles` (organization roles). Those are roles the bot's operators grant;
