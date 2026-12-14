@@ -264,15 +264,8 @@ def create_app(
         return await portal.member_permissions(conn, int(org_id), session["telegram_id"])
 
     async def _read_scope(conn: Any, request: Request, permission: str) -> tuple[int | None, bool]:
-        """Вернуть ``(org_id, scoped)`` для читающего эндпоинта.
-
-        ``scoped=False`` — гость без cookie: глобальный демо-обзор.
-        ``scoped=True`` — сессия: только активная организация; если её нет,
-        ``org_id=0`` даёт пустые наборы (ни одного привязанного чата).
-        """
-        session = await _session(conn, request)
-        if session is None:
-            return None, False
+        """Только активная организация; без неё сессия видит пустые наборы."""
+        session = await _require_session(conn, request)
         org_id = session.get("active_org_id")
         if org_id is None:
             # Аккаунт без организации: пустые данные вместо ошибки —

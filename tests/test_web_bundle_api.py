@@ -159,6 +159,19 @@ async def legacy(env) -> AsyncIterator[AsyncClient]:
         yield opened
 
 
+@pytest_asyncio.fixture
+async def owner_pair(legacy, client) -> tuple[AsyncClient, AsyncClient]:
+    for opened in (legacy, client):
+        (await login(opened, OWNER)).raise_for_status()
+    return legacy, client
+
+
+@pytest_asyncio.fixture
+async def owner_client(client) -> AsyncClient:
+    (await login(client, OWNER)).raise_for_status()
+    return client
+
+
 # --- Помощники ----------------------------------------------------------------
 
 
@@ -215,49 +228,55 @@ async def test_health_parity(legacy, client) -> None:
 
 
 async def test_chats_parity_guest(legacy, client) -> None:
-    """Гость без cookie видит глобальный обзор одинаково в обоих приложениях."""
-    data = await assert_parity(legacy, client, "/api/chats")
-    assert data["total"] == 3
-    titles = [item["title"] for item in data["items"]]
-    assert titles == ["Третий чат", "Чужой чат", "Орг-чат"]
-    org_chat = next(item for item in data["items"] if item["chat_id"] == ORG_CHAT)
+    """Глобальный обзор без входа недоступен на обоих роутерах."""
+    for opened in (legacy, client):
+        for path in ("/api/chats", "/api/dashboard", "/api/events"):
+            assert (await opened.get(path)).status_code == 401
+
+
+async def test_chats_parity_owner(owner_pair) -> None:
+    data = await assert_parity(*owner_pair, "/api/chats")
+    assert data["total"] == 1
+    org_chat = data["items"][0]
+    assert org_chat["chat_id"] == ORG_CHAT
     assert org_chat["enabled"] is True
     assert org_chat["events_total"] == 3
     assert org_chat["blocks_total"] == 1
     assert org_chat["quarantine_open"] == 1
 
 
-async def test_chat_detail_parity(legacy, client) -> None:
+async def test_chat_detail_parity(owner_pair) -> None:
     """Карточка чата: настройки, фильтры, правила — один в один."""
-    data = await assert_parity(legacy, client, f"/api/chats/{ORG_CHAT}")
+    data = await assert_parity(*owner_pair, f"/api/chats/{ORG_CHAT}")
     assert data["mode"] == "auto"
     assert [item["detector"] for item in data["filters"]] == ["keywords"]
     assert data["filters"][0]["weight"] == 1.2
 
 
-async def test_chat_detail_404_parity(legacy, client) -> None:
+async def test_chat_detail_404_parity(owner_pair) -> None:
     """Несуществующий чат — 404 в обоих приложениях."""
+    legacy, client = owner_pair
     assert (await legacy.get("/api/chats/42")).status_code == 404
     missing = await client.get("/api/chats/42")
     assert missing.status_code == 404
     assert missing.json()["detail"] == "чат не найден"
 
 
-async def test_events_parity(legacy, client) -> None:
+async def test_events_parity(owner_pair) -> None:
     """Журнал инцидентов: те же элементы, метки вердиктов и категории."""
-    data = await assert_parity(legacy, client, "/api/events")
-    assert data["total"] == 4
-    assert len(data["items"]) == 4
-    blocked = await assert_parity(legacy, client, "/api/events", verdict="block")
+    data = await assert_parity(*owner_pair, "/api/events")
+    assert data["total"] == 3
+    assert len(data["items"]) == 3
+    blocked = await assert_parity(*owner_pair, "/api/events", verdict="block")
     assert blocked["total"] == 1
     assert blocked["items"][0]["categories"] == ["RECRUITMENT", "SCAM"]
     assert blocked["items"][0]["verdict_label"] == "Заблокировано"
 
 
-async def test_events_offset_parity(legacy, client) -> None:
+async def test_events_offset_parity(owner_pair) -> None:
     """Старый ``offset`` продолжает работать: он превращается в курсор ``o:<n>``."""
-    data = await assert_parity(legacy, client, "/api/events", limit=1, offset=1)
-    assert data["total"] == 4
+    data = await assert_parity(*owner_pair, "/api/events", limit=1, offset=1)
+    assert data["total"] == 3
     assert len(data["items"]) == 1
 
 
@@ -267,59 +286,59 @@ async def test_events_reject_bad_verdict(client) -> None:
     assert response.status_code == 422
 
 
-async def test_quarantine_parity(legacy, client) -> None:
+async def test_quarantine_parity(owner_pair) -> None:
     """Очередь карантина: ``open`` вместо ``total``, но форма та же."""
-    data = await assert_parity(legacy, client, "/api/quarantine")
-    assert data["open"] == 2
-    assert len(data["items"]) == 2
+    data = await assert_parity(*owner_pair, "/api/quarantine")
+    assert data["open"] == 1
+    assert len(data["items"]) == 1
 
 
-async def test_dashboard_parity(legacy, client) -> None:
-    """KPI/график/вердикты/категории: те же числа, ``scoped=False`` у гостя."""
-    data = await assert_parity(legacy, client, "/api/dashboard")
-    assert data["scoped"] is False
-    assert data["kpis"]["chats_total"] == 3
-    assert data["kpis"]["events_total"] == 4
+async def test_dashboard_parity(owner_pair) -> None:
+    """KPI/график/вердикты/категории: только активная организация."""
+    data = await assert_parity(*owner_pair, "/api/dashboard")
+    assert data["scoped"] is True
+    assert data["kpis"]["chats_total"] == 1
+    assert data["kpis"]["events_total"] == 3
     assert data["verdicts"]["block"] == 1
-    assert data["verdicts"]["review"] == 2
+    assert data["verdicts"]["review"] == 1
 
 
-async def test_dashboard_days_parity(legacy, client) -> None:
+async def test_dashboard_days_parity(owner_pair) -> None:
     """Окно ``days`` проходит в контракт без искажений."""
-    data = await assert_parity(legacy, client, "/api/dashboard", days=7)
+    data = await assert_parity(*owner_pair, "/api/dashboard", days=7)
     assert data["days"] == 7
     assert len(data["daily"]) == 8
 
 
-async def test_rules_parity(legacy, client) -> None:
+async def test_rules_parity(owner_pair) -> None:
     """Правила: фильтры чата, топ сработавших правил и метаданные каталога."""
-    data = await assert_parity(legacy, client, "/api/rules", chat_id=ORG_CHAT)
+    data = await assert_parity(*owner_pair, "/api/rules", chat_id=ORG_CHAT)
     assert data["chat_id"] == ORG_CHAT
     assert [item["detector"] for item in data["filters"]] == ["keywords"]
     assert {item["rule_id"] for item in data["top_rules"]} == {"recruit_phone", "spam_ad"}
     assert data["catalog_size"] > 0
 
 
-async def test_graph_parity(legacy, client) -> None:
+async def test_graph_parity(owner_pair) -> None:
     """Граф связей «правило -> категория» строится одинаково."""
-    data = await assert_parity(legacy, client, "/api/graph", chat_id=ORG_CHAT)
+    data = await assert_parity(*owner_pair, "/api/graph", chat_id=ORG_CHAT)
     assert data["node_count"] > 0
     assert {node["type"] for node in data["nodes"]} <= {"rule", "category"}
     assert data["edge_count"] == len(data["edges"])
 
 
-async def test_users_parity(legacy, client) -> None:
+async def test_users_parity(owner_pair) -> None:
     """Участники чата: счётчики активных наказаний совпадают."""
-    data = await assert_parity(legacy, client, "/api/users", chat_id=ORG_CHAT)
+    data = await assert_parity(*owner_pair, "/api/users", chat_id=ORG_CHAT)
     assert data["total"] == 1
     assert data["items"][0]["user_id"] == MEMBER
     assert data["items"][0]["warnings_active"] == 1
     assert data["items"][0]["punishments_active"] == 1
 
 
-async def test_punishments_parity(legacy, client) -> None:
+async def test_punishments_parity(owner_pair) -> None:
     """Реестр наказаний: та же запись, тот же порядок."""
-    data = await assert_parity(legacy, client, "/api/punishments", chat_id=ORG_CHAT)
+    data = await assert_parity(*owner_pair, "/api/punishments", chat_id=ORG_CHAT)
     assert data["total"] == 1
     assert data["items"][0]["kind"] == "mute"
 
@@ -400,7 +419,7 @@ async def test_logout_clears_session(client) -> None:
     assert (await client.get("/api/orgs")).status_code == 401
     assert (await client.get("/api/auth/me")).json()["authenticated"] is False
     # Чтение без сессии снова работает как глобальный обзор демо-сайта.
-    assert (await client.get("/api/chats")).json()["total"] == 3
+    assert (await client.get("/api/chats")).status_code == 401
 
 
 async def test_org_endpoints_require_session(client) -> None:
@@ -527,15 +546,16 @@ async def test_owner_sees_only_own_org(client, env) -> None:
 # --- Курсорная пагинация ------------------------------------------------------
 
 
-async def test_cursor_pagination_chats(client) -> None:
+async def test_cursor_pagination_chats(owner_client, env) -> None:
     """``limit=1`` + ``next_cursor`` доходит до конца без дублей и пропусков."""
+    await env["bundle"].portal.link_chat(THIRD_CHAT, OWNER)
     seen: list[int] = []
     cursor: str | None = None
     for _ in range(10):
         params: dict[str, Any] = {"limit": 1}
         if cursor:
             params["cursor"] = cursor
-        response = await client.get("/api/chats", params=params)
+        response = await owner_client.get("/api/chats", params=params)
         assert response.status_code == 200
         data = response.json()
         assert len(data["items"]) <= 1
@@ -545,11 +565,11 @@ async def test_cursor_pagination_chats(client) -> None:
             break
     else:  # pragma: no cover - защита от зацикливания курсора
         raise AssertionError("курсор не закончился за 10 страниц")
-    assert seen == [THIRD_CHAT, FOREIGN_CHAT, ORG_CHAT]
+    assert seen == [THIRD_CHAT, ORG_CHAT]
     assert len(seen) == len(set(seen))
 
 
-async def test_cursor_pagination_events(client) -> None:
+async def test_cursor_pagination_events(owner_client) -> None:
     """События листаются курсором: страницы не пересекаются, конец — ``None``."""
     seen: list[int] = []
     cursor: str | None = None
@@ -557,18 +577,18 @@ async def test_cursor_pagination_events(client) -> None:
         params: dict[str, Any] = {"limit": 2}
         if cursor:
             params["cursor"] = cursor
-        data = (await client.get("/api/events", params=params)).json()
+        data = (await owner_client.get("/api/events", params=params)).json()
         seen.extend(int(item["id"]) for item in data["items"])
         cursor = data["next_cursor"]
         if not cursor:
             break
     else:  # pragma: no cover - защита от зацикливания курсора
         raise AssertionError("курсор не закончился за 10 страниц")
-    assert len(seen) == 4
+    assert len(seen) == 3
     assert len(seen) == len(set(seen))
 
 
-async def test_quarantine_cursor_passthrough(client) -> None:
+async def test_quarantine_cursor_passthrough(owner_client, env) -> None:
     """Карантин принимает ``cursor`` и отдаёт ``next_cursor`` без дублей.
 
     Глубокая проверка листания — на ``/api/chats`` и ``/api/events``. Здесь
@@ -577,32 +597,33 @@ async def test_quarantine_cursor_passthrough(client) -> None:
     страница у неё пустая (ограничение ``app/db/sqlite_store.py``, не роутера),
     а ключевой (keyset) курсор PG листает полноценно.
     """
-    page = (await client.get("/api/quarantine", params={"limit": 1})).json()
+    await env["bundle"].store.events.add(ORG_CHAT, verdict="review", score=47)
+    page = (await owner_client.get("/api/quarantine", params={"limit": 1})).json()
     assert len(page["items"]) == 1
     assert page["next_cursor"] is None or isinstance(page["next_cursor"], str)
     if page["next_cursor"]:
         second = (
-            await client.get("/api/quarantine", params={"cursor": page["next_cursor"]})
+            await owner_client.get("/api/quarantine", params={"cursor": page["next_cursor"]})
         ).json()
         first_ids = {item["id"] for item in page["items"]}
         assert not first_ids & {item["id"] for item in second["items"]}
-    full = (await client.get("/api/quarantine")).json()
+    full = (await owner_client.get("/api/quarantine")).json()
     assert len(full["items"]) == 2
     assert len({item["id"] for item in full["items"]}) == 2
 
 
-async def test_cursor_pagination_users(client) -> None:
+async def test_cursor_pagination_users(owner_client) -> None:
     """Люди: одна страница, ``next_cursor=None`` — конец списка сразу."""
-    data = (await client.get("/api/users", params={"limit": 1})).json()
+    data = (await owner_client.get("/api/users", params={"limit": 1})).json()
     assert [item["user_id"] for item in data["items"]] == [MEMBER]
     assert data["next_cursor"] is None
 
 
-async def test_events_ignore_garbage_cursor(client) -> None:
+async def test_events_ignore_garbage_cursor(owner_client) -> None:
     """Мусорный курсор трактуется как «с начала», а не даёт 500."""
-    response = await client.get("/api/events", params={"cursor": "не-курсор"})
+    response = await owner_client.get("/api/events", params={"cursor": "не-курсор"})
     assert response.status_code == 200
-    assert response.json()["total"] == 4
+    assert response.json()["total"] == 3
 
 
 # --- Деградация: нет бандла / лёг бэкенд --------------------------------------
@@ -827,25 +848,11 @@ async def test_pg_org_scoped_reads() -> None:
 
 
 @pg_ready
-async def test_pg_guest_sees_global_overview() -> None:
-    """Гость на PG видит глобальный демо-обзор, как и на SQLite.
-
-    ``AnalyticsStore``: ``org_id=None`` — не «нет доступа», а гостевая
-    витрина (все строки); пусто отдаёт только ``org_id=0`` — сессия без
-    выбранной организации. Паритет закреплён в ``tests/contract_suite.py``.
-    """
+async def test_pg_guest_cannot_read_dashboard() -> None:
     async with pg_env() as env:
         async with make_client(app_with_bundle(env["bundle"])) as client:
-            chats = (await client.get("/api/chats")).json()
-            assert {item["chat_id"] for item in chats["items"]} == {
-                ORG_CHAT,
-                FOREIGN_CHAT,
-                THIRD_CHAT,
-            }
-            assert (await client.get("/api/events")).json()["total"] == 4
-            dashboard = (await client.get("/api/dashboard")).json()
-            assert dashboard["scoped"] is False
-            assert dashboard["kpis"]["chats_total"] == 3
+            for path in ("/api/chats", "/api/events", "/api/dashboard"):
+                assert (await client.get(path)).status_code == 401
 
 
 @pg_ready

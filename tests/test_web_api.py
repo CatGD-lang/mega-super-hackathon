@@ -16,9 +16,12 @@ pytest.importorskip("httpx", reason="TestClient требует httpx: web/requir
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.db.repositories import Repositories  # noqa: E402
+from app.services import portal  # noqa: E402
 from web.app import create_app  # noqa: E402
 
 CHAT_ID = -1001234567890
+OWNER = 101
+PASSWORD = "secret123"
 
 
 @pytest.fixture
@@ -27,6 +30,9 @@ async def seeded(db, tmp_path):
     repos = Repositories.from_connection(db)
     base = int(time.time())  # свежие метки: /api/dashboard считает окно от «сейчас»
     await repos.chats.get_or_create(CHAT_ID, title="Студенты · чат", now=base - 1000)
+    await portal.register_account(db, OWNER, PASSWORD)
+    await portal.create_org(db, OWNER, name="Студенты")
+    await portal.link_chat(db, CHAT_ID, OWNER)
     await repos.filters.upsert(CHAT_ID, "keywords", weight=1.2, threshold=40)
     await repos.chats.update(CHAT_ID, mode="auto")
     await repos.seen_users.touch(CHAT_ID, 555, username="ivan", full_name="Иван", now=base - 900)
@@ -65,7 +71,15 @@ async def seeded(db, tmp_path):
 
 @pytest.fixture
 def client(seeded) -> TestClient:
-    return TestClient(create_app(seeded["path"]))
+    return owner_client(seeded["path"])
+
+
+def owner_client(path: str) -> TestClient:
+    client = TestClient(create_app(path))
+    client.post(
+        "/api/auth/login", json={"telegram_id": OWNER, "password": PASSWORD}
+    ).raise_for_status()
+    return client
 
 
 def test_health_reports_real_counts(client, seeded) -> None:
@@ -154,7 +168,7 @@ async def client_with_old_event(seeded, db) -> TestClient:
         now=base - 3 * 86400,
     )
     await db.commit()
-    return TestClient(create_app(seeded["path"]))
+    return owner_client(seeded["path"])
 
 
 def test_dashboard_days_window_and_week_categories(client_with_old_event) -> None:
@@ -213,7 +227,7 @@ async def paged(seeded, db) -> TestClient:
     )
     await repos.punishments.add(CHAT_ID, 777, "ban", source="manual", now=base - 100)
     await db.commit()
-    return TestClient(create_app(seeded["path"]))
+    return owner_client(seeded["path"])
 
 
 def test_events_cursor_pagination(paged) -> None:

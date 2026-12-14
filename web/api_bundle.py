@@ -138,15 +138,8 @@ async def _permissions(bundle: Any, session: dict[str, Any]) -> list[str]:
 
 
 async def _read_scope(bundle: Any, request: Request, permission: str) -> tuple[int | None, bool]:
-    """Вернуть ``(org_id, scoped)`` для читающего эндпоинта.
-
-    ``scoped=False`` — гость без cookie: глобальный демо-обзор.
-    ``scoped=True`` — сессия: только активная организация; если её нет,
-    ``org_id=0`` даёт пустые наборы (ни одного привязанного чата).
-    """
-    session = await _session(bundle, request)
-    if session is None:
-        return None, False
+    """Только активная организация; без неё сессия видит пустые наборы."""
+    session = await _require_session(bundle, request)
     org_id = session.get("active_org_id")
     if org_id is None:
         # Аккаунт без организации: пустые данные вместо ошибки —
