@@ -1,4 +1,4 @@
-/* Раздел «Интеграции»: состояние базы, чаты организации и вебхуки. */
+/* Раздел «Интеграции»: состояние базы и чаты организации. */
 (function () {
   "use strict";
 
@@ -110,19 +110,6 @@
     return card;
   }
 
-  function webhooksCard() {
-    var body = el("div", "card-body");
-    body.appendChild(
-      ui.notice(
-        "Вебхуки с подписью HMAC-SHA256 и журнал доставок ещё в разработке. " +
-          "Когда они появятся, здесь будет настройка получателей и повторная отправка событий.",
-        "warning"
-      )
-    );
-    body.appendChild(el("p", "cell-sub", "Сейчас бот отдаёт данные только через API кабинета и Telegram."));
-    return ui.card({ title: "Вебхуки", subtitle: "В разработке", body: body });
-  }
-
   live.pages.integrations = function (me) {
     var main = live.startPage(me, {
       permission: "chats",
@@ -130,7 +117,7 @@
         return "Интеграции · " + org.name;
       },
       title: "Интеграции и подключение",
-      subtitle: "Состояние базы бота, привязанные чаты и будущие вебхуки.",
+      subtitle: "Состояние базы бота и привязанные чаты организаций.",
     });
     if (!main) return null;
 
@@ -138,7 +125,6 @@
     main.appendChild(healthCard());
     main.appendChild(summaryCard());
     main.appendChild(chatsCard(org));
-    main.appendChild(webhooksCard());
     return null;
   };
 })();

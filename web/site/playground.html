@@ -5,8 +5,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="Щит-Контур — AI-премодерация и защита от угроз. Демонстрационный веб-кабинет.">
-  <title>Live-стенд — Щит-Контур</title>
+  <meta name="description" content="Щит-Контур — AI-премодерация и защита от угроз. Кабинет организации.">
+  <title>Песочница — Щит-Контур</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563c9'/%3E%3Cpath d='M16 5l9 3.4v5.9c0 5.4-3.6 9.4-9 11.7-5.4-2.3-9-6.3-9-11.7V8.4L16 5z' fill='white'/%3E%3Cpath d='m12 16 2.7 2.7L21 12' fill='none' stroke='%232563c9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="assets/css/app.css">
 </head>
@@ -33,8 +33,7 @@
         <div class="sidebar-tenant-label">Текущий чат</div>
         <div class="sidebar-tenant-name">Академия ТОП</div>
         <div class="sidebar-tenant-meta">
-          <span class="badge badge-gov">демо</span>
-          <span class="sidebar-plan">синтетические данные</span>
+          <span class="sidebar-plan"></span>
         </div>
       </div>
 
@@ -50,8 +49,6 @@
         <a class="nav-item" href="quarantine.html">
           <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-quarantine"></use></svg></span>
           <span class="nav-text">Карантин</span>
-          
-          <span class="nav-count" title="Ожидают решения">7</span>
           
         </a>
         
@@ -85,22 +82,10 @@
           
         </a>
         
-        <a class="nav-item active" href="playground.html" aria-current="page">
-          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-playground"></use></svg></span>
-          <span class="nav-text">Live-стенд</span>
-          
-        </a>
-        
       </nav>
 
-      <div class="sidebar-demo">
-        <div class="sidebar-demo-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg> Демо-режим</div>
-        <p>Синтетические данные и имитация действий. Внешние сервисы не требуются — стенд работает автономно.</p>
-        <button class="link-btn" type="button" data-demo="Демо-сценарий: вход → обзор → карантин → live-стенд → вебхук. Все переходы доступны в меню.">Как проходит показ <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-arrow-right"></use></svg></button>
-      </div>
-
       <div class="sidebar-foot">
-        <span class="sidebar-version">v0.2.0 · демо</span>
+        <span class="sidebar-version">v0.2.0</span>
         <span class="sidebar-status"><span class="live-dot"></span> Контур доступен</span>
       </div>
     </aside>
@@ -116,19 +101,12 @@
           <div class="breadcrumbs">
             <span class="breadcrumb-root">Щит-Контур</span>
             <span class="breadcrumb-sep">/</span>
-            <span class="breadcrumb-current">Live-стенд</span>
+            <span class="breadcrumb-current">Песочница</span>
           </div>
         </div>
 
         <div class="topbar-right">
           
-
-          <span class="badge badge-gov topbar-gov" title="Все данные на страницах синтетические"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg> демо: синтетические данные</span>
-
-          <span class="live-pill" title="Демонстрационный поток активен">
-            <span class="live-dot"></span>
-            <span>Live</span>
-          </span>
 
           <div class="topbar-user" title="admin@academy-top.ru · Админ чата">
             <span class="avatar">ИС</span>
@@ -138,7 +116,7 @@
             </span>
           </div>
 
-          <a class="btn btn-ghost btn-sm logout-btn" href="index.html" title="Выйти из кабинета">
+          <a class="btn btn-ghost btn-sm logout-btn" href="portal.html" title="Выйти из кабинета">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-logout"></use></svg>
             <span class="logout-text">Выйти</span>
           </a>
@@ -148,14 +126,14 @@
       <main class="content" id="main-content">
         <div class="page-head">
           <div class="page-head-main">
-            <div class="page-eyebrow"><span class="eyebrow-dot"></span>Live-стенд · Академия ТОП</div>
+            <div class="page-eyebrow"><span class="eyebrow-dot"></span>Песочница · Академия ТОП</div>
             <h1 class="page-title">Проверка сообщений</h1>
-            <p class="page-subtitle">Отправьте текст через демонстрационный ingest-пайплайн и посмотрите путь решения.</p>
+            <p class="page-subtitle">Отправьте текст через конвейер проверки и посмотрите путь решения.</p>
           </div>
           <div class="page-actions">
             
   <span class="badge badge-gov"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-building"></use></svg> Академия ТОП</span>
-  <span class="badge badge-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-cpu"></use></svg> Классификатор · demo</span>
+  <span class="badge badge-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-cpu"></use></svg> Классификатор · правила</span>
   <button class="btn btn-secondary btn-sm" type="button" id="pg-clear"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-reset"></use></svg> Очистить</button>
 
           </div>
@@ -166,9 +144,9 @@
   <div class="card-head">
     <div>
       <h2>Пресеты атак</h2>
-      <p class="card-subtitle">8 сценариев · нажмите, чтобы заполнить стенд</p>
+      <p class="card-subtitle">8 сценариев · нажмите, чтобы заполнить форму</p>
     </div>
-    <span class="badge badge-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-play"></use></svg> демо-ответы</span>
+    <span class="badge badge-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-play"></use></svg> Пресеты</span>
   </div>
   <div class="card-body">
     <div class="preset-grid" role="group" aria-label="Пресеты сообщений">
@@ -296,7 +274,7 @@
             <input class="input" type="text" id="pg-sender" value="tg:demo_visitor_001" autocomplete="off">
             <button class="input-action" type="button" id="pg-new-sender" title="Сгенерировать новый sender" aria-label="Сгенерировать новый sender"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button>
           </div>
-          <span class="field-hint">Уникальный идентификатор для демо-прогона.</span>
+          <span class="field-hint">Уникальный идентификатор отправителя.</span>
         </div>
         <div class="field">
           <label for="pg-channel">Канал</label>
@@ -340,14 +318,14 @@
             <span class="switch-desc">Не исполнять действия бота и вебхуки</span>
           </span>
         </label>
-        <span class="playground-note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg> Ответ в каркасе детерминированный. Реальный ingest подключается следующим этапом.</span>
+        <span class="playground-note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg> Стенд проверяет сообщение правилами и классификатором, не отправляя его в Telegram.</span>
       </div>
 
       <div class="playground-actions">
         <button class="btn btn-primary btn-lg" type="submit" id="pg-submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-send"></use></svg> Отправить в ingest</button>
         <button class="btn btn-ghost" type="button" id="pg-reset"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-reset"></use></svg> Сбросить</button>
       </div>
-      <p class="form-note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg> В демо не выполняется реальный запрос к боту. JSON и тайминги синтетические.</p>
+      <p class="form-note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg> Проверка выполняется без отправки сообщений в чаты и без действий бота.</p>
     </form>
   </section>
 
@@ -433,7 +411,7 @@
       <span class="playground-help-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg></span>
       <div>
         <h3>Что происходит при отправке</h3>
-        <p>Стенд повторяет контракт реального ingest: Redis-контекст, нормализация и правила, AI Judge в серой зоне, запись инцидента, действие боту и вебхук. В каркасе тайминги и ответы синтетические, поэтому демонстрация не зависит от сети.</p>
+        <p>Стенд повторяет контракт реального ingest: Redis-контекст, нормализация и правила, AI Judge в серой зоне, запись инцидента, действие боту и вебхук. Проверка идёт на примерах и не меняет данные чатов.</p>
       </div>
     </div>
     <div class="pipeline-mini" aria-hidden="true">
@@ -451,8 +429,8 @@
       </main>
 
       <footer class="app-footer">
-        <span>© 2026 «Щит-Контур». Демонстрационный контур AI-премодерации.</span>
-        <span class="footer-meta">Данные синтетические · v0.2.0</span>
+        <span>© 2026 «Щит-Контур». AI-премодерация и защита от угроз.</span>
+        <span class="footer-meta">v0.2.0</span>
       </footer>
     </div>
   </div>
@@ -465,7 +443,7 @@
         <button class="icon-btn" type="button" data-modal-close aria-label="Закрыть"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
       </div>
       <div class="modal-body">
-        <p id="confirm-text" class="text-secondary">В демо-режиме действие будет только имитировано.</p>
+        <p id="confirm-text" class="text-secondary">Проверьте действие перед подтверждением.</p>
       </div>
       <div class="modal-foot">
         <button class="btn btn-secondary" type="button" data-modal-close>Отмена</button>
@@ -547,6 +525,5 @@
   <script src="assets/js/live-core.js" defer></script>
   <script src="assets/js/live/playground.js" defer></script>
 
-  <script src="assets/js/static-demo.js"></script>
 </body>
 </html>

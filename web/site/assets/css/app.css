@@ -1671,12 +1671,11 @@ img, svg {
 .chart-bar-wrap {
   position: relative;
   display: flex;
-  flex: 1;
+  flex: 0 0 190px;
   align-items: flex-end;
   justify-content: center;
   width: 100%;
-  min-height: 190px;
-  height: auto;
+  height: 190px;
 }
 
 .chart-bar {

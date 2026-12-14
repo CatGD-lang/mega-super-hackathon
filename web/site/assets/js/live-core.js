@@ -1,8 +1,8 @@
 /* Ядро live-режима разделов сайта «Щит-Контур».
  *
  * Работает только для реальной сессии портала (cookie portal_sid).
- * Если человек вошёл через демо-пароль demo123, этот файл ничего не
- * делает: разметка страниц остаётся прежней, static-demo.js рулит сам.
+ * Без неё shield-api уводит на вход, поэтому статическая разметка
+ * страницы видна лишь в момент загрузки.
  *
  * Каждая страница подключает этот файл и свой скрипт вида
  * assets/js/live/<page>.js, который регистрирует рендерер в
@@ -419,7 +419,6 @@
 
   function onSessionExpired() {
     if (sessionRedirecting) return;
-    if (api.demoMode()) return; // в демо-режиме реальной сессии нет
     sessionRedirecting = true;
     var main = document.getElementById("main-content");
     if (main) {

@@ -157,8 +157,7 @@
     }
     if (text) {
       text.textContent =
-        button.dataset.confirmText ||
-        "В демо-режиме действие будет только имитировано.";
+        button.dataset.confirmText || "Подтвердите, чтобы выполнить действие.";
     }
     confirmCallback = function () {
       if (button.hasAttribute("data-remove-row")) {
@@ -167,7 +166,7 @@
           row.remove();
         }
       }
-      toast(button.dataset.confirmDone || "Действие выполнено в демо-режиме.", "success");
+      toast(button.dataset.confirmDone || "Действие выполнено.", "success");
       if (button.hasAttribute("data-reload-after-confirm")) {
         window.setTimeout(() => window.location.reload(), 650);
       }
@@ -494,7 +493,7 @@
         input.value = "";
         input.focus();
       }
-      toast("Слово добавлено в демо-политику.", "success");
+      toast("Слово добавлено в политику.", "success");
     });
   }
 
@@ -559,7 +558,7 @@
           escapeHtml(key.slice(0, 12)) +
           '">Копировать</button> <button class="btn btn-ghost btn-xs btn-text-danger" type="button" data-confirm data-confirm-text="Секрет «' +
           escapeHtml(name) +
-          '» будет отозван." data-confirm-done="Секрет отозван (демо)." data-remove-row>Отозвать</button></td>';
+          '» будет отозван." data-confirm-done="Секрет отозван." data-remove-row>Отозвать</button></td>';
         table.prepend(row);
       }
       toast("Секрет создан. Скопируйте его сейчас — он больше не будет показан.", "success");
@@ -614,7 +613,7 @@
           '<td><span class="badge badge-blue"><span class="badge-dot"></span>Приглашён</span></td>' +
           "<td>ещё не входил</td>" +
           "<td>05.12.2026</td>" +
-          '<td class="cell-tail"><div class="row-actions"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование профиля будет доступно в рабочей версии.">Изменить</button><button class="btn btn-ghost btn-xs" type="button" data-demo="Повторное приглашение будет отправлено после подключения почтового шлюза.">Пригласить снова</button></div></td>';
+          '<td class="cell-tail"><div class="row-actions"><button class="btn btn-ghost btn-xs" type="button">Изменить</button><button class="btn btn-ghost btn-xs" type="button">Пригласить снова</button></div></td>';
         table.prepend(row);
       }
       const modal = $("#user-modal");
@@ -622,7 +621,7 @@
         closeModal(modal);
       }
       form.reset();
-      toast("Пользователь создан и приглашён (демо).", "success");
+      toast("Пользователь создан и приглашён.", "success");
     });
   }
 
@@ -643,15 +642,6 @@
 
   function initGlobalActions() {
     document.addEventListener("click", (event) => {
-      const demo = event.target.closest("[data-demo]");
-      if (demo) {
-        if (demo.tagName === "A") {
-          event.preventDefault();
-        }
-        toast(demo.dataset.demo || "Демо-режим: действие будет доступно после подключения Admin API.");
-        return;
-      }
-
       const modalOpen = event.target.closest("[data-modal-open]");
       if (modalOpen) {
         event.preventDefault();
@@ -710,7 +700,7 @@
         const chip = removeChip.closest(".chip");
         if (chip) {
           chip.remove();
-          toast("Слово удалено из демо-политики.", "success");
+          toast("Слово удалено из политики.", "success");
         }
         return;
       }
@@ -723,9 +713,8 @@
           email.value = fill.dataset.fillEmail || "";
         }
         if (password) {
-          password.value = fill.dataset.fillPassword || "demo123";
+          password.value = fill.dataset.fillPassword || "";
         }
-        toast("Демо-аккаунт подставлен. Нажмите «Войти в кабинет».");
         if (password && password.type === "password") {
           password.focus();
         }
@@ -741,18 +730,6 @@
       const select = event.target.closest("[data-auto-submit]");
       if (select && select.form) {
         select.form.submit();
-      }
-      const demoSelect = event.target.closest("[data-demo-select]");
-      if (demoSelect) {
-        toast(demoSelect.dataset.demoSelect);
-      }
-    });
-
-    document.addEventListener("submit", (event) => {
-      const form = event.target.closest("form[data-demo-form]");
-      if (form) {
-        event.preventDefault();
-        toast(form.dataset.demoForm, "success");
       }
     });
 

@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="Щит-Контур — AI-премодерация и защита от угроз. Демонстрационный веб-кабинет.">
+  <meta name="description" content="Щит-Контур — AI-премодерация и защита от угроз. Кабинет организации.">
   <title>Интеграции — Щит-Контур</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563c9'/%3E%3Cpath d='M16 5l9 3.4v5.9c0 5.4-3.6 9.4-9 11.7-5.4-2.3-9-6.3-9-11.7V8.4L16 5z' fill='white'/%3E%3Cpath d='m12 16 2.7 2.7L21 12' fill='none' stroke='%232563c9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="assets/css/app.css">
@@ -33,8 +33,7 @@
         <div class="sidebar-tenant-label">Текущий чат</div>
         <div class="sidebar-tenant-name">Академия ТОП</div>
         <div class="sidebar-tenant-meta">
-          <span class="badge badge-gov">демо</span>
-          <span class="sidebar-plan">синтетические данные</span>
+          <span class="sidebar-plan"></span>
         </div>
       </div>
 
@@ -50,8 +49,6 @@
         <a class="nav-item" href="quarantine.html">
           <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-quarantine"></use></svg></span>
           <span class="nav-text">Карантин</span>
-          
-          <span class="nav-count" title="Ожидают решения">7</span>
           
         </a>
         
@@ -85,22 +82,10 @@
           
         </a>
         
-        <a class="nav-item" href="playground.html">
-          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-playground"></use></svg></span>
-          <span class="nav-text">Live-стенд</span>
-          
-        </a>
-        
       </nav>
 
-      <div class="sidebar-demo">
-        <div class="sidebar-demo-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg> Демо-режим</div>
-        <p>Синтетические данные и имитация действий. Внешние сервисы не требуются — стенд работает автономно.</p>
-        <button class="link-btn" type="button" data-demo="Демо-сценарий: вход → обзор → карантин → live-стенд → вебхук. Все переходы доступны в меню.">Как проходит показ <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-arrow-right"></use></svg></button>
-      </div>
-
       <div class="sidebar-foot">
-        <span class="sidebar-version">v0.2.0 · демо</span>
+        <span class="sidebar-version">v0.2.0</span>
         <span class="sidebar-status"><span class="live-dot"></span> Контур доступен</span>
       </div>
     </aside>
@@ -123,13 +108,6 @@
         <div class="topbar-right">
           
 
-          <span class="badge badge-gov topbar-gov" title="Все данные на страницах синтетические"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg> демо: синтетические данные</span>
-
-          <span class="live-pill" title="Демонстрационный поток активен">
-            <span class="live-dot"></span>
-            <span>Live</span>
-          </span>
-
           <div class="topbar-user" title="admin@academy-top.ru · Админ чата">
             <span class="avatar">ИС</span>
             <span class="user-meta">
@@ -138,7 +116,7 @@
             </span>
           </div>
 
-          <a class="btn btn-ghost btn-sm logout-btn" href="index.html" title="Выйти из кабинета">
+          <a class="btn btn-ghost btn-sm logout-btn" href="portal.html" title="Выйти из кабинета">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-logout"></use></svg>
             <span class="logout-text">Выйти</span>
           </a>
@@ -150,245 +128,20 @@
           <div class="page-head-main">
             <div class="page-eyebrow"><span class="eyebrow-dot"></span>Интеграции · Академия ТОП</div>
             <h1 class="page-title">Интеграции</h1>
-            <p class="page-subtitle">Вебхуки с подписью HMAC-SHA256 и журнал доставок. В разработке; демо: синтетические данные.</p>
+            <p class="page-subtitle">Состояние базы бота и чаты вашей организации.</p>
           </div>
           <div class="page-actions">
             
-  <span class="badge badge-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-webhook"></use></svg> в разработке</span>
-  
 
           </div>
         </div>
 
         
-<section class="card integrations-tabs-card">
-  <div class="tabs" data-tabs>
-    <div class="tab-list" role="tablist" aria-label="Вебхуки и секрет подписи">
-      <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="webhooks"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-webhook"></use></svg> Вебхуки <span class="tab-count">4</span></button>
-      <button class="tab" type="button" role="tab" aria-selected="false" data-tab="keys"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-key"></use></svg> Секрет подписи</button>
-    </div>
-
-    <div class="tab-panel card-body" data-tab-panel="keys" hidden>
-      <div class="section-title-row">
-        <div>
-          <h3>Секрет подписи вебхука</h3>
-          <p class="section-note">HMAC-SHA256, показывается один раз.</p>
-        </div>
-        <button class="btn btn-primary btn-sm" type="button" data-modal-open="key-modal"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg> Создать секрет</button>
-      </div>
-
-      <div class="callout callout-blue">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg>
-        <p>Секретом подписывается каждая доставка вебхука (заголовок <code>X-Shield-Signature</code>). API-ключей для приёма сообщений у бота нет.</p>
-      </div>
-
-      <div class="table-wrap">
-        <table class="table" id="keys-table">
-          <caption class="sr-only">Секреты подписи вебхука</caption>
-          <thead>
-            <tr>
-              <th>Название</th>
-              <th>Префикс</th>
-              <th>Создан</th>
-              <th>Последнее использование</th>
-              <th>Статус</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            
-            <tr>
-              <td><span class="cell-main">Основной секрет</span></td>
-              <td><code class="code-inline">whsec_7f3a</code></td>
-              <td>12.11.2026</td>
-              <td>12 секунд назад</td>
-              <td><span class="badge badge-green"><span class="badge-dot"></span>Активен</span></td>
-              <td class="cell-tail">
-                
-                <button class="btn btn-ghost btn-xs" type="button" data-copy="whsec_7f3a" data-copy-note="Префикс секрета скопирован">Копировать</button>
-                <button class="btn btn-ghost btn-xs btn-text-danger" type="button" data-confirm data-confirm-text="Секрет «Основной секрет» будет отозван." data-confirm-done="Секрет «Основной секрет» отозван (демо)." data-remove-row>Отозвать</button>
-                
-              </td>
-            </tr>
-            
-            <tr>
-              <td><span class="cell-main">Предыдущий секрет</span></td>
-              <td><code class="code-inline">whsec_bb02</code></td>
-              <td>02.10.2026</td>
-              <td>20.11.2026</td>
-              <td><span class="badge badge-red"><span class="badge-dot"></span>Отозван</span></td>
-              <td class="cell-tail">
-                
-                <span class="cell-sub">недоступен</span>
-                
-              </td>
-            </tr>
-            
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="tab-panel card-body" data-tab-panel="webhooks">
-      <div class="section-title-row">
-        <div>
-          <h3>Вебхук чата</h3>
-          <p class="section-note">HMAC-подпись по схеме <code>timestamp.body</code></p>
-        </div>
-        <span class="badge badge-green"><span class="badge-dot"></span>Включён</span>
-      </div>
-
-      <div class="webhook-grid">
-        <form class="webhook-form" data-demo-form="Вебхуки в разработке: в демо настройки не сохраняются.">
-          <div class="field">
-            <label for="webhook-url">URL доставки</label>
-            <input class="input" type="url" id="webhook-url" value="https://academy-top.ru/hooks/shield">
-          </div>
-          <div class="field">
-            <label>События</label>
-            <div class="check-grid">
-              <label class="check-row"><input type="checkbox" checked> incident.quarantine</label>
-              <label class="check-row"><input type="checkbox" checked> incident.block</label>
-              <label class="check-row"><input type="checkbox" checked> incident.global_ban</label>
-              <label class="check-row"><input type="checkbox"> action.executed</label>
-              <label class="check-row"><input type="checkbox"> delivery.failed</label>
-            </div>
-          </div>
-          <div class="field">
-            <label for="webhook-secret">Секрет подписи (HMAC-SHA256)</label>
-            <div class="secret-field">
-              <code class="secret-value" id="webhook-secret">whsec_7f3a••••••••</code>
-            </div>
-            <span class="field-hint">Секрет показывается один раз при создании (вкладка «Секрет подписи»).</span>
-          </div>
-          <div class="webhook-actions">
-            <button class="btn btn-primary btn-sm" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-check"></use></svg> Сохранить</button>
-            <button class="btn btn-secondary btn-sm" type="button" data-demo="Тестовая доставка: в демо имитируется. В рабочей версии уйдёт POST с заголовком X-Shield-Signature."><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-send"></use></svg> Тест доставки</button>
-          </div>
-        </form>
-
-        <div class="webhook-side">
-          <div class="code-block">
-            <div class="code-block-head"><span>Заголовки доставки</span><button class="icon-btn icon-btn-sm" type="button" data-copy-target="#webhook-headers" aria-label="Скопировать заголовки" title="Скопировать"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg></button></div>
-            <pre id="webhook-headers"><code>X-Shield-Signature: sha256=...
-X-Shield-Timestamp: 1764936120
-X-Shield-Event: incident.quarantine
-X-Shield-Delivery: dlv_7f3a91</code></pre>
-          </div>
-          <div class="callout callout-slate callout-flush">
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg>
-            <p>Повторы: 1 / 5 / 30 секунд. Журнал доставок хранится вместе с кодом ответа и ошибкой.</p>
-          </div>
-        </div>
-      </div>
-
-      <div class="section-title-row section-spaced">
-        <div>
-          <h3>Журнал доставок</h3>
-          <p class="section-note">Последние события · демо: синтетические данные</p>
-        </div>
-        <button class="btn btn-ghost btn-sm" type="button" data-demo="Демо: журнал доставок заполнен синтетическими данными."><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg> Обновить</button>
-      </div>
-      <div class="table-wrap">
-        <table class="table">
-          <caption class="sr-only">Журнал доставок вебхука</caption>
-          <thead>
-            <tr>
-              <th>Время</th>
-              <th>Событие</th>
-              <th>Endpoint</th>
-              <th>Код</th>
-              <th>Попытки</th>
-              <th>Длительность</th>
-              <th>Статус</th>
-            </tr>
-          </thead>
-          <tbody>
-            
-            <tr>
-              <td class="cell-time">05.12.2026 14:42</td>
-              <td><code class="code-inline">incident.quarantine</code></td>
-              <td><span class="trunc trunc-sm" title="https://academy-top.ru/hooks/shield">https://academy-top.ru/hooks/shield</span></td>
-              <td><span class="code-inline">200</span></td>
-              <td>1</td>
-              <td>44 мс</td>
-              <td><span class="badge badge-green"><span class="badge-dot"></span>Доставлено</span></td>
-            </tr>
-            
-            <tr>
-              <td class="cell-time">05.12.2026 14:31</td>
-              <td><code class="code-inline">incident.block</code></td>
-              <td><span class="trunc trunc-sm" title="https://academy-top.ru/hooks/shield">https://academy-top.ru/hooks/shield</span></td>
-              <td><span class="code-inline">200</span></td>
-              <td>1</td>
-              <td>51 мс</td>
-              <td><span class="badge badge-green"><span class="badge-dot"></span>Доставлено</span></td>
-            </tr>
-            
-            <tr>
-              <td class="cell-time">05.12.2026 11:48</td>
-              <td><code class="code-inline">incident.global_ban</code></td>
-              <td><span class="trunc trunc-sm" title="https://academy-top.ru/hooks/security">https://academy-top.ru/hooks/security</span></td>
-              <td><span class="code-inline">200</span></td>
-              <td>1</td>
-              <td>63 мс</td>
-              <td><span class="badge badge-green"><span class="badge-dot"></span>Доставлено</span></td>
-            </tr>
-            
-            <tr>
-              <td class="cell-time">05.12.2026 10:17</td>
-              <td><code class="code-inline">incident.quarantine</code></td>
-              <td><span class="trunc trunc-sm" title="https://academy-top.ru/hooks/shield">https://academy-top.ru/hooks/shield</span></td>
-              <td><span class="code-inline">502</span></td>
-              <td>2</td>
-              <td>120 мс</td>
-              <td><span class="badge badge-red"><span class="badge-dot"></span>Ошибка, повтор</span></td>
-            </tr>
-            
-          </tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-</section>
-
-<div class="modal" id="key-modal" role="dialog" aria-modal="true" aria-labelledby="key-modal-title" hidden>
-  <button class="modal-backdrop" type="button" data-modal-close aria-label="Закрыть окно"></button>
-  <div class="modal-dialog">
-    <div class="modal-head">
-      <h2 id="key-modal-title">Новый секрет подписи</h2>
-      <button class="icon-btn" type="button" data-modal-close aria-label="Закрыть"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
-    </div>
-    <form class="modal-body" id="key-create-form">
-      <div class="field">
-        <label for="key-name">Название секрета</label>
-        <input class="input" type="text" id="key-name" name="name" placeholder="Например, Основной секрет" required>
-      </div>
-      <div class="callout callout-amber">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>
-        <p>Секрет будет показан один раз. Сохраните его в защищённом месте — восстановить значение невозможно.</p>
-      </div>
-      <div class="modal-foot modal-foot-inline">
-        <button class="btn btn-secondary" type="button" data-modal-close>Отмена</button>
-        <button class="btn btn-primary" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-key"></use></svg> Создать секрет</button>
-      </div>
-      <div class="key-result" id="key-result" hidden>
-        <span class="key-result-label">Секрет создан. Скопируйте сейчас:</span>
-        <div class="key-result-row">
-          <code id="key-value"></code>
-          <button class="icon-btn" type="button" data-copy-target="#key-value" aria-label="Скопировать секрет"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg></button>
-        </div>
-        <button class="btn btn-secondary btn-sm" type="button" data-modal-close>Готово</button>
-      </div>
-    </form>
-  </div>
-</div>
-
       </main>
 
       <footer class="app-footer">
-        <span>© 2026 «Щит-Контур». Демонстрационный контур AI-премодерации.</span>
-        <span class="footer-meta">Данные синтетические · v0.2.0</span>
+        <span>© 2026 «Щит-Контур». AI-премодерация и защита от угроз.</span>
+        <span class="footer-meta">v0.2.0</span>
       </footer>
     </div>
   </div>
@@ -401,7 +154,7 @@ X-Shield-Delivery: dlv_7f3a91</code></pre>
         <button class="icon-btn" type="button" data-modal-close aria-label="Закрыть"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
       </div>
       <div class="modal-body">
-        <p id="confirm-text" class="text-secondary">В демо-режиме действие будет только имитировано.</p>
+        <p id="confirm-text" class="text-secondary">Проверьте действие перед подтверждением.</p>
       </div>
       <div class="modal-foot">
         <button class="btn btn-secondary" type="button" data-modal-close>Отмена</button>
@@ -481,6 +234,5 @@ X-Shield-Delivery: dlv_7f3a91</code></pre>
   <script src="assets/js/live-core.js" defer></script>
   <script src="assets/js/live/integrations.js" defer></script>
 
-  <script src="assets/js/static-demo.js"></script>
 </body>
 </html>
