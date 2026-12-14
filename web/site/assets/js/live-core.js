@@ -135,7 +135,7 @@
       ui.pageHead({
         eyebrow: resolveText(options.eyebrow, org),
         title: resolveText(options.title, org),
-        subtitle: options.subtitle || "",
+        subtitle: resolveText(options.subtitle, org),
         actions: options.actions ? options.actions(org, me) : null,
       })
     );
@@ -359,8 +359,8 @@
     return td;
   }
 
-  function statCard(label, value, foot, tone) {
-    return ui.kpi(label, value, foot, tone);
+  function statCard(label, value, foot, tone, iconName) {
+    return ui.kpi(label, value, foot, tone, iconName);
   }
 
   function chatMap(chats) {

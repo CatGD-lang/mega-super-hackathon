@@ -346,8 +346,23 @@
     return node;
   }
 
-  function empty(title, text) {
+  function icon(name, wrapperClass) {
+    var ns = "http://www.w3.org/2000/svg";
+    var wrapper = el("span", wrapperClass);
+    wrapper.setAttribute("aria-hidden", "true");
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "icon");
+    svg.setAttribute("focusable", "false");
+    var use = document.createElementNS(ns, "use");
+    use.setAttribute("href", "#i-" + name);
+    svg.appendChild(use);
+    wrapper.appendChild(svg);
+    return wrapper;
+  }
+
+  function empty(title, text, iconName) {
     var box = el("div", "empty-state");
+    if (iconName) box.appendChild(icon(iconName, "empty-icon"));
     box.appendChild(el("h3", "", title));
     if (text) box.appendChild(el("p", "", text));
     return box;
@@ -404,10 +419,11 @@
     return section;
   }
 
-  function kpi(label, value, foot, tone) {
+  function kpi(label, value, foot, tone, iconName) {
     var article = el("article", "stat-card stat-" + (tone || "blue"));
     var top = el("div", "stat-top");
     top.appendChild(el("span", "stat-label", label));
+    if (iconName) top.appendChild(icon(iconName, "stat-icon"));
     article.appendChild(top);
     article.appendChild(el("div", "stat-value", fmt.number(value)));
     if (foot) article.appendChild(el("div", "stat-foot", foot));
@@ -636,6 +652,7 @@
     ui: {
       el: el,
       badge: badge,
+      icon: icon,
       empty: empty,
       table: table,
       card: card,

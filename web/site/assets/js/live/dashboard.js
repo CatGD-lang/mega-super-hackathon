@@ -22,30 +22,39 @@
     var grid = el("section", "stats-grid");
     grid.setAttribute("aria-label", "Ключевые показатели");
     grid.appendChild(
-      live.statCard("Проверено сообщений", kpis.events_total || 0, "За " + (data.days || 14) + " дней", "blue")
+      live.statCard("Проверено сообщений", kpis.events_total || 0, "За " + (data.days || 14) + " дней", "blue", "mail")
     );
     grid.appendChild(
-      live.statCard("Fast allow", kpis.allow_total || 0, "Без срабатываний правил", "green")
+      live.statCard("Fast allow", kpis.allow_total || 0, "Без срабатываний правил", "green", "check")
     );
     grid.appendChild(
-      live.statCard("В карантине", kpis.review_total || 0, "Ожидают решения", "amber")
+      live.statCard("В карантине", kpis.review_total || 0, "Ожидают решения", "amber", "clock")
     );
     grid.appendChild(
-      live.statCard("Заблокировано", kpis.block_total || 0, "Глобальные баны и удаления", "red")
+      live.statCard("Заблокировано", kpis.block_total || 0, "Глобальные баны и удаления", "red", "ban")
     );
     return grid;
   }
 
-  function noChatsNote() {
-    var body = el("div", "card-body");
-    body.appendChild(
-      ui.empty(
-        "Ещё не привязано ни одного чата",
-        "Добавьте бота в чат или группу — мы автоматически привяжем её к вашей " +
-          "организации по тому, кто добавил бота. После этого здесь появятся метрики."
-      )
+  function noChatsNote(me) {
+    var body = ui.empty(
+      "Пока нет подключённых чатов",
+      "Добавьте бота в группу Telegram администратором. Чат привяжется к вашей организации, и здесь появится статистика.",
+      "channel"
     );
-    return ui.card({ title: "Подключение чатов", body: body });
+    if (live.api.can(me, "chats")) {
+      var link = live.linkButton("integrations.html", "К интеграциям", "ghost");
+      link.prepend(ui.icon("plus"));
+      body.appendChild(link);
+    }
+    var card = ui.card({
+      title: "Подключение чатов",
+      subtitle: "Чаты, которые модерирует бот",
+      actions: ui.badge("0 подключено", "blue"),
+      body: body,
+    });
+    card.classList.add("dashboard-connection");
+    return card;
   }
 
   function chartStep(peak) {
@@ -73,7 +82,7 @@
     var body = el("div", "card-body");
 
     if (!max) {
-      body.appendChild(ui.empty("Сообщений за период нет", "Как только бот начнёт проверять сообщения, здесь появится поток по дням."));
+      body.appendChild(ui.empty("Сообщений за период нет", "График появится, когда бот начнёт проверять сообщения.", "activity"));
     } else {
       var frame = el("div", "chart-frame");
       var tooltip = el("div", "chart-tooltip");
@@ -209,7 +218,7 @@
     var total = (verdicts.allow || 0) + (verdicts.review || 0) + (verdicts.block || 0);
     var body = el("div", "card-body");
     if (!total) {
-      body.appendChild(ui.empty("Вердиктов пока нет", "Здесь появятся разрешённые, отправленные в карантин и заблокированные сообщения."));
+      body.appendChild(ui.empty("Вердиктов пока нет", "Здесь появятся разрешённые, отправленные в карантин и заблокированные сообщения.", "shield-check"));
     } else {
       var funnel = el("div", "funnel");
       funnel.appendChild(funnelRow("Всего проверено", total, total, "slate"));
@@ -250,51 +259,46 @@
 
   function chatsCard(data) {
     var chats = data.chats || [];
-    var body;
-    if (!chats.length) {
-      body = el("div", "card-body");
-      body.appendChild(ui.empty("Чатов нет", "Привяжите чат, добавив бота в группу."));
-    } else {
-      var rows = chats.map(function (chat) {
-        var status = live.ui.badge(chat.enabled ? "Активен" : "Выключен", chat.enabled ? "green" : "slate");
-        return [
-          chat.title || String(chat.chat_id),
-          live.modeLabel(chat.mode),
-          status,
-          fmt.number(chat.events_total || 0),
-          fmt.number(chat.blocks_total || 0),
-          fmt.number(chat.quarantine_open || 0),
-        ];
-      });
-      body = ui.table(
-        ["Чат", "Режим", "Статус", "События", "Блокировки", "Карантин"],
-        rows
-      );
-    }
+    if (!chats.length) return null;
+    var rows = chats.map(function (chat) {
+      var status = ui.badge(chat.enabled ? "Активен" : "Выключен", chat.enabled ? "green" : "slate");
+      return [
+        chat.title || String(chat.chat_id),
+        live.modeLabel(chat.mode),
+        status,
+        fmt.number(chat.events_total || 0),
+        fmt.number(chat.blocks_total || 0),
+        fmt.number(chat.quarantine_open || 0),
+      ];
+    });
+    var body = ui.table(["Чат", "Режим", "Статус", "События", "Блокировки", "Карантин"], rows);
     return ui.card({ title: "Чаты организации", subtitle: "Чаты, привязанные к организации", body: body, flush: true });
   }
 
   live.pages.dashboard = function (me) {
     var main = live.startPage(me, {
       permission: "dashboard",
-      eyebrow: function (org) {
-        return "Сводка · " + org.name + " · " + todayLabel();
+      eyebrow: "Центр модерации / Сводка",
+      title: "Обзор организации",
+      subtitle: function (org) {
+        return "Поток сообщений, вердикты и состояние чатов организации «" + org.name + "».";
       },
-      title: function (org) {
-        return "Обзор организации «" + org.name + "»";
-      },
-      subtitle: "Поток сообщений, вердикты и состояние чатов.",
-      actions: function (org) {
-        var link = live.linkButton("quarantine.html", "Карантин", "secondary");
-        return [link];
+      actions: function () {
+        var date = el("span", "page-date");
+        date.appendChild(ui.icon("calendar"));
+        date.appendChild(el("time", "", todayLabel()));
+        var link = live.linkButton("quarantine.html", "Карантин", "primary");
+        link.appendChild(ui.icon("arrow-right"));
+        return [date, link];
       },
     });
     if (!main) return null;
 
     return live.load(main, "/dashboard?days=14", function (data) {
+      var chats = chatsCard(data);
       main.appendChild(kpiGrid(data));
-      if ((data.kpis || {}).chats_total === 0) {
-        main.appendChild(noChatsNote());
+      if (!chats) {
+        main.appendChild(noChatsNote(me));
       }
       var grid = el("div", "dashboard-main-grid");
       grid.appendChild(chartCard(data));
@@ -302,7 +306,7 @@
       main.appendChild(grid);
 
       main.appendChild(categoriesCard(data));
-      main.appendChild(chatsCard(data));
+      if (chats) main.appendChild(chats);
     });
   };
 })();
