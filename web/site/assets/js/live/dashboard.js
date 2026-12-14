@@ -10,6 +10,8 @@
   var fmt = live.fmt;
   var SVG_NS = "http://www.w3.org/2000/svg";
   var CHART_HEIGHT = 190;
+  var MAX_CHART_DAYS = 15;
+  var CHART_INTERVALS = 4;
 
   function todayLabel() {
     return fmt.date(Math.floor(Date.now() / 1000));
@@ -46,17 +48,41 @@
     return ui.card({ title: "Подключение чатов", body: body });
   }
 
+  function chartStep(peak) {
+    var target = peak / CHART_INTERVALS;
+    var magnitude = Math.pow(10, Math.floor(Math.log10(target)));
+    var steps = [1, 2.5, 5, 10];
+    for (var i = 0; i < steps.length; i += 1) {
+      var step = steps[i] * magnitude;
+      if (step >= target) return Math.max(1, Math.ceil(step));
+    }
+    return Math.max(1, Math.ceil(target));
+  }
+
   function chartCard(data) {
-    var daily = data.daily || [];
+    var daily = (data.daily || []).slice(-MAX_CHART_DAYS);
+    var first = daily.findIndex(function (day) { return day.total > 0; });
+    if (first < 0) daily = [];
+    else daily = daily.slice(first);
     var max = 0;
+    var total = 0;
     daily.forEach(function (day) {
       if (day.total > max) max = day.total;
+      total += day.total;
     });
     var body = el("div", "card-body");
 
     if (!max) {
       body.appendChild(ui.empty("Сообщений за период нет", "Как только бот начнёт проверять сообщения, здесь появится поток по дням."));
     } else {
+      var frame = el("div", "chart-frame");
+      var axis = el("div", "chart-axis");
+      var step = chartStep(max);
+      axis.setAttribute("aria-hidden", "true");
+      for (var tick = CHART_INTERVALS; tick >= 0; tick -= 1) {
+        axis.appendChild(el("span", "", fmt.number(tick * step)));
+      }
+      frame.appendChild(axis);
       var scroll = el("div", "chart-scroll");
       scroll.tabIndex = 0;
       scroll.setAttribute("role", "region");
@@ -78,7 +104,7 @@
           plot.setAttribute("viewBox", "0 0 24 " + CHART_HEIGHT);
           plot.setAttribute("preserveAspectRatio", "none");
           plot.setAttribute("aria-hidden", "true");
-          var height = Math.max(2, (day.total / max) * CHART_HEIGHT);
+          var height = Math.max(2, (day.total / (step * CHART_INTERVALS)) * CHART_HEIGHT);
           var bar = document.createElementNS(SVG_NS, "rect");
           bar.setAttribute("class", "chart-bar");
           bar.setAttribute("y", CHART_HEIGHT - height);
@@ -94,17 +120,11 @@
       });
       cols.setAttribute("aria-label", descriptions.join("; "));
       scroll.appendChild(cols);
-      body.appendChild(scroll);
-
-      var total = 0;
-      var peak = 0;
-      daily.forEach(function (day) {
-        total += day.total;
-        if (day.total > peak) peak = day.total;
-      });
+      frame.appendChild(scroll);
+      body.appendChild(frame);
       var summary = el("div", "chart-summary");
       summary.appendChild(html("span", "<strong>" + fmt.number(total) + "</strong> за период"));
-      summary.appendChild(html("span", "Пик: <strong>" + fmt.number(peak) + "</strong>"));
+      summary.appendChild(html("span", "Пик: <strong>" + fmt.number(max) + "</strong>"));
       summary.appendChild(
         html("span", "Среднее: <strong>" + fmt.number(Math.round(total / Math.max(1, daily.length))) + "</strong>")
       );
@@ -113,7 +133,8 @@
 
     var card = ui.card({
       title: "Поток сообщений по дням",
-      subtitle: "Последние " + (data.days || daily.length) + " дней",
+      subtitle: daily.length > 1 ? daily[0].date + " — " + daily[daily.length - 1].date
+        : daily.length ? daily[0].date : "До 15 последних дней",
       body: body,
     });
     card.classList.add("chart-card");

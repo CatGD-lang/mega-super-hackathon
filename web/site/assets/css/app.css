@@ -1516,15 +1516,47 @@ img, svg {
   flex-direction: column;
 }
 
+.chart-frame {
+  --chart-height: 190px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.chart-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: var(--chart-height);
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .chart-scroll {
   overflow-x: auto;
-  padding: 8px 0 4px;
+  padding-bottom: 4px;
 }
 
 .chart-cols {
+  position: relative;
   display: grid;
   grid-template-columns: repeat(var(--chart-days, 1), minmax(28px, 1fr));
   gap: 4px;
+}
+
+.chart-cols::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  min-width: calc(var(--chart-days, 1) * 32px - 4px);
+  height: var(--chart-height);
+  background: linear-gradient(var(--line) 1px, transparent 1px) top / 100% 25%;
+  box-shadow: 0 1px var(--line);
+  pointer-events: none;
 }
 
 .chart-col {
@@ -1540,11 +1572,11 @@ img, svg {
   align-items: flex-end;
   justify-content: center;
   width: 100%;
-  height: 190px;
+  height: var(--chart-height);
 }
 
 .chart-plot {
-  width: min(70%, 34px);
+  width: min(70%, 44px);
   height: 100%;
 }
 
