@@ -165,9 +165,6 @@
       subtitle: enabled
         ? "Спорные сообщения со средним риском. Здесь можно запросить удаление; другие решения — в Telegram-боте."
         : "Спорные сообщения со средним риском. Решения принимаются кнопками в Telegram-боте.",
-      actions: function () {
-        return [live.linkButton("journal.html", "Журнал", "secondary")];
-      },
     });
     if (!main) return null;
 

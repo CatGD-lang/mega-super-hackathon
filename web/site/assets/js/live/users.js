@@ -25,6 +25,7 @@
         body.appendChild(ui.empty("Участников нет", "Пригласите человека кодом входа из кабинета портала."));
         return;
       }
+      body.classList.add("card-body-flush");
       body.appendChild(
         ui.table(
           ["Telegram ID", "Роль", "Добавлен"],
@@ -35,6 +36,7 @@
       );
     }).catch(function (error) {
       body.textContent = "";
+      body.classList.remove("card-body-flush");
       body.appendChild(live.errorCard(error));
     });
     return card;
@@ -54,6 +56,7 @@
 
     function paint() {
       slot.textContent = "";
+      body.classList.toggle("card-body-flush", items.length > 0);
       if (!items.length) {
         slot.appendChild(
           ui.empty("Пока никого не видели", "Бот запомнит участников после первого сообщения в чате.")
@@ -97,12 +100,14 @@
       },
       onError: function (error) {
         note.hidden = true;
+        body.classList.remove("card-body-flush");
         slot.textContent = "";
         slot.appendChild(live.errorCard(error));
       },
     });
 
     var bar = live.moreBar(loader);
+    bar.classList.add("card-body");
 
     body.appendChild(note);
     body.appendChild(slot);

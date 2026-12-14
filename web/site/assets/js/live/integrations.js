@@ -45,6 +45,7 @@
       .request("/dashboard?days=14")
       .then(function (data) {
         body.textContent = "";
+        body.classList.add("card-body-flush");
         var kpis = data.kpis || {};
         body.appendChild(
           ui.table(
@@ -88,6 +89,7 @@
           );
           return;
         }
+        body.classList.add("card-body-flush");
         body.appendChild(
           ui.table(
             ["Чат", "ID", "Режим", "События", "Карантин"],

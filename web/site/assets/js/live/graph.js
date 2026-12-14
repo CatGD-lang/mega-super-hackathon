@@ -74,7 +74,7 @@
   }
 
   function legendCard(me) {
-    var body = el("div", "card-body");
+    var body = el("div", "graph-legend-body");
     body.appendChild(
       ui.notice(
         "Граф описывает, какие правила чаще всего приводят к каким категориям нарушений. " +
