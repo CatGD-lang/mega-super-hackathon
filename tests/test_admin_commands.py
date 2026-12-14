@@ -262,6 +262,40 @@ async def test_wl_add_twice_reports_existing(db: aiosqlite.Connection) -> None:
     assert message.answers == [ru.WL_EXISTS.format(user_id=777)]
 
 
+async def test_wl_add_and_remove_by_username_in_current_chat(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    other_chat_id = CHAT_ID - 1
+    await repos.chats.get_or_create(CHAT_ID)
+    await repos.chats.get_or_create(other_chat_id)
+    await repos.seen_users.touch(CHAT_ID, 777, username="SomeUser", now=100)
+    await repos.seen_users.touch(other_chat_id, 888, username="SomeUser", now=200)
+    await repos.whitelist.add(other_chat_id, 888)
+    message = FakeMessage()
+    bot = FakeBot()
+
+    await cmd_wl(message, CommandObject(args="add @someuser"), bot, repos)  # type: ignore[arg-type]
+    assert message.answers == [ru.WL_ADDED.format(user_id=777)]
+    assert await repos.whitelist.is_whitelisted(CHAT_ID, 777)
+    assert not await repos.whitelist.is_whitelisted(CHAT_ID, 888)
+
+    await cmd_wl(message, CommandObject(args="remove @SOMEUSER"), bot, repos)  # type: ignore[arg-type]
+    assert message.answers[-1] == ru.WL_REMOVED.format(user_id=777)
+    assert not await repos.whitelist.is_whitelisted(CHAT_ID, 777)
+    assert await repos.whitelist.is_whitelisted(other_chat_id, 888)
+
+
+async def test_wl_username_not_found_in_current_chat(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    other_chat_id = CHAT_ID - 1
+    await repos.chats.get_or_create(other_chat_id)
+    await repos.seen_users.touch(other_chat_id, 888, username="OtherUser")
+    message = FakeMessage()
+
+    await cmd_wl(message, CommandObject(args="add @OtherUser"), FakeBot(), repos)  # type: ignore[arg-type]
+    assert message.answers == [ru.MANUAL_UNKNOWN_USERNAME.format(username="@OtherUser")]
+    assert not await repos.whitelist.list(CHAT_ID)
+
+
 async def test_wl_remove(db: aiosqlite.Connection) -> None:
     repos = Repositories.from_connection(db)
     await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
@@ -310,7 +344,7 @@ async def test_wl_bad_target(db: aiosqlite.Connection) -> None:
 
     await cmd_wl(  # type: ignore[arg-type]
         message,
-        CommandObject(args="add @someone"),
+        CommandObject(args="add someone"),
         FakeBot(),
         repos,
     )

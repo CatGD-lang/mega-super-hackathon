@@ -180,8 +180,8 @@ COMMANDS: tuple[CommandSpec, ...] = (
         ru=("белый",),
         access=MOD,
         summary="белый список пользователей",
-        args="[add/remove] [user_id]",
-        example="/wl add 123456789",
+        args="[add/remove] [@username или user_id]",
+        example="/wl add @user",
         scope=G,
     ),
     CommandSpec(

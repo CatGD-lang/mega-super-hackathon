@@ -289,11 +289,11 @@ LASTLOG_ENTRY = (
 
 WL_USAGE = """<b>Белый список</b>
 <code>/wl</code> — показать список
-<code>/wl add [user_id]</code> — добавить
-<code>/wl remove [user_id]</code> — убрать
+<code>/wl add @username</code> — добавить
+<code>/wl remove @username</code> — убрать
 
-Можно ответить на сообщение пользователя и написать
-<code>/wl add</code> или <code>/wl remove</code> без id."""
+Вместо @username можно указать числовой ID или отправить
+<code>/wl add</code> / <code>/wl remove</code> ответом на сообщение участника."""
 
 WL_EMPTY = """<b>Белый список</b>
 Пока пуст."""
@@ -313,8 +313,8 @@ WL_REMOVED = "Пользователь <code>{user_id}</code> убран из б
 
 WL_NOT_FOUND = "Пользователя <code>{user_id}</code> нет в белом списке."
 
-WL_BAD_TARGET = """Не понял, кого добавить.
-Укажи user_id или ответь на сообщение: <code>/wl add 123456789</code>"""
+WL_BAD_TARGET = """Не понял, кого добавить или убрать.
+Укажи @username, числовой ID или ответь на сообщение участника."""
 
 # --- pins & warn settings ---
 
