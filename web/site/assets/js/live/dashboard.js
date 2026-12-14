@@ -65,7 +65,8 @@
           " блокировок · " + day.reviews + " в карантине";
         var wrap = el("div", "chart-bar-wrap");
         var bar = el("div", "chart-bar");
-        bar.style.height = Math.max(2, Math.round((day.total * 100) / max)) + "%";
+        bar.style.height = (day.total * 100) / max + "%";
+        bar.hidden = day.total === 0;
         wrap.appendChild(bar);
         col.appendChild(wrap);
         col.appendChild(el("span", "chart-label", day.date));
