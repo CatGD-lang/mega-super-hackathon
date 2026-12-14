@@ -14,6 +14,7 @@ import aiosqlite
 from app.db.contract.models import (  # noqa: F401
     Chat,
     ChatFilter,
+    ChatRole,
     Event,
     PendingDelete,
     PunishmentRecord,
@@ -536,6 +537,60 @@ class ImmunityRepository:
         return int(deleted)
 
 
+class ChatRoleRepository:
+    """Индекс ролей участников Telegram (``chat_roles``).
+
+    Хранит последний известный статус участника в чате: владелец/админ или нет.
+    Это **не** роли сотрудников (``staff``) и не роли организации
+    (``portal_roles``) — источником истины остаётся Telegram, здесь лишь кеш,
+    который обновляется событием ``chat_member`` и перепроверяется по TTL.
+    """
+
+    def __init__(self, conn: aiosqlite.Connection) -> None:
+        self.conn = conn
+
+    async def get(self, chat_id: int, user_id: int) -> ChatRole | None:
+        async with self.conn.execute(
+            "SELECT * FROM chat_roles WHERE chat_id = ? AND user_id = ?",
+            (int(chat_id), int(user_id)),
+        ) as cur:
+            row = await cur.fetchone()
+        return ChatRole.from_row(row) if row else None
+
+    async def set(
+        self,
+        chat_id: int,
+        user_id: int,
+        status: str,
+        *,
+        is_admin: bool,
+        now: int | None = None,
+    ) -> None:
+        """Записать (или обновить) роль; ``checked_at`` — время этого ответа."""
+        await self.conn.execute(
+            """
+            INSERT INTO chat_roles(chat_id, user_id, status, is_admin, checked_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                status = excluded.status,
+                is_admin = excluded.is_admin,
+                checked_at = excluded.checked_at
+            """,
+            (int(chat_id), int(user_id), str(status), 1 if is_admin else 0, _now(now)),
+        )
+        await self.conn.commit()
+
+    async def invalidate(self, chat_id: int, user_id: int) -> bool:
+        """Удалить запись: следующий вопрос снова пойдёт в Telegram."""
+        async with self.conn.execute(
+            "DELETE FROM chat_roles WHERE chat_id = ? AND user_id = ?",
+            (int(chat_id), int(user_id)),
+        ) as cur:
+            deleted = cur.rowcount
+        await self.conn.commit()
+        return bool(deleted)
+
+
 def _limit(value: int) -> int:
     return max(1, min(int(value), 500))
 
@@ -554,6 +609,7 @@ class Repositories:
     seen_users: SeenUsersRepository
     punishments: PunishmentRepository
     immunities: ImmunityRepository
+    chat_roles: ChatRoleRepository
 
     @classmethod
     def from_connection(cls, conn: aiosqlite.Connection) -> Repositories:
@@ -568,6 +624,7 @@ class Repositories:
             seen_users=SeenUsersRepository(conn),
             punishments=PunishmentRepository(conn),
             immunities=ImmunityRepository(conn),
+            chat_roles=ChatRoleRepository(conn),
         )
 
 

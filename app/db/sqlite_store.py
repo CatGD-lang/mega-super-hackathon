@@ -100,6 +100,10 @@ class SqliteStore:
     def immunities(self) -> repos.ImmunityRepository:
         return self._repos.immunities
 
+    @property
+    def chat_roles(self) -> repos.ChatRoleRepository:
+        return self._repos.chat_roles
+
     # -- lifecycle ---------------------------------------------------------
     async def ping(self) -> bool:
         try:

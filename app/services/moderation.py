@@ -80,6 +80,10 @@ class ModerationRequest:
     #: Доверенный ``Bot.id`` (его кладёт хендлер из aiogram ``Bot``, не из
     #: payload). Пишется в PostgreSQL как provenance события.
     bot_id: int | None = None
+    #: Автор — реальный админ/владелец этого чата по данным Telegram.
+    #: Такие сообщения не модерируются вообще (фильтры, варны, события,
+    #: действия), но лента их по-прежнему захватывает.
+    sender_is_admin: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +157,11 @@ class ModerationService:
             return ModerationOutcome(skipped="chat_disabled")
         if chat.mode == "off":
             return ModerationOutcome(skipped="mode_off")
+        if request.sender_is_admin:
+            # Владелец/админ чата — не участник для модерации: ни фильтров,
+            # ни варнов, ни событий, ни действий. Проверка стоит до анализа и
+            # до белого списка, чтобы не тратить ни запросов, ни записей.
+            return ModerationOutcome(skipped="chat_admin")
         if request.is_edit and chat.edit_policy == "ignore":
             return ModerationOutcome(skipped="edit_ignored")
         # Белый список и иммунитет снимают автобаны, но не отменяют
