@@ -1,0 +1,374 @@
+<!doctype html>
+<!-- Serve the repo root: python -m http.server 8000, then open this page.
+     Проверка одинаковой оболочки всех рабочих вкладок «Щит-Контура».
+     Продукт не меняется: страницы только читаются, оболочка монтируется
+     в скрытый iframe с mock-сессией /api/auth/me.
+     Запуск в headless Chrome: python tests/browser/run_site_shell.py.
+     Выбор каталога сайта: ?site=/web/site/ (по умолчанию) или --site. -->
+<html lang="ru" data-api="/api">
+<meta charset="utf-8">
+<title>Site shell browser test</title>
+<body>
+<pre id="result">pending</pre>
+<script>
+  // Каталог сайта можно переопределить (?site=/path/to/site/) — например,
+  // чтобы прогнать ту же проверку по собранной кандидатной версии.
+  const SITE = (new URLSearchParams(location.search).get('site') || '/web/site/')
+    .replace(/\/*$/, '/');
+  const TABS = ['dashboard.html', 'quarantine.html', 'journal.html', 'graph.html',
+    'rules.html', 'integrations.html', 'users.html', 'messages.html'];
+  const PORTAL = 'portal.html';
+
+  // Подписи старорежимной оболочки, которых не должно быть видно: «данные из
+  // БД», «Данные из базы бота», «Live». Ищутся во всём видимом тексте вкладки
+  // (сайдбар, шапка, содержимое). «Live» — только отдельным словом: имена
+  // live-core/ShieldLive, классы live-dot/live-loading и aria-live — механика.
+  const FORBIDDEN_TEXT = [
+    { re: /данные из бд/i, label: '«данные из БД»' },
+    { re: /данные из базы бота/i, label: '«Данные из базы бота»' },
+    { re: /(^|[^\w])live($|[^\w])/i, label: '«Live»' },
+  ];
+  // Фразы со ссылкой на базу бота («из базы бота», «базы бота») и «данные из
+  // БД» (без «Live»: live-core, ShieldLive и классы live-* — служебная
+  // механика). В разметке вкладки подписей не видно: они появляются в шапке и
+  // подзаголовках разделов только после отрисовки скриптами, поэтому ищем их
+  // в исходниках скриптов вкладки. Смотрим только строковые литералы, а не
+  // комментарии и имена, чтобы служебный текст об ошибке («…база доступна»)
+  // не считался подписью.
+  const FORBIDDEN_IN_SCRIPTS = [
+    { re: /баз[аы]\s+бота/i, label: '«…базы бота»' },
+    { re: /данные\s+из\s+бд/i, label: '«данные из БД»' },
+  ];
+
+  const problems = [];
+  const fail = (where, label) => problems.push(where + ': ' + label);
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const cleanText = node => (node.textContent || '').replace(/\s+/g, ' ').trim();
+
+  // Видимый текст: без скриптов, стилей, шаблонов и svg-символов.
+  function visibleText(root) {
+    const clone = root.cloneNode(true);
+    clone.querySelectorAll('script,style,template,noscript,svg').forEach(n => n.remove());
+    return cleanText(clone);
+  }
+
+  async function loadDoc(name) {
+    const res = await fetch(SITE + name, { cache: 'no-store' });
+    if (!res.ok) throw new Error('не удалось прочитать ' + name + ' (HTTP ' + res.status + ')');
+    const html = await res.text();
+    return { html, doc: new DOMParser().parseFromString(html, 'text/html') };
+  }
+
+  const navRoot = doc => doc.querySelector('aside .nav') || doc.querySelector('.nav');
+
+  function navLinks(doc) {
+    const nav = navRoot(doc);
+    return nav ? [...nav.querySelectorAll('a[href]')].map(a => ({
+      href: a.getAttribute('href'), text: cleanText(a),
+    })) : [];
+  }
+
+  function shellLinks(doc) {
+    const aside = doc.querySelector('aside') || doc.querySelector('.sidebar');
+    return aside ? [...aside.querySelectorAll('a[href]')].map(a => ({
+      href: a.getAttribute('href'), text: cleanText(a),
+    })) : [];
+  }
+
+  function cabinetLinks(doc) {
+    return [...doc.querySelectorAll('a[href]')].filter(a => cleanText(a) === 'Кабинет организации');
+  }
+
+  function checkForbiddenText(where, text) {
+    FORBIDDEN_TEXT.forEach(rule => {
+      if (rule.re.test(text)) fail(where, 'виден текст ' + rule.label);
+    });
+  }
+
+  // Строковые литералы скрипта: комментарии и имена переменных не считаются
+  // подписью. Простой разбор по кавычкам: это тестовый harness, а не парсер JS.
+  function stringLiterals(code) {
+    const out = [];
+    const re = /"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|`((?:\\.|[^`\\])*)`/g;
+    let m;
+    while ((m = re.exec(code))) out.push(m[1] ?? m[2] ?? m[3] ?? '');
+    return out.join('\n');
+  }
+
+  // Скелет блока организации: одинаковый во всех вкладках (без значений).
+  function tenantSkeleton(tenant) {
+    if (!tenant) return null;
+    const clone = tenant.cloneNode(true);
+    clone.querySelectorAll('*').forEach(node => { node.textContent = ''; });
+    return clone.innerHTML;
+  }
+
+  // --- 1. Статическая разметка вкладки -----------------------------------
+  async function checkTabStatic(name, reference) {
+    const { doc } = await loadDoc(name);
+
+    // «Данные из БД»/«Данные из базы бота»/«Live» не должны встречаться в
+    // оболочке: ни в сайдбаре, ни в шапке, ни в видимом тексте вкладки.
+    checkForbiddenText(name, visibleText(doc.body));
+
+    const tenant = doc.querySelector('.sidebar-tenant');
+    if (!tenant) {
+      fail(name, 'нет блока организации под логотипом');
+    } else {
+      const rows = [...tenant.children];
+      const label = tenant.querySelector('.sidebar-tenant-label');
+      const value = tenant.querySelector('.sidebar-tenant-name');
+      if (!label || !cleanText(label)) fail(name, 'нет первой строки (метка ОРГАНИЗАЦИЯ)');
+      if (!value) fail(name, 'нет второй строки (активное имя организации)');
+      const meta = tenant.querySelector('.sidebar-tenant-meta') ||
+        rows.find(node => node !== label && node !== value);
+      if (!meta) fail(name, 'нет третьей строки «чатов: n» под именем организации');
+      // Разметка блока организации должна совпадать во всех вкладках.
+      if (reference.skeleton && tenantSkeleton(tenant) !== reference.skeleton) {
+        fail(name, 'разметка блока организации отличается от dashboard.html');
+      }
+    }
+
+    const cabinets = cabinetLinks(doc);
+    if (cabinets.length !== 1) {
+      fail(name, 'ожидалась ровно одна ссылка «Кабинет организации», найдено ' + cabinets.length);
+    } else if (cabinets[0].getAttribute('href') !== PORTAL) {
+      fail(name, 'ссылка «Кабинет организации» ведёт на ' + cabinets[0].getAttribute('href'));
+    }
+
+    const nav = navLinks(doc);
+    const quarantine = nav.find(item => /^Карантин/i.test(item.text));
+    if (!quarantine) fail(name, 'в меню нет пункта «Карантин»');
+    else if (quarantine.text !== 'Карантин') {
+      fail(name, 'у «Карантина» лишний текст/бейдж: «' + quarantine.text + '»');
+    }
+
+    // «Сообщения» shield-api добавляет в меню только профилю с возможностью
+    // message_feed (applyMessagesNav), поэтому в статической разметке
+    // messages.html своего пункта нет — его проверяет сессионная часть.
+    if (name !== 'messages.html') {
+      const selfNav = nav.filter(item => item.href === name);
+      if (selfNav.length !== 1) fail(name, 'в меню нет единственного пункта на саму вкладку');
+      else {
+        const active = [...navRoot(doc).querySelectorAll('a[href="' + name + '"]')]
+          .some(a => a.classList.contains('active') || a.getAttribute('aria-current') === 'page');
+        if (!active) fail(name, 'активный пункт меню не отмечен');
+      }
+    }
+
+    if (reference.nav) {
+      const navText = nav.map(item => item.href + '|' + item.text).join('\n');
+      if (navText !== reference.nav) fail(name, 'меню отличается от dashboard.html');
+      const shellText = shellLinks(doc).map(item => item.href + '|' + item.text).join('\n');
+      if (shellText !== reference.shell) fail(name, 'ссылки оболочки отличаются от dashboard.html');
+    }
+
+    // Скрипты вкладки не должны содержать подписей про базу бота: они
+    // появляются в подзаголовках разделов после их отрисовки, поэтому
+    // статическая проверка разметки их не видит.
+    for (const src of [...doc.querySelectorAll('script[src]')].map(s => s.getAttribute('src'))) {
+      if (/^https?:/i.test(src)) continue;
+      const res = await fetch(SITE + src.replace(/^\.?\//, ''), { cache: 'no-store' });
+      if (!res.ok) {
+        fail(name, 'не загрузился скрипт ' + src);
+        continue;
+      }
+      const code = await res.text();
+      const literals = stringLiterals(code);
+      FORBIDDEN_IN_SCRIPTS.forEach(rule => {
+        if (rule.re.test(literals)) fail(name, 'скрипт ' + src + ' содержит подпись ' + rule.label);
+      });
+    }
+  }
+
+  // --- 2. Оболочка на mock-сессии /api/auth/me ---------------------------
+  // Счётчик чатов org-scoped: /api/auth/me отдаёт orgs[].chats_total активной
+  // организации (app/services/portal.py:list_orgs, подсчёт по chats.org_id).
+  const MOCK_ME = {
+    authenticated: true,
+    telegram_id: 100500,
+    display_name: 'Ирина Соколова',
+    email: 'irina@example.test',
+    active_org_id: 7,
+    role_key: 'owner',
+    permissions: ['moderate', 'quarantine'],
+    capabilities: { message_feed: true, message_feed_actions: true },
+    orgs: [
+      { id: 7, name: 'Тестовая организация', role_key: 'owner', chats_total: 42 },
+      { id: 8, name: 'Чужая организация', role_key: 'viewer', chats_total: 7 },
+    ],
+  };
+
+  function mockResponse(body) {
+    return Promise.resolve({
+      status: 200, ok: true, headers: { get: () => null },
+      text: () => Promise.resolve(JSON.stringify(body)),
+    });
+  }
+
+  async function waitFor(predicate, timeout) {
+    const started = Date.now();
+    while (Date.now() - started < timeout) {
+      if (predicate()) return true;
+      await wait(25);
+    }
+    return false;
+  }
+
+  // Монтирует разметку вкладки в скрытый iframe без её скриптов и применяет
+  // оболочку через настоящий shield-api поверх mock-сессии.
+  async function mountShell(html) {
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'position:absolute;left:-10000px;top:0;width:1280px;height:900px;border:0';
+    frame.srcdoc = html.replace(/<script\b[\s\S]*?<\/script>/gi, '');
+    const loaded = new Promise(resolve => { frame.onload = resolve; });
+    document.body.appendChild(frame);
+    await loaded;
+    const win = frame.contentWindow;
+    const doc = win.document;
+    win.fetch = () => mockResponse(MOCK_ME);
+    const script = doc.createElement('script');
+    script.src = SITE + 'assets/js/shield-api.js';
+    const scriptLoaded = new Promise((resolve, reject) => {
+      script.onload = resolve;
+      script.onerror = () => reject(new Error('не загрузился shield-api.js'));
+    });
+    doc.body.appendChild(script);
+    await scriptLoaded;
+    const applied = await waitFor(
+      () => doc.documentElement.getAttribute('data-live') === '1', 4000);
+    return { frame, doc, applied };
+  }
+
+  async function checkTabShell(name, html) {
+    const { frame, doc, applied } = await mountShell(html);
+    try {
+      if (!applied) {
+        fail(name, 'оболочка не применилась: /api/auth/me не заполнил сайдбар');
+        return null;
+      }
+      const tenant = doc.querySelector('.sidebar-tenant');
+      if (!tenant) {
+        fail(name, 'после загрузки сессии нет блока организации под логотипом');
+        return null;
+      }
+      const label = tenant.querySelector('.sidebar-tenant-label');
+      const value = tenant.querySelector('.sidebar-tenant-name');
+      const nameText = value ? cleanText(value) : '';
+      const tenantText = visibleText(tenant);
+      if (nameText !== MOCK_ME.orgs[0].name) {
+        fail(name, 'активное имя «' + nameText + '», ожидали «' + MOCK_ME.orgs[0].name + '»');
+      }
+      if (!label || !cleanText(label)) fail(name, 'нет строки-метки организации');
+      if (!/чатов:\s*42(?!\d)/.test(tenantText)) {
+        fail(name, 'нет «чатов: 42» активной организации (видно: «' + tenantText + '»)');
+      }
+      if (/чатов:\s*7(?!\d)/.test(tenantText)) {
+        fail(name, 'счётчик показывает чаты чужой организации');
+      }
+      const quarantine = navLinks(doc).find(item => /^Карантин/i.test(item.text));
+      if (quarantine && quarantine.text !== 'Карантин') {
+        fail(name, 'после загрузки у «Карантина» появился бейдж: «' + quarantine.text + '»');
+      }
+      // После загрузки сессии пункт на саму вкладку есть и отмечен активным
+      // (у messages.html он появляется только вместе с возможностью message_feed).
+      const selfLinks = [...navRoot(doc).querySelectorAll('a[href="' + name + '"]')];
+      if (selfLinks.length !== 1) fail(name, 'после загрузки в меню нет пункта на саму вкладку');
+      else if (!selfLinks[0].classList.contains('active') &&
+        selfLinks[0].getAttribute('aria-current') !== 'page') {
+        fail(name, 'после загрузки активный пункт меню не отмечен');
+      }
+      const cabinets = cabinetLinks(doc);
+      if (cabinets.length !== 1 || cabinets[0].getAttribute('href') !== PORTAL) {
+        fail(name, 'после загрузки ссылка «Кабинет организации» не единственная/не на portal.html');
+      }
+      checkForbiddenText(name + ' (после загрузки)', visibleText(doc.body));
+      return {
+        nav: navLinks(doc).map(item => item.href + '|' + item.text).join('\n'),
+        shell: shellLinks(doc).map(item => item.href + '|' + item.text).join('\n'),
+      };
+    } finally {
+      frame.remove();
+    }
+  }
+
+  // --- 3. Портал и редирект ----------------------------------------------
+  async function checkPortal() {
+    const { html, doc } = await loadDoc(PORTAL);
+    const selfLinks = [...doc.querySelectorAll('a[href]')]
+      .filter(a => a.getAttribute('href') === PORTAL);
+    if (selfLinks.length) {
+      fail(PORTAL, 'портал ссылается сам на себя (' + selfLinks.length + ')');
+    }
+    const toCabinet = [...doc.querySelectorAll('a[href]')]
+      .filter(a => /(^|\/)dashboard\.html$/.test(a.getAttribute('href')));
+    if (!toCabinet.length) fail(PORTAL, 'нет ссылки в кабинет (dashboard.html)');
+    if (!/portal-nav/.test(html) || !/portal-brand/.test(html)) {
+      fail(PORTAL, 'нет шапки портала');
+    }
+    checkForbiddenText(PORTAL, visibleText(doc.body));
+  }
+
+  async function checkIndexRedirect() {
+    const res = await fetch(SITE + 'index.html', { cache: 'no-store' });
+    if (!res.ok) throw new Error('не удалось прочитать index.html');
+    const html = await res.text();
+    const meta = /http-equiv=["']refresh["'][^>]*content=["'][^"']*portal\.html/i.test(html) ||
+      /content=["'][^"']*portal\.html[^"']*["'][^>]*http-equiv=["']refresh["']/i.test(html);
+    const js = /location\s*\.\s*(replace|assign)\s*\(\s*["']portal\.html["']/.test(html) ||
+      /location\s*\.\s*href\s*=\s*["']portal\.html["']/.test(html);
+    if (!meta && !js) fail('index.html', 'нет редиректа на portal.html');
+  }
+
+  // --- Прогон -------------------------------------------------------------
+  (async () => {
+    const lines = [];
+    try {
+      const ref = await loadDoc('dashboard.html');
+      const reference = {
+        nav: navLinks(ref.doc).map(item => item.href + '|' + item.text).join('\n'),
+        shell: shellLinks(ref.doc).map(item => item.href + '|' + item.text).join('\n'),
+        skeleton: tenantSkeleton(ref.doc.querySelector('.sidebar-tenant')),
+      };
+      if (!reference.nav) fail('dashboard.html', 'не найдено меню оболочки');
+
+      const docs = {};
+      for (const tab of TABS) {
+        docs[tab] = await loadDoc(tab);
+        const before = problems.length;
+        await checkTabStatic(tab, reference);
+        lines.push('разметка ' + tab + ': ' + (problems.length === before ? 'ok' : 'проблемы'));
+      }
+
+      // Одна и та же оболочка после загрузки сессии во всех вкладках.
+      let shellRef = null;
+      for (const tab of TABS) {
+        const before = problems.length;
+        const shell = await checkTabShell(tab, docs[tab].html);
+        if (shell && !shellRef) shellRef = { tab, ...shell };
+        else if (shell && shellRef) {
+          if (shell.nav !== shellRef.nav) fail(tab, 'меню после загрузки отличается от ' + shellRef.tab);
+          if (shell.shell !== shellRef.shell) {
+            fail(tab, 'ссылки оболочки после загрузки отличаются от ' + shellRef.tab);
+          }
+        }
+        lines.push('сессия ' + tab + ': ' + (problems.length === before ? 'ok' : 'проблемы'));
+      }
+
+      let before = problems.length;
+      await checkPortal();
+      lines.push('portal.html: ' + (problems.length === before ? 'ok' : 'проблемы'));
+      before = problems.length;
+      await checkIndexRedirect();
+      lines.push('index.html: ' + (problems.length === before ? 'ok' : 'проблемы'));
+    } catch (error) {
+      problems.push('исключение: ' + (error && error.message ? error.message : error));
+    }
+
+    document.getElementById('result').textContent =
+      (problems.length ? 'FAIL' : 'PASS') + ' site shell\n' + lines.join('\n') +
+      (problems.length ? '\n\nпроблемы:\n- ' + problems.join('\n- ') : '');
+  })();
+</script>
+</body>
+</html>
