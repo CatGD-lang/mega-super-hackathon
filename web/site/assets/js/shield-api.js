@@ -492,6 +492,14 @@
     });
   }
 
+  // Буквы для аватара: «Ирина Соколова» -> «ИС», «Аккаунт» -> «АК».
+  function initials(name) {
+    var parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) return "АК";
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
+  }
+
   // --- Раздел «Сообщения» в меню ---------------------------------------
   //
   // Пункт меню показывается только профилю с возможностью message_feed
@@ -550,9 +558,12 @@
       gov.title = "Данные читаются из базы бота";
     }
 
-    setText(".user-name", "Telegram ID " + me.telegram_id);
+    // Имя из доверенного Telegram-профиля. Telegram ID в панели не показываем:
+    // без имени (ещё не было /start) — нейтральная подпись, а не цифры.
+    var displayName = (me.display_name || "").trim() || "Аккаунт";
+    setText(".user-name", displayName);
     setText(".user-role", roleLabel(me) + (org ? " · " + org.name : ""));
-    setText(".avatar", "ID");
+    setText(".avatar", initials(displayName));
     setText(".logout-text", "Выйти");
     applyMessagesNav(me);
 

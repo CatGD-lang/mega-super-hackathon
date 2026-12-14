@@ -201,6 +201,9 @@
     $("#org-panel").hidden = false;
     $("#org-name").textContent = state.org.name;
     $("#org-role").textContent = state.org.role_key;
+    var rename = $("#rename-org");
+    rename.hidden = !can("settings");
+    $("#org-rename-name").value = state.org.name;
     return Promise.all([
       request("GET", "/dashboard?days=14").then(renderSummary),
       loadRoles(),
@@ -316,6 +319,27 @@
       request("POST", "/orgs", { name: $("#new-org-name").value.trim() }).then(function () {
         $("#new-org-name").value = "";
         return loadMe();
+      }).catch(function (error) {
+        status(error.message, "error");
+      }).finally(function () {
+        busy(button, false);
+      });
+    });
+
+    $("#rename-org").addEventListener("submit", function (event) {
+      event.preventDefault();
+      var button = event.target.querySelector("button[type=submit]");
+      var name = $("#org-rename-name").value.trim();
+      busy(button, true);
+      status("");
+      request("PATCH", "/orgs/" + state.org.id, { name: name }).then(function (org) {
+        (state.me.orgs || []).forEach(function (item) {
+          if (item.id === org.id) item.name = org.name;
+        });
+        renderAccount();
+        return refreshOrg().then(function () {
+          status("Организация переименована.", "success");
+        });
       }).catch(function (error) {
         status(error.message, "error");
       }).finally(function () {

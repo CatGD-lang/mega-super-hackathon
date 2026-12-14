@@ -321,3 +321,46 @@ def test_pages_load_live_scripts(client) -> None:
         asset = client.get(f"/assets/js/live/{page}.js")
         assert asset.status_code == 200, page
         assert "live.pages." + page in asset.text, page
+
+
+# --- Переименование организации и имя профиля ----------------------------
+
+
+def test_rename_org_endpoint_owner_and_foreign(client, seeded) -> None:
+    """PATCH /api/orgs/{id}: владелец меняет имя, чужой тенант получает 403."""
+    assert login(client, seeded["owner"]).status_code == 200
+
+    response = client.patch(
+        f"/api/orgs/{seeded['org_id']}", json={"name": "  Щит · Новый  "}
+    )
+    assert response.status_code == 200
+    assert response.json()["name"] == "Щит · Новый"
+    names = {
+        org["id"]: org["name"] for org in client.get("/api/orgs").json()["items"]
+    }
+    assert names[seeded["org_id"]] == "Щит · Новый"
+
+    # Пустое имя — ошибка валидации, а не тихое переименование.
+    assert client.patch(
+        f"/api/orgs/{seeded['org_id']}", json={"name": "   "}
+    ).status_code == 400
+
+    # Чужой аккаунт не видит организацию и не может её переименовать.
+    assert login(client, INVITEE).status_code == 200
+    assert client.patch(
+        f"/api/orgs/{seeded['org_id']}", json={"name": "Взлом"}
+    ).status_code == 403
+
+
+async def test_me_display_name_comes_from_telegram_profile(client, db, seeded) -> None:
+    """Имя в шапке берётся из профиля, записанного ботом, а не из веб-формы."""
+    await portal.touch_profile(
+        db, seeded["owner"], first_name="Ирина", last_name="Соколова"
+    )
+    assert login(client, seeded["owner"]).status_code == 200
+    me = client.get("/api/auth/me").json()
+    assert me["display_name"] == "Ирина Соколова"
+
+    # Аккаунт без профиля: поля нет/None, фронт покажет нейтральную подпись.
+    assert login(client, INVITEE).status_code == 200
+    assert client.get("/api/auth/me").json()["display_name"] is None

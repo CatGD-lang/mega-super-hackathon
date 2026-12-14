@@ -134,6 +134,17 @@ class SqlitePortalStore:
     async def get_org(self, org_id):
         return await portal.get_org(self.conn, org_id)
 
+    async def rename_org(self, org_id, telegram_id, name, *, now=None):
+        return await portal.rename_org(self.conn, org_id, telegram_id, name, now=now)
+
+    async def touch_profile(self, telegram_id, *, first_name=None, last_name=None, now=None):
+        return await portal.touch_profile(
+            self.conn, telegram_id, first_name=first_name, last_name=last_name, now=now
+        )
+
+    async def get_profile(self, telegram_id):
+        return await portal.get_profile(self.conn, telegram_id)
+
     async def get_membership(self, org_id, telegram_id):
         return await portal.get_membership(self.conn, org_id, telegram_id)
 
