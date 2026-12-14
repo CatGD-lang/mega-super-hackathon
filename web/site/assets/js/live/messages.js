@@ -450,7 +450,16 @@
       if (!node) return;
       var box = node.querySelector(".feed-actions");
       if (!box) return;
-      var state = actionStates[key];
+      paintActionPanel(box, actionStates[key]);
+    }
+
+    function actionDisabled(state, action) {
+      return Boolean(state && (state.busy || state.locked ||
+        (action === "pin" && state.pinned === true) ||
+        (action === "unpin" && state.pinned === false)));
+    }
+
+    function paintActionPanel(box, state) {
       var status = box.querySelector(".feed-action-status");
       if (status) {
         status.textContent = "";
@@ -458,11 +467,8 @@
           status.appendChild(ui.badge(state.text, state.tone || "slate"));
         }
       }
-      // Пока запрос в пути, результат уже получен или судьба действия
-      // неизвестна, повторный клик не должен отправить действие ещё раз.
-      var locked = Boolean(state && (state.busy || state.locked));
       Array.prototype.forEach.call(box.querySelectorAll("button"), function (button) {
-        button.disabled = locked;
+        button.disabled = actionDisabled(state, button.dataset.action);
       });
     }
 
@@ -492,15 +498,18 @@
     function finishAction(key, status, text, tone) {
       var state = actionStates[key];
       if (!state) return;
+      if (status === "succeeded") {
+        if (state.action === "pin") state.pinned = true;
+        if (state.action === "unpin") state.pinned = false;
+      }
       setActionState(key, {
         status: status,
         text: text,
         tone: tone,
         busy: false,
         terminal: true,
-        // Повторить можно только явно проваленное действие: succeeded уже
-        // выполнено, а unknown могло быть принято — повтор опасен.
-        locked: status === "succeeded" || status === "unknown",
+        // Не продолжаем работу с удалённым сообщением или неизвестным результатом.
+        locked: status === "unknown" || (status === "succeeded" && state.action === "delete"),
       });
       paintActions(key);
     }
@@ -597,7 +606,7 @@
 
     function runAction(action, item, userId, chatId, key, signal) {
       var state = actionStates[key];
-      if (state && (state.busy || state.locked)) return;
+      if (actionDisabled(state, action)) return;
       if (controller.signal.aborted || signal.aborted) return;
       if (activeChatId === null || chatKey(activeChatId) !== chatKey(chatId)) return;
       if (!window.confirm(confirmAction(action, item, userId))) return;
@@ -674,7 +683,6 @@
       bar.appendChild(status);
       wrap.appendChild(bar);
 
-      var buttons = [];
       function addButton(action, label, kind) {
         var button = el("button", "btn btn-sm " + (kind || "btn-ghost") + " feed-action", label);
         button.type = "button";
@@ -683,7 +691,6 @@
           runAction(action, item, userId, chatId, key, signal);
         });
         bar.insertBefore(button, status);
-        buttons.push(button);
       }
 
       // Действия с участником — только когда известен user_id.
@@ -696,13 +703,7 @@
       addButton("unpin", "Открепить", "btn-ghost");
       addButton("delete", "Удалить", "btn-danger-outline");
 
-      if (state && state.text) {
-        status.appendChild(ui.badge(state.text, state.tone || "slate"));
-      }
-      var locked = Boolean(state && (state.busy || state.locked));
-      buttons.forEach(function (button) {
-        button.disabled = locked;
-      });
+      paintActionPanel(wrap, state);
       return wrap;
     }
 
