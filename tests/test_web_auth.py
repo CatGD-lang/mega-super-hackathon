@@ -356,7 +356,6 @@ LIVE_PAGES = (
     "users",
     "graph",
     "integrations",
-    "playground",
 )
 
 
