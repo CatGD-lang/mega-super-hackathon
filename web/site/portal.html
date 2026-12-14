@@ -7,32 +7,36 @@
   <meta name="description" content="Кабинет «Щит-Контур»: вход по Telegram ID или email, организации, роли и коды подключения.">
   <title>Кабинет — Щит-Контур</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563c9'/%3E%3Cpath d='M16 5l9 3.4v5.9c0 5.4-3.6 9.4-9 11.7-5.4-2.3-9-6.3-9-11.7V8.4L16 5z' fill='white'/%3E%3Cpath d='m12 16 2.7 2.7L21 12' fill='none' stroke='%232563c9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="assets/css/app.css">
+  <link rel="stylesheet" href="assets/css/app.css?v=sky-1">
   <style>
-    .portal-body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); }
+    .portal-body { min-height: 100dvh; }
     .portal-top { display: flex; align-items: center; justify-content: space-between; gap: 16px;
-      padding: 18px 24px; background: var(--surface); border-bottom: 1px solid var(--line); }
-    .portal-brand { display: flex; align-items: center; gap: 10px; font-weight: 700; color: var(--navy); text-decoration: none; }
+      max-width: 1080px; margin: auto; padding: 16px 20px; min-height: 66px; }
+    .portal-brand { display: flex; align-items: center; gap: 10px; font-size: 19px; font-weight: 750; color: var(--navy); letter-spacing: -.035em; }
     .portal-brand svg { width: 30px; height: 33px; color: var(--accent); }
-    .portal-brand small { display: block; font-weight: 500; color: var(--muted, #5c6f86); font-size: 12px; }
+    .portal-brand small { display: block; font-weight: 500; color: var(--text-2); font-size: 11px; letter-spacing: normal; }
     .portal-nav { display: flex; gap: 8px; flex-wrap: wrap; }
     .portal-main { max-width: 1080px; margin: 0 auto; padding: 28px 20px 40px; display: grid; gap: var(--section-gap); }
     .portal-stack { display: grid; gap: var(--section-gap); }
     .portal-card-stack { display: grid; gap: var(--group-gap); }
     .portal-grid { display: grid; gap: var(--section-gap); grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
     @media (max-width: 860px) { .portal-grid { grid-template-columns: 1fr; } }
-    .portal-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
-      box-shadow: var(--shadow-sm); padding: 20px; }
+    .portal-card { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+      box-shadow: var(--shadow-sm); padding: clamp(16px, 3vw, 26px); }
+    #auth-view { width: min(100%, 500px); justify-self: center; }
+    .portal-intro { width: 100%; max-width: 500px; justify-self: center; }
+    .portal-main:has(#auth-view[hidden]) .portal-intro { max-width: none; }
+    .portal-main:has(#auth-view:not([hidden])) > .portal-status { width: min(100%, 500px); justify-self: center; }
     .portal-card h2 { margin: 0 0 4px; font-size: 18px; color: var(--navy); }
-    .portal-card p { margin: 6px 0 0; color: #4a5f79; font-size: 14px; line-height: 1.55; }
-    .portal-tabs { display: inline-flex; gap: 4px; background: var(--bg-deep); border-radius: 10px; padding: 4px; margin-bottom: 16px; }
-    .portal-tab { border: 0; background: transparent; padding: 8px 16px; border-radius: 8px; cursor: pointer;
-      font: inherit; font-weight: 600; color: #4a5f79; }
+    .portal-card p { margin: 6px 0 0; color: var(--text-2); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
+    .portal-tabs { display: inline-flex; gap: 4px; background: var(--bg-deep); border-radius: 999px; padding: 4px; margin-bottom: 16px; }
+    .portal-tab { border: 0; background: transparent; padding: 8px clamp(10px, 3vw, 16px); border-radius: 999px; cursor: pointer;
+      font: inherit; font-weight: 600; color: var(--text-2); }
     .portal-tab.is-active { background: var(--surface); color: var(--accent-strong); box-shadow: var(--shadow-sm); }
     .portal-form { display: grid; gap: 14px; }
     .portal-form label { display: grid; gap: 6px; font-size: 13px; font-weight: 600; color: #33475f; }
-    .portal-form input, .portal-form select { font: inherit; padding: 10px 12px; border: 1px solid var(--line-strong);
-      border-radius: 10px; background: #fff; color: var(--text); }
+    .portal-form input:not([type="checkbox"]), .portal-form select { width: 100%; min-width: 0; font: inherit; padding: 10px 12px; border: 1px solid var(--line-strong);
+      border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text); }
     .portal-form input:focus, .portal-form select:focus { outline: 2px solid var(--accent-line); border-color: var(--accent); }
     .portal-hint { font-size: 12px; color: #5c6f86; }
     .portal-status { padding: 10px 14px; border-radius: 10px; font-size: 14px;
@@ -47,11 +51,14 @@
     .org-chip.is-active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-strong); font-weight: 600; }
     .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--group-gap); }
     @media (max-width: 640px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-    .kpi { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: var(--bg-deep); }
+    .kpi { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 12px;
+      background: linear-gradient(145deg, var(--kpi-wash, var(--blue-soft)), var(--surface) 85%); }
+    .kpi:nth-child(3) { --kpi-wash: var(--red-soft); }
+    .kpi:nth-child(4) { --kpi-wash: var(--amber-soft); }
     .kpi strong { display: block; font-size: 24px; color: var(--navy); }
     .kpi span { font-size: 12px; color: #5c6f86; }
     .empty-state { padding: 22px; text-align: center; border: 1px dashed var(--line-strong);
-      border-radius: 12px; background: #fbfdff; }
+      border-radius: var(--radius-sm); background: var(--surface-2); }
     .empty-state strong { display: block; font-size: 16px; color: var(--navy); margin-bottom: 6px; }
     .empty-state p { margin: 0 auto; max-width: 460px; }
     .role-row, .member-row { display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -77,11 +84,15 @@
       <span>Щит-Контур<small>Кабинет организации</small></span>
     </a>
     <nav class="portal-nav">
-      <a class="btn btn-ghost btn-sm" href="dashboard.html">Кабинет</a>
+      <a class="btn btn-ghost btn-sm" href="dashboard.html">Обзор</a>
     </nav>
   </header>
 
   <main class="portal-main">
+    <div class="portal-intro">
+      <div class="page-eyebrow"><span class="eyebrow-dot"></span>Аккаунт</div>
+      <h1 class="page-title">Кабинет организации</h1>
+    </div>
     <div id="portal-status" class="portal-status" hidden></div>
 
     <!-- Вход и регистрация -->
@@ -228,7 +239,7 @@
   </main>
 
   <footer class="portal-foot">
-    «Щит-Контур» · данные читаются из <code>data/bot.db</code>
+    «Щит-Контур» · Панель модерации
   </footer>
 
   <script src="assets/js/portal.js" defer></script>

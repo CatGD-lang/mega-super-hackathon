@@ -259,6 +259,79 @@
     return { frame, doc, applied };
   }
 
+  async function checkRenderedTab(name, html) {
+    const frame = await mountPage(html);
+    try {
+      const win = frame.contentWindow;
+      const doc = win.document;
+      const me = { ...MOCK_ME, permissions: [
+        'dashboard', 'moderate', 'quarantine', 'journal', 'graph', 'rules', 'chats', 'members', 'users',
+      ] };
+      const scripts = new DOMParser().parseFromString(html, 'text/html').querySelectorAll('script[src]');
+      // Resolve auth only after the actual page scripts register their renderer.
+      let authenticate;
+      win.fetch = url => {
+        const path = new URL(url, location.href).pathname;
+        if (path.endsWith('/auth/me')) return new Promise(resolve => { authenticate = resolve; });
+        if (path.endsWith('/dashboard')) return mockResponse({ days: 14, kpis: { chats_total: 0 } });
+        if (path.endsWith('/health')) return mockResponse({ status: 'ok' });
+        if (path.endsWith('/members')) return mockResponse({ items: [{ telegram_id: 100500, role_key: 'owner' }] });
+        if (path.endsWith('/message-feed/chats')) return mockResponse({ items: [{ chat_id: -100200, title: 'Тестовый чат' }] });
+        if (path.endsWith('/messages')) return mockResponse({ items: [{
+          message_id: 1, user_id: 100500, text: 'Тестовое сообщение', created_at: 1797240000,
+        }] });
+        return mockResponse({ items: [], total: 0, next_cursor: null });
+      };
+      for (const source of scripts) {
+        await new Promise((resolve, reject) => {
+          const script = doc.createElement('script');
+          script.src = source.getAttribute('src');
+          script.onload = resolve;
+          script.onerror = reject;
+          doc.body.appendChild(script);
+        });
+      }
+      authenticate(await mockResponse(me));
+      const main = doc.querySelector('#main-content');
+      const sample = { 'users.html': '.table', 'messages.html': '.feed-message' }[name];
+      if (!await waitFor(() => main.querySelector('.page-title') && main.querySelector('.card') &&
+          !main.querySelector('.live-loading') && (!sample || main.querySelector(sample)), 3000)) {
+        return fail(name, 'раздел не отрисован');
+      }
+      if (main.textContent.includes('API недоступен') || main.textContent.includes('Не удалось загрузить данные')) {
+        fail(name, 'раздел не загрузил тестовые данные');
+      }
+      for (const width of [1280, 390, 320]) {
+        frame.style.width = width + 'px';
+        if (doc.documentElement.scrollWidth > doc.documentElement.clientWidth) {
+          fail(name, width + 'px: страница имеет горизонтальную прокрутку');
+        }
+        const sidebar = doc.querySelector('.sidebar');
+        const toggle = doc.querySelector('[data-sidebar-toggle]');
+        if (width > 960) {
+          const rect = sidebar.getBoundingClientRect();
+          if (rect.left !== 12 || rect.top !== 12 || win.getComputedStyle(sidebar).borderRadius !== '25px') {
+            fail(name, 'на широком экране нет плавающей боковой панели');
+          }
+        } else {
+          if (win.getComputedStyle(sidebar).visibility !== 'hidden') fail(name, 'закрытое меню видно');
+          toggle.click();
+          if (win.getComputedStyle(sidebar).visibility !== 'visible' || toggle.getAttribute('aria-expanded') !== 'true') {
+            fail(name, 'мобильное меню не открылось');
+          }
+          doc.querySelector('[data-sidebar-close]').click();
+          if (toggle.getAttribute('aria-expanded') !== 'false') fail(name, 'мобильное меню не закрылось');
+        }
+      }
+      if (name === 'dashboard.html' && (!main.querySelector('.dashboard-connection') ||
+          main.querySelectorAll('.stat-icon .icon').length !== 4)) {
+        fail(name, 'нет карточки подключения чатов или цветных иконок метрик');
+      }
+    } finally {
+      frame.remove();
+    }
+  }
+
   async function checkDashboardChart(html) {
     const name = 'dashboard chart';
     const { frame, doc } = await mountShell(html);
@@ -459,6 +532,15 @@
         const gap = verticalGap(account.firstElementChild, panel);
         if (gap !== expected) fail(PORTAL, 'между карточками при ' + width + 'px: ' + gap + 'px вместо ' + expected + 'px');
       }
+      frame.style.width = '320px';
+      if (page.documentElement.scrollWidth > page.documentElement.clientWidth) fail(PORTAL, 'кабинет шире экрана');
+      account.hidden = true;
+      page.querySelector('#auth-view').hidden = false;
+      for (const register of [false, true]) {
+        page.querySelector('#login-form').hidden = register;
+        page.querySelector('#register-form').hidden = !register;
+        if (page.documentElement.scrollWidth > page.documentElement.clientWidth) fail(PORTAL, 'форма входа или регистрации шире экрана');
+      }
     } finally {
       frame.remove();
     }
@@ -512,6 +594,12 @@
           }
         }
         lines.push('сессия ' + tab + ': ' + (problems.length === before ? 'ok' : 'проблемы'));
+      }
+
+      for (const tab of TABS) {
+        const before = problems.length;
+        await checkRenderedTab(tab, docs[tab].html);
+        lines.push('экран ' + tab + ': ' + (problems.length === before ? 'ok' : 'проблемы'));
       }
 
       let before = problems.length;
