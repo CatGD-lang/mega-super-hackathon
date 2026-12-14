@@ -315,7 +315,9 @@ class FeedActionConsumer:
                     claimed.chat_id, claimed.message_id, disable_notification=False
                 )
             elif claimed.action == "unpin":
-                result = await self.bot.unpin_chat_message(claimed.chat_id, claimed.message_id)
+                result = await self.bot.unpin_chat_message(
+                    chat_id=claimed.chat_id, message_id=claimed.message_id
+                )
             elif claimed.action == "mute":
                 assert user_id is not None
                 result = await self.bot.restrict_chat_member(

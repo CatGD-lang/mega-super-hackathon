@@ -70,8 +70,11 @@ class FakeBot:
     ) -> bool:
         return await self._act("pin_chat_message", chat_id, message_id, **kwargs)
 
-    async def unpin_chat_message(self, chat_id: int, message_id: int, **kwargs: object) -> bool:
-        return await self._act("unpin_chat_message", chat_id, message_id, **kwargs)
+    async def unpin_chat_message(
+        self, chat_id: int, business_connection_id: str | None = None, message_id: int | None = None
+    ) -> bool:
+        assert business_connection_id is None
+        return await self._act("unpin_chat_message", chat_id, message_id)
 
     async def restrict_chat_member(
         self, chat_id: int, user_id: int, **kwargs: object
@@ -206,6 +209,20 @@ async def test_delete_success(seeds):
         # Очередь пуста, повторной отправки нет.
         assert await worker.run_once() is False
         assert [c[0] for c in bot.calls].count("delete_message") == 1
+    finally:
+        await worker.close()
+
+
+async def test_unpin_targets_the_selected_message(seeds):
+    bot = FakeBot()
+    bot.member(BOT_ID, "administrator", can_pin_messages=True)
+    worker = consumer(seeds, bot)
+    action_id = await seeds.enqueue("unpin", target=None)
+    try:
+        assert await worker.run_once() is True
+        row = await seeds.row(action_id)
+        assert (row["status"], row["error_code"], row["attempts"]) == ("succeeded", None, 1)
+        assert bot.calls == [("get_chat_member", CHAT, BOT_ID), ("unpin_chat_message", CHAT, 10)]
     finally:
         await worker.close()
 
