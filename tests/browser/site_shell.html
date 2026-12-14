@@ -99,8 +99,18 @@
   function tenantSkeleton(tenant) {
     if (!tenant) return null;
     const clone = tenant.cloneNode(true);
-    clone.querySelectorAll('*').forEach(node => { node.textContent = ''; });
+    const walker = clone.ownerDocument.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) walker.currentNode.textContent = '';
     return clone.innerHTML;
+  }
+
+  function topbarMarkup(doc) {
+    const topbar = doc.querySelector('.topbar');
+    if (!topbar) return '';
+    const clone = topbar.cloneNode(true);
+    const current = clone.querySelector('.breadcrumb-current');
+    if (current) current.textContent = '';
+    return clone.outerHTML.replace(/>\s+</g, '><');
   }
 
   // --- 1. Статическая разметка вкладки -----------------------------------
@@ -110,6 +120,9 @@
     // «Данные из БД»/«Данные из базы бота»/«Live» не должны встречаться в
     // оболочке: ни в сайдбаре, ни в шапке, ни в видимом тексте вкладки.
     checkForbiddenText(name, visibleText(doc.body));
+    if (!reference.topbar || topbarMarkup(doc) !== reference.topbar) {
+      fail(name, 'шапка отличается от users.html');
+    }
 
     const tenant = doc.querySelector('.sidebar-tenant');
     if (!tenant) {
@@ -125,7 +138,7 @@
       if (!meta) fail(name, 'нет третьей строки «чатов: n» под именем организации');
       // Разметка блока организации должна совпадать во всех вкладках.
       if (reference.skeleton && tenantSkeleton(tenant) !== reference.skeleton) {
-        fail(name, 'разметка блока организации отличается от dashboard.html');
+        fail(name, 'разметка блока организации отличается от users.html');
       }
     }
 
@@ -158,9 +171,9 @@
 
     if (reference.nav) {
       const navText = nav.map(item => item.href + '|' + item.text).join('\n');
-      if (navText !== reference.nav) fail(name, 'меню отличается от dashboard.html');
+      if (navText !== reference.nav) fail(name, 'меню отличается от users.html');
       const shellText = shellLinks(doc).map(item => item.href + '|' + item.text).join('\n');
-      if (shellText !== reference.shell) fail(name, 'ссылки оболочки отличаются от dashboard.html');
+      if (shellText !== reference.shell) fail(name, 'ссылки оболочки отличаются от users.html');
     }
 
     // Скрипты вкладки не должны содержать подписей про базу бота: они
@@ -286,6 +299,7 @@
       return {
         nav: navLinks(doc).map(item => item.href + '|' + item.text).join('\n'),
         shell: shellLinks(doc).map(item => item.href + '|' + item.text).join('\n'),
+        topbar: topbarMarkup(doc),
       };
     } finally {
       frame.remove();
@@ -324,13 +338,14 @@
   (async () => {
     const lines = [];
     try {
-      const ref = await loadDoc('dashboard.html');
+      const ref = await loadDoc('users.html');
       const reference = {
         nav: navLinks(ref.doc).map(item => item.href + '|' + item.text).join('\n'),
         shell: shellLinks(ref.doc).map(item => item.href + '|' + item.text).join('\n'),
         skeleton: tenantSkeleton(ref.doc.querySelector('.sidebar-tenant')),
+        topbar: topbarMarkup(ref.doc),
       };
-      if (!reference.nav) fail('dashboard.html', 'не найдено меню оболочки');
+      if (!reference.nav) fail('users.html', 'не найдено меню оболочки');
 
       const docs = {};
       for (const tab of TABS) {
@@ -350,6 +365,9 @@
           if (shell.nav !== shellRef.nav) fail(tab, 'меню после загрузки отличается от ' + shellRef.tab);
           if (shell.shell !== shellRef.shell) {
             fail(tab, 'ссылки оболочки после загрузки отличаются от ' + shellRef.tab);
+          }
+          if (!shell.topbar || shell.topbar !== shellRef.topbar) {
+            fail(tab, 'шапка после загрузки отличается от ' + shellRef.tab);
           }
         }
         lines.push('сессия ' + tab + ': ' + (problems.length === before ? 'ok' : 'проблемы'));

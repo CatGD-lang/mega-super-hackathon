@@ -307,6 +307,23 @@ def test_demo_playground_is_removed(client) -> None:
     assert client.get("/assets/js/api-bridge.js").status_code == 404
 
 
+def test_unversioned_site_files_are_revalidated(client) -> None:
+    for path in (
+        "/dashboard.html",
+        "/messages.html",
+        "/assets/css/app.css",
+        "/assets/js/shield-api.js",
+        "/assets/js/live/dashboard.js",
+        "/assets/js/live/messages.js",
+    ):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-cache"
+        cached = client.get(path, headers={"If-None-Match": response.headers["etag"]})
+        assert cached.status_code == 304
+        assert cached.headers["cache-control"] == "no-cache"
+
+
 def test_api_has_priority_over_static(client) -> None:
     assert client.get("/api/health").headers["content-type"].startswith("application/json")
     assert client.get("/missing.html").status_code == 404
