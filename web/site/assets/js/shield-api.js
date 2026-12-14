@@ -556,16 +556,6 @@
     });
     applyMessagesNav(me);
 
-    Array.prototype.forEach.call(document.querySelectorAll(".sidebar-demo"), function (node) {
-      node.hidden = true;
-    });
-    Array.prototype.forEach.call(document.querySelectorAll(".demo-note"), function (node) {
-      node.hidden = true;
-    });
-    Array.prototype.forEach.call(document.querySelectorAll("[data-demo]"), function (node) {
-      node.removeAttribute("data-demo");
-    });
-
     var logout = document.querySelector(".logout-btn");
     if (logout) {
       logout.href = "portal.html";
