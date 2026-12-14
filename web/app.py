@@ -47,6 +47,17 @@ logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent
 SITE_DIR = WEB_DIR / "site"
 
+
+class SiteFiles(StaticFiles):
+    """Revalidate unversioned site files before reusing a cached copy."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in {200, 206, 304}:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 SESSION_COOKIE = "portal_sid"
 
 #: GET, на которых CSRF-cookie выдаётся даже при выключенном ``SHIELD_CSRF``.
@@ -244,7 +255,7 @@ def create_app(
             set_sync_actions_queue(app, sync_actions_queue)
             app.include_router(actions_router())
         if serve_site:
-            app.mount("/", StaticFiles(directory=SITE_DIR, html=True), name="site")
+            app.mount("/", SiteFiles(directory=SITE_DIR, html=True), name="site")
         return app
 
     app.include_router(message_feed_router(resolved))
@@ -678,7 +689,7 @@ def create_app(
         return await _fetch(call)
 
     # Статику монтируем последней: маршруты /api/* имеют приоритет.
-    app.mount("/", StaticFiles(directory=SITE_DIR, html=True), name="site")
+    app.mount("/", SiteFiles(directory=SITE_DIR, html=True), name="site")
     return app
 
 
