@@ -264,9 +264,9 @@
     const { frame, doc } = await mountShell(html);
     try {
       const win = frame.contentWindow;
-      const daily = Array.from({ length: 15 }, (_, i) => ({
-        date: (i === 0 ? '30.11' : String(i).padStart(2, '0') + '.12'),
-        total: i === 13 ? 1 : i === 14 ? 23 : 0, blocks: 0, reviews: 0,
+      const daily = Array.from({ length: 18 }, (_, i) => ({
+        date: String(i + 1).padStart(2, '0') + '.12',
+        total: i === 0 ? 99 : i === 3 || i === 16 ? 1 : i === 17 ? 23 : 0, blocks: 0, reviews: 0,
       }));
       const data = { days: 14, daily, kpis: { chats_total: 1 } };
       win.fetch = () => mockResponse(data);
@@ -292,7 +292,7 @@
           const bar = col.querySelector('.chart-bar');
           return bar ? Math.round(bar.getBoundingClientRect().height) : 0;
         });
-        if (heights.length !== 15 || heights.some((h, i) => h !== (i === 13 ? 8 : i === 14 ? 190 : 0))) {
+        if (heights.length !== 15 || heights.some((h, i) => h !== (i === 0 || i === 13 ? 5 : i === 14 ? 109 : 0))) {
           fail(name, width + 'px: неверные высоты столбцов ' + heights.join(', '));
         }
         const labels = [...chart.querySelectorAll('.chart-label')].map(label => label.getBoundingClientRect());
@@ -307,6 +307,16 @@
           }
         }
         if (doc.documentElement.scrollWidth > width) fail(name, width + 'px: график расширил страницу');
+      }
+      data.daily = daily.map((day, i) => ({ ...day, total: i >= 14 ? [2200, 5600, 400, 2400][i - 14] : 0 }));
+      await win.ShieldLive.pages.dashboard({ ...MOCK_ME, permissions: ['dashboard'] });
+      const shortChart = doc.querySelector('.chart-scroll');
+      const cols = [...shortChart.querySelectorAll('.chart-col')];
+      if (cols.length !== 4 || cols[0].textContent !== '15.12' || cols[3].textContent !== '18.12' ||
+          cols.some(col => col.getBoundingClientRect().width < shortChart.clientWidth / 5) ||
+          shortChart.scrollWidth !== shortChart.clientWidth ||
+          doc.querySelector('.chart-axis span').textContent.replace(/\s/g, '') !== '10000') {
+        fail(name, 'четыре дня не растянуты по ширине или шкала не соответствует данным');
       }
       data.daily = daily.map(day => ({ ...day, total: 0 }));
       await win.ShieldLive.pages.dashboard({ ...MOCK_ME, permissions: ['dashboard'] });
