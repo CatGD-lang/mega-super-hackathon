@@ -5139,6 +5139,11 @@ body.drawer-open .drawer {
   font-weight: 600;
 }
 
+.feed-edited {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
 .feed-text {
   margin: 0;
   color: var(--text-2);

@@ -2,8 +2,8 @@
 
 Стоит первым внешним middleware сообщений, поэтому видит каждое новое
 сообщение группы и супергруппы — команды, служебные «вступил в чат», обычный
-текст — и всегда пропускает его дальше. Отредактированные сообщения сюда не
-приходят: их ведёт отдельный observer ``edited_message``.
+текст — и всегда пропускает его дальше. Отдельный observer ``edited_message``
+сохраняет новые версии, не заменяя исходное сообщение.
 
 Уважает allowlist ``ALLOWED_CHAT_IDS`` из настроек: пустой список означает
 «все группы, привязанные к организации». Итоговое решение всё равно за
@@ -31,8 +31,9 @@ logger = logging.getLogger(__name__)
 class FeedCaptureMiddleware(BaseMiddleware):
     """Захват сообщений в ленту демо-сайта."""
 
-    def __init__(self, capture: FeedCaptureService) -> None:
+    def __init__(self, capture: FeedCaptureService, *, edited: bool = False) -> None:
         self.capture = capture
+        self.edited = edited
 
     async def __call__(
         self,
@@ -42,7 +43,13 @@ class FeedCaptureMiddleware(BaseMiddleware):
     ) -> Any:
         if isinstance(event, Message) and self.allowed(event, data):
             try:
-                await self.capture.capture(event)
+                if self.edited:
+                    update = data.get("event_update")
+                    await self.capture.capture(
+                        event, edited=True, update_id=getattr(update, "update_id", None)
+                    )
+                else:
+                    await self.capture.capture(event)
             except Exception:  # noqa: BLE001 - лента не имеет права ломать обработку
                 logger.exception("feed: захват сообщения не удался")
         return await handler(event, data)

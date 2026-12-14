@@ -112,8 +112,9 @@ async def _check_scope(
         if await cur.fetchone() is None:
             raise HTTPException(404, "чат не найден", headers=_PRIVATE)
     async with conn.execute(
-        """SELECT user_id FROM message_feed
-           WHERE chat_id = ? AND message_id = ? AND org_id = ? AND created_at > ?""",
+        """SELECT user_id FROM message_feed_entries
+           WHERE chat_id = ? AND message_id = ? AND org_id = ? AND created_at > ?
+           ORDER BY created_at DESC, edit_id DESC LIMIT 1""",
         (chat_id, message_id, org_id, int(time.time()) - FEED_TTL_SECONDS),
     ) as cur:
         row = await cur.fetchone()

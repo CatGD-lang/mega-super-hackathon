@@ -52,6 +52,9 @@
   function oneFeed() {
     return {
       items: [
+        ...(edited ? [{ chat_id: '@one', message_id: 30, edit_id: 42, edited: true,
+          user_id: '5', username: 'ivan', created_at: now - 10, text: 'новая версия',
+          reply_to_message_id: 11, reply_to_username: 'petr' }] : []),
         { chat_id: '@one', message_id: 30, user_id: '5', username: 'ivan', created_at: now - 30,
           text: 'привет ' + markup + ' https://example.com/a) и https://example.com/wiki/Foo_(bar).',
           reply_to_message_id: 11, reply_to_user_id: '9', reply_to_username: 'petr',
@@ -68,6 +71,8 @@
       next_before: 9,
     };
   }
+
+  let edited = false;
 
   function twoFeed() {
     return {
@@ -419,6 +424,18 @@
     Object.defineProperty(document, 'hidden', { value: false, configurable: true });
     await tick();
     check(calls.length > beforeHidden, 'visible tab polls again');
+
+    edited = true;
+    await tick();
+    check(ids().join(',') === '30,30,20,10', 'edit is a separate row above its original');
+    const revision = list()[0];
+    check(revision.querySelector('.feed-text').textContent === 'новая версия' &&
+      revision.querySelector('.feed-edited').textContent === 'Отредактировано' &&
+      revision.querySelector('.feed-edited').previousElementSibling.textContent === 'ответ на @petr (#11)',
+      'edit badge is next to the retained reply');
+    check(!list()[1].querySelector('.feed-edited'), 'original remains unchanged');
+    await tick();
+    check(ids().join(',') === '30,30,20,10', 'refresh does not duplicate the edit');
 
     result.textContent = 'PASS message feed';
   })().catch(error => { result.textContent = 'FAIL ' + error.message; });

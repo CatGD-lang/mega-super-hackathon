@@ -220,8 +220,9 @@ class FeedActionConsumer:
         ):
             return None, "chat_unavailable"
         async with conn.execute(
-            """SELECT user_id, created_at FROM message_feed
-               WHERE chat_id = ? AND message_id = ? AND org_id = ?""",
+            """SELECT user_id, created_at FROM message_feed_entries
+               WHERE chat_id = ? AND message_id = ? AND org_id = ?
+               ORDER BY created_at DESC, edit_id DESC LIMIT 1""",
             (claimed.chat_id, claimed.message_id, claimed.org_id),
         ) as cur:
             row = await cur.fetchone()

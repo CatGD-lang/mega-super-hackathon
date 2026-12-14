@@ -212,9 +212,9 @@ def create_dispatcher(
     # ``ALLOWED_CHAT_IDS`` middleware читает из настроек каждого апдейта.
     # Без готового сервиса (--check, точечные тесты) лента пишет текст, но не
     # медиа: скачивать нечем.
-    dispatcher.message.outer_middleware(
-        FeedCaptureMiddleware(feed if feed is not None else FeedCaptureService(conn))
-    )
+    capture = feed if feed is not None else FeedCaptureService(conn)
+    dispatcher.message.outer_middleware(FeedCaptureMiddleware(capture))
+    dispatcher.edited_message.outer_middleware(FeedCaptureMiddleware(capture, edited=True))
     # Внешний middleware сообщений: запоминает участников до команд и модерации.
     dispatcher.message.outer_middleware(SeenUsersMiddleware())
     dispatcher.include_router(commands.build_router())
