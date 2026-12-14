@@ -82,6 +82,8 @@ def message_feed_router(db_path: Path) -> APIRouter:
         chat_id: int,
         scope: Annotated[tuple[aiosqlite.Connection, int], Depends(authorized)],
         before: Annotated[int | None, Query(gt=0, le=_MAX_ID)] = None,
+        before_at: Annotated[int | None, Query(ge=0, le=_MAX_ID)] = None,
+        before_edit: Annotated[int, Query(ge=0, le=_MAX_ID)] = 0,
     ):
         conn, org_id = scope
         if not -_MAX_ID <= chat_id < 0:
@@ -94,16 +96,22 @@ def message_feed_router(db_path: Path) -> APIRouter:
             if await cur.fetchone() is None:
                 raise HTTPException(404, "чат не найден", headers=_PRIVATE)
         async with conn.execute(
-            """SELECT message_id, user_id, username, created_at, text, reply_to_message_id,
+            """SELECT edit_id, message_id, user_id, username, created_at, text, reply_to_message_id,
                       reply_to_user_id, reply_to_username, message_url,
                       media IS NOT NULL AS has_media
-               FROM message_feed WHERE chat_id = ? AND org_id = ? AND created_at > ?
-                 AND message_id <= ? ORDER BY message_id DESC LIMIT ?""",
+               FROM message_feed_entries WHERE chat_id = ? AND org_id = ? AND created_at > ?
+                 AND (? IS NULL OR message_id < ?)
+                 AND (created_at, message_id, edit_id) < (?, ?, ?)
+               ORDER BY created_at DESC, message_id DESC, edit_id DESC LIMIT ?""",
             (
                 chat_id,
                 org_id,
                 int(time.time()) - _TTL,
-                before - 1 if before else _MAX_ID,
+                before if before_at is None else None,
+                before,
+                before_at if before_at is not None else _MAX_ID,
+                before if before is not None else _MAX_ID,
+                before_edit,
                 _PAGE + 1,
             ),
         ) as cur:
@@ -111,6 +119,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
         items = []
         for row in rows[:_PAGE]:
             item = dict(row)
+            item["edited"] = bool(item["edit_id"])
             item["chat_id"] = str(chat_id)
             if item["user_id"] is not None:
                 item["user_id"] = str(item["user_id"])
@@ -121,11 +130,15 @@ def message_feed_router(db_path: Path) -> APIRouter:
                 if item.pop("has_media")
                 else None
             )
+            if item["media_url"] and item["edited"]:
+                item["media_url"] += f"?edit_id={item['edit_id']}"
             items.append(item)
         return JSONResponse(
             {
                 "items": items,
                 "next_before": items[-1]["message_id"] if len(rows) > _PAGE else None,
+                "next_before_at": items[-1]["created_at"] if len(rows) > _PAGE else None,
+                "next_before_edit": items[-1]["edit_id"] if len(rows) > _PAGE else None,
             },
             headers=_PRIVATE,
         )
@@ -135,17 +148,18 @@ def message_feed_router(db_path: Path) -> APIRouter:
         chat_id: int,
         message_id: int,
         scope: Annotated[tuple[aiosqlite.Connection, int], Depends(authorized)],
+        edit_id: Annotated[int, Query(ge=0, le=_MAX_ID)] = 0,
     ):
         conn, org_id = scope
         if not (-_MAX_ID <= chat_id < 0 and 0 < message_id <= _MAX_ID):
             raise HTTPException(404, "файл не найден", headers=_PRIVATE)
         async with conn.execute(
-            """SELECT f.media, f.media_type FROM message_feed f
+            """SELECT f.media, f.media_type FROM message_feed_entries f
                JOIN chats c ON c.chat_id = f.chat_id AND c.org_id = f.org_id
                JOIN message_feed_groups g ON g.chat_id = c.chat_id
                WHERE f.chat_id = ? AND f.message_id = ? AND f.org_id = ? AND f.created_at > ?
-                 AND c.enabled = 1 AND f.media IS NOT NULL""",
-            (chat_id, message_id, org_id, int(time.time()) - _TTL),
+                 AND c.enabled = 1 AND f.media IS NOT NULL AND f.edit_id = ?""",
+            (chat_id, message_id, org_id, int(time.time()) - _TTL, edit_id),
         ) as cur:
             row = await cur.fetchone()
         if row is None:

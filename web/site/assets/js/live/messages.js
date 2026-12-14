@@ -2,7 +2,7 @@
  *
  * API (только для профилей с capabilities.message_feed === true):
  *   GET /api/message-feed/chats -> {items: [{chat_id, title}]}
- *   GET /api/message-feed/chats/{chat_id}/messages[?before=<message_id>]
+ *   GET /api/message-feed/chats/{chat_id}/messages[?before=<message_id>&before_at=...&before_edit=...]
  *       -> {items: [...], next_before: number|null}   (новые сверху, до 100)
  *   Ответ на сообщение: reply_to_message_id + reply_to_user_id/reply_to_username
  *   (автор исходного может отсутствовать — тогда показываем только номер).
@@ -191,6 +191,7 @@
     var row = el("article", "feed-message");
     row.setAttribute("data-message-id", String(item.message_id));
     row.dataset.createdAt = String(item.created_at);
+    row.dataset.editId = String(item.edit_id || 0);
     row.dataset.mediaUrl = item.media_url || "";
 
     var head = el("div", "feed-message-head");
@@ -204,6 +205,7 @@
     if (positiveInt(item.reply_to_message_id)) {
       head.appendChild(el("span", "feed-reply", replyLabel(item)));
     }
+    if (item.edited === true) head.appendChild(el("span", "feed-reply feed-edited", "Отредактировано"));
     row.appendChild(head);
 
     var text = el("p", "feed-text");
@@ -446,11 +448,9 @@
     }
 
     function paintActions(key) {
-      var node = rendered[key];
-      if (!node) return;
-      var box = node.querySelector(".feed-actions");
-      if (!box) return;
-      paintActionPanel(box, actionStates[key]);
+      listSlot.querySelectorAll('[data-actions-for="' + key + '"]').forEach(function (box) {
+        paintActionPanel(box, actionStates[key]);
+      });
     }
 
     function actionDisabled(state, action) {
@@ -716,14 +716,21 @@
 
     function pruneExpired() {
       var cutoff = Math.floor(Date.now() / 1000) - RETENTION_SECONDS;
+      var expired = new Set();
       Object.keys(rendered).forEach(function (key) {
         var node = rendered[key];
         if (Number(node.dataset.createdAt) > cutoff) return;
+        expired.add(node.dataset.messageId);
         node.remove();
         delete rendered[key];
-        delete actionStates[key];
         renderedCount -= 1;
       });
+      if (expired.size) {
+        Object.keys(rendered).forEach(function (key) {
+          expired.delete(rendered[key].dataset.messageId);
+        });
+        expired.forEach(function (key) { delete actionStates[key]; });
+      }
     }
 
     function clearFeed(title, text) {
@@ -746,16 +753,17 @@
     }
 
     function prepend(items, decorate) {
-      var fragment = document.createDocumentFragment();
+      var position = listSlot.firstElementChild;
       var added = 0;
       items.forEach(function (item) {
         if (!item || !positiveInt(item.message_id)) return;
-        var key = String(item.message_id);
+        var key = entryKey(item);
         if (rendered[key]) {
           if (rendered[key].dataset.mediaUrl !== (item.media_url || "")) {
             // Строка пересобирается, но состояние действия берётся из
             // actionStates и переносится в новый узел.
             var updated = messageNode(item, decorate);
+            if (position === rendered[key]) position = updated;
             rendered[key].replaceWith(updated);
             rendered[key] = updated;
           }
@@ -763,13 +771,12 @@
         }
         var node = messageNode(item, decorate);
         rendered[key] = node;
-        fragment.appendChild(node);
+        while (position && entryOrder(position, node) > 0) position = position.nextElementSibling;
+        listSlot.insertBefore(node, position);
         added += 1;
       });
       if (!added) return 0;
       markEmpty();
-      // items идут новыми сверху: блок целиком встаёт перед показанными.
-      listSlot.insertBefore(fragment, listSlot.firstChild);
       renderedCount += added;
       return added;
     }
@@ -779,7 +786,7 @@
       var added = 0;
       items.forEach(function (item) {
         if (!item || !positiveInt(item.message_id)) return;
-        var key = String(item.message_id);
+        var key = entryKey(item);
         if (rendered[key]) return;
         var node = messageNode(item, decorate);
         rendered[key] = node;
@@ -793,9 +800,28 @@
       return added;
     }
 
+    function entryKey(item) {
+      return item.edit_id ? "edit:" + item.edit_id : String(item.message_id);
+    }
+
+    function entryOrder(a, b) {
+      return Number(a.dataset.createdAt) - Number(b.dataset.createdAt) ||
+        Number(a.dataset.messageId) - Number(b.dataset.messageId) ||
+        Number(a.dataset.editId) - Number(b.dataset.editId);
+    }
+
+    function nextCursor(data) {
+      if (!data || !positiveInt(data.next_before)) return null;
+      var query = "?before=" + encodeURIComponent(String(data.next_before));
+      if (Number.isInteger(data.next_before_at)) {
+        query += "&before_at=" + data.next_before_at + "&before_edit=" + (data.next_before_edit || 0);
+      }
+      return query;
+    }
+
     function feedPath(chatId, before) {
       var path = "/message-feed/chats/" + encodeURIComponent(String(chatId)) + "/messages";
-      return positiveInt(before) ? path + "?before=" + encodeURIComponent(String(before)) : path;
+      return path + (before || "");
     }
 
     function findChat(chatId) {
@@ -896,8 +922,7 @@
           if (first) clearFeed();
           prepend(items, actionDecorator(chatId));
           pruneExpired();
-          var next = data && data.next_before;
-          if (!deeper) nextBefore = positiveInt(next) ? next : null;
+          if (!deeper) nextBefore = nextCursor(data);
           if (!renderedCount) {
             clearFeed("Сообщений нет", "Бот ещё не видел сообщений в этом чате.");
           }
@@ -943,8 +968,7 @@
           if (signal.aborted || token !== feedEpoch) return;
           appendOlder(Array.isArray(data && data.items) ? data.items : [], actionDecorator(activeChatId));
           deeper = true;
-          var next = data && data.next_before;
-          nextBefore = positiveInt(next) ? next : null;
+          nextBefore = nextCursor(data);
           setStatus("");
         },
         function (error) {

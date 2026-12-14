@@ -85,6 +85,30 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             assert [row["message_id"] for row in tail["items"]] == [2]
             assert tail["next_before"] is None
             assert (await client.get(f"{msgs}/1/media")).status_code == 404
+            await db.executemany(
+                """INSERT INTO message_feed_edits(chat_id,message_id,org_id,created_at,text,
+                        reply_to_message_id,media,media_type,revision_key)
+                   VALUES (-1001,102,?,?,?,101,?,'image/png',?)""",
+                [(org_a, now + 1, "edited", b"edit", "1"),
+                 (org_b, now + 2, "foreign edit", b"foreign", "2"),
+                 (org_a, now - 43201, "expired edit", b"old", "3")],
+            )
+            await db.commit()
+            page = (await client.get(msgs)).raise_for_status().json()
+            edit, original = page["items"][:2]
+            assert edit["message_id"] == original["message_id"] == 102
+            assert edit["text"] == "edited" and edit["edited"] is True
+            assert edit["reply_to_message_id"] == 101
+            assert (original["text"], original["edited"]) == ("message 102", False)
+            assert (await client.get(edit["media_url"])).raise_for_status().content == b"edit"
+            assert (await client.get(f"{msgs}/102/media?edit_id=2")).status_code == 404
+            assert (await client.get(f"{msgs}/102/media?edit_id=3")).status_code == 404
+            next_page = (await client.get(msgs, params={
+                "before": edit["message_id"],
+                "before_at": edit["created_at"],
+                "before_edit": edit["edit_id"],
+            })).raise_for_status().json()
+            assert next_page["items"][0] == original
             await db.execute("UPDATE chats SET enabled = 0 WHERE chat_id = -1001")
             await db.commit()
             assert (await client.get(base)).json()["items"] == []
@@ -95,7 +119,9 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             await db.commit()
             assert (await client.get(msgs)).status_code == 404
             client.cookies.set(SESSION_COOKIE, foreign)
-            assert (await client.get(msgs)).json()["items"] == []
+            foreign_items = (await client.get(msgs)).json()["items"]
+            assert [entry["text"] for entry in foreign_items] == ["foreign edit"]
             assert (await client.get(f"{msgs}/102/media")).status_code == 404
+            assert (await client.get(edit["media_url"])).status_code == 404
     finally:
         await db.close()

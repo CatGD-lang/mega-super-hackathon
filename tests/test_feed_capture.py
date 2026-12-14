@@ -515,6 +515,7 @@ async def test_old_schema_without_reply_author_columns_does_not_raise(
 ) -> None:
     """Миграция ещё не применена: колонок автора ответа нет — молчим, не падаем."""
     await bind_chat(db)
+    await db.execute("DROP VIEW message_feed_entries")
     await db.execute("ALTER TABLE message_feed DROP COLUMN reply_to_user_id")
     await db.execute("ALTER TABLE message_feed DROP COLUMN reply_to_username")
     await db.commit()
@@ -850,12 +851,24 @@ async def test_dispatcher_captures_before_handlers(feed_db: aiosqlite.Connection
     try:
         update = Update(update_id=1, message=make_message(text="просто текст"))
         await dispatcher.feed_update(bot, update)
+        edited = make_message(text="новый текст").model_copy(update={"edit_date": NOW + 5})
+        edit = Update(update_id=2, edited_message=edited)
+        await dispatcher.feed_update(bot, edit)
+        await dispatcher.feed_update(bot, edit)
+        again = edited.model_copy(update={"text": "ещё одна правка"})
+        await dispatcher.feed_update(bot, Update(update_id=3, edited_message=again))
     finally:
         await bot.session.close()
 
     rows = await fetch_rows(feed_db)
     assert len(rows) == 1
     assert rows[0]["org_id"] == org_id and rows[0]["text"] == "просто текст"
+    async with feed_db.execute(
+        "SELECT text, created_at FROM message_feed_edits WHERE org_id = ? ORDER BY id", (org_id,)
+    ) as cur:
+        assert [tuple(row) for row in await cur.fetchall()] == [
+            ("новый текст", NOW + 5), ("ещё одна правка", NOW + 5),
+        ]
 
 
 async def test_build_app_wires_feed_service(tmp_path, monkeypatch) -> None:

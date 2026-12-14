@@ -203,6 +203,19 @@ SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL
 RETURNING org_id
 """
 
+INSERT_EDIT_SQL = """
+INSERT OR IGNORE INTO message_feed_edits(
+    chat_id, message_id, org_id, chat_title, user_id, username,
+    created_at, text, reply_to_message_id, reply_to_user_id, reply_to_username,
+    message_url, media, media_type, revision_key
+)
+SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?
+  FROM chats c
+  JOIN portal_orgs o ON o.id = c.org_id
+ WHERE c.chat_id = ? AND c.enabled = 1
+RETURNING org_id, id
+"""
+
 # Отметка «в этом чате бывают группы» без истории сообщений. Нужна и пустым
 # группам: доказательство типа чата не должно зависеть от первого сообщения.
 MARK_GROUP_SQL = """
@@ -224,6 +237,16 @@ UPDATE message_feed
           FROM chats c
           JOIN portal_orgs o ON o.id = c.org_id
          WHERE c.chat_id = ? AND c.org_id = ?
+       )
+"""
+
+ATTACH_EDIT_MEDIA_SQL = """
+UPDATE message_feed_edits
+   SET media = ?, media_type = ?
+ WHERE chat_id = ? AND message_id = ? AND org_id = ? AND id = ?
+   AND EXISTS (
+        SELECT 1 FROM chats c JOIN portal_orgs o ON o.id = c.org_id
+         WHERE c.chat_id = ? AND c.org_id = ? AND c.enabled = 1
        )
 """
 
@@ -562,9 +585,11 @@ def reply_author(message: Message) -> tuple[int | None, str | None]:
     return author_of(getattr(message, "reply_to_message", None))
 
 
-def message_unix(message: Message, clock: Callable[[], float]) -> int:
+def message_unix(message: Message, clock: Callable[[], float], *, edited: bool = False) -> int:
     """Время сообщения в unix-секундах; без даты — текущее время процесса."""
-    moment = getattr(message, "date", None)
+    moment = getattr(message, "edit_date" if edited else "date", None)
+    if isinstance(moment, int) and moment > 0:
+        return moment
     if isinstance(moment, datetime):
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=UTC)
@@ -614,8 +639,9 @@ class FeedStore:
         reply_to_user_id: int | None,
         reply_to_username: str | None,
         url: str | None,
-    ) -> int | None:
-        """Записать метаданные и отметить группу; вернуть зафиксированный ``org_id``.
+        revision_key: str | None = None,
+    ) -> tuple[int, int] | None:
+        """Записать метаданные; вернуть ``(org_id, edit_id)`` (0 для оригинала).
 
         ``None`` означает «в ленту не попало»: чат не привязан к действующей
         организации, схемы ленты нет или сообщение уже записано.
@@ -623,7 +649,7 @@ class FeedStore:
         try:
             await self.conn.execute(MARK_GROUP_SQL, (int(chat_id),))
             async with self.conn.execute(
-                INSERT_METADATA_SQL,
+                INSERT_EDIT_SQL if revision_key is not None else INSERT_METADATA_SQL,
                 (
                     int(chat_id),
                     int(message_id),
@@ -636,6 +662,7 @@ class FeedStore:
                     reply_to_user_id,
                     reply_to_username,
                     url,
+                    *((revision_key,) if revision_key is not None else ()),
                     int(chat_id),
                 ),
             ) as cursor:
@@ -644,7 +671,7 @@ class FeedStore:
             await _rollback_quietly(self.conn)
             raise
         await self.conn.commit()
-        return int(row[0]) if row else None
+        return (int(row[0]), int(row[1]) if revision_key is not None else 0) if row else None
 
     async def mark_group(self, chat_id: int) -> bool:
         """Отметить чат как группу, если он привязан к действующей организации.
@@ -667,16 +694,18 @@ class FeedStore:
         org_id: int,
         blob: bytes,
         mime_type: str,
+        edit_id: int = 0,
     ) -> bool:
         """Вложить байты, если организация записи и чата не изменилась."""
         cursor = await self.conn.execute(
-            ATTACH_MEDIA_SQL,
+            ATTACH_EDIT_MEDIA_SQL if edit_id else ATTACH_MEDIA_SQL,
             (
                 sqlite3.Binary(blob),
                 mime_type,
                 int(chat_id),
                 int(message_id),
                 int(org_id),
+                *((edit_id,) if edit_id else ()),
                 int(chat_id),
                 int(org_id),
             ),
@@ -691,6 +720,10 @@ class FeedStore:
         cursor = await self.conn.execute(PURGE_SQL, (int(cutoff),))
         deleted = max(0, int(cursor.rowcount))
         await cursor.close()
+        async with self.conn.execute(
+            "DELETE FROM message_feed_edits WHERE created_at <= ?", (int(cutoff),)
+        ) as cursor:
+            deleted += max(0, cursor.rowcount)
         await self.conn.commit()
         return deleted
 
@@ -747,7 +780,9 @@ class FeedCaptureService:
         self._schema_missing_reported = False
 
     # -- захват ------------------------------------------------------------
-    async def capture(self, message: Message) -> bool:
+    async def capture(
+        self, message: Message, *, edited: bool = False, update_id: int | None = None
+    ) -> bool:
         """Записать сообщение группы в ленту; ``True``, если строка появилась."""
         chat = message.chat
         if chat_type_of(chat) not in GROUP_TYPES:
@@ -756,27 +791,36 @@ class FeedCaptureService:
         reply = getattr(message, "reply_to_message", None)
         reply_user_id, reply_username = reply_author(message)
         user_id, username = author_of(message)
+        text = feed_text(message)
+        revision_key = None
+        if edited:
+            if update_id is not None:
+                revision_key = f"update:{update_id}"
+            else:
+                revision_key = f"content:{(text, media, getattr(reply, 'message_id', None))!r}"
         try:
-            org_id = await self.store.insert_metadata(
+            entry = await self.store.insert_metadata(
                 chat_id=chat.id,
                 message_id=message.message_id,
                 chat_title=getattr(chat, "title", None),
                 user_id=user_id,
                 username=username,
-                created_at=message_unix(message, self.clock),
-                text=feed_text(message),
+                created_at=message_unix(message, self.clock, edited=edited),
+                text=text,
                 reply_to_message_id=getattr(reply, "message_id", None),
                 reply_to_user_id=reply_user_id,
                 reply_to_username=reply_username,
                 url=message_url(chat, message.message_id),
+                revision_key=revision_key,
             )
         except sqlite3.Error as exc:
             self._note_db_error(exc)
             return False
-        if org_id is None:
+        if entry is None:
             return False
+        org_id, edit_id = entry
         if media is not None:
-            self._schedule_media(chat.id, message.message_id, org_id, media)
+            self._schedule_media(chat.id, message.message_id, org_id, media, edit_id)
         return True
 
     async def mark_group(self, chat_id: int) -> bool:
@@ -788,7 +832,9 @@ class FeedCaptureService:
             return False
 
     # -- медиа -------------------------------------------------------------
-    def _schedule_media(self, chat_id: int, message_id: int, org_id: int, media: FeedMedia) -> None:
+    def _schedule_media(
+        self, chat_id: int, message_id: int, org_id: int, media: FeedMedia, edit_id: int
+    ) -> None:
         if self.bot is None:
             return
         if len(self._pending) >= MAX_PENDING_DOWNLOADS:
@@ -800,12 +846,12 @@ class FeedCaptureService:
                 self.max_media_bytes,
             )
             return
-        task = asyncio.create_task(self._fetch_media(chat_id, message_id, org_id, media))
+        task = asyncio.create_task(self._fetch_media(chat_id, message_id, org_id, media, edit_id))
         self._pending.add(task)
         task.add_done_callback(self._pending.discard)
 
     async def _fetch_media(
-        self, chat_id: int, message_id: int, org_id: int, media: FeedMedia
+        self, chat_id: int, message_id: int, org_id: int, media: FeedMedia, edit_id: int
     ) -> None:
         async with self._slots:
             blob = await self._download(media)
@@ -818,6 +864,7 @@ class FeedCaptureService:
                     org_id=org_id,
                     blob=blob,
                     mime_type=media.mime_type,
+                    edit_id=edit_id,
                 )
             except sqlite3.Error as exc:
                 self._note_db_error(exc)

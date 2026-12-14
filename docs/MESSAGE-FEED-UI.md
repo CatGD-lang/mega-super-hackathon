@@ -14,11 +14,13 @@
 ## API
 
 - `GET /api/message-feed/chats` → `{items: [{chat_id, title}]}`.
-- `GET /api/message-feed/chats/{chat_id}/messages[?before=<message_id>]` →
-  `{items: [...], next_before: number|null}`; `items` идут новыми сверху, до 100
-  за запрос. `next_before` передаётся в `?before=` для «Показать ещё»,
-  `null` — история закончилась.
-- Медиа: `GET /api/message-feed/chats/{chat_id}/messages/{message_id}/media`.
+- `GET /api/message-feed/chats/{chat_id}/messages` отдаёт до 100 записей, новые сверху.
+  Для «Показать ещё» передаются `next_before`, `next_before_at`, `next_before_edit`
+  как `before`, `before_at`, `before_edit` соответственно. `next_before: null` — конец истории.
+- Правка сообщения — отдельная запись с `edited: true` и `edit_id`. Оригинал
+  не меняется. Каждая запись видна 12 часов с момента отправки или правки.
+- Медиа: `GET /api/message-feed/chats/{chat_id}/messages/{message_id}/media`,
+  для правки — с `?edit_id=<id>`; сайт использует готовый `media_url` из API.
 
 ## Действия с сообщениями
 
