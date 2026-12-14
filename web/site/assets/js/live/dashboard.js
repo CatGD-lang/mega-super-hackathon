@@ -184,7 +184,7 @@
         rows
       );
     }
-    return ui.card({ title: "Чаты организации", subtitle: "Данные из базы бота", body: body, flush: true });
+    return ui.card({ title: "Чаты организации", subtitle: "Чаты, привязанные к организации", body: body, flush: true });
   }
 
   live.pages.dashboard = function (me) {
@@ -196,7 +196,7 @@
       title: function (org) {
         return "Обзор организации «" + org.name + "»";
       },
-      subtitle: "Поток сообщений, вердикты и состояние чатов. Данные читаются из базы бота.",
+      subtitle: "Поток сообщений, вердикты и состояние чатов.",
       actions: function (org) {
         var link = live.linkButton("quarantine.html", "Карантин", "secondary");
         return [link];
