@@ -17,6 +17,8 @@ from aiogram.types import (
     ChatMemberUpdated,
     Document,
     Message,
+    MessageAutoDeleteTimerChanged,
+    PaidMessagesWaived,
     PhotoSize,
     Update,
     User,
@@ -30,12 +32,16 @@ from app.services.feed import (
     FALLBACK_MIME,
     MAX_MEDIA_BYTES,
     RETENTION_SECONDS,
+    SERVICE_TEXT_FALLBACK,
+    SERVICE_TITLE_LIMIT,
     FeedCaptureService,
+    feed_text,
     mark_feed_group,
     media_of,
     message_url,
     purge_feed,
     safe_mime_type,
+    service_text,
 )
 from app.utils.settings import Settings
 
@@ -76,8 +82,20 @@ async def bind_chat(
     return org_id
 
 
-def human(user_id: int = 7, username: str | None = "alice") -> User:
-    return User(id=user_id, is_bot=False, first_name="Alice", username=username)
+def human(
+    user_id: int = 7,
+    username: str | None = "alice",
+    *,
+    first_name: str = "Alice",
+    last_name: str | None = None,
+) -> User:
+    return User(
+        id=user_id,
+        is_bot=False,
+        first_name=first_name,
+        last_name=last_name,
+        username=username,
+    )
 
 
 _UNSET = object()
@@ -97,6 +115,15 @@ def make_message(
     document: Document | None = None,
     reply_to: Message | None = None,
     date: datetime | None = None,
+    pinned_message: Message | None = None,
+    new_chat_members: list[User] | None = None,
+    left_chat_member: User | None = None,
+    new_chat_title: str | None = None,
+    new_chat_photo: list[PhotoSize] | None = None,
+    delete_chat_photo: bool | None = None,
+    group_chat_created: bool | None = None,
+    message_auto_delete_timer_changed: MessageAutoDeleteTimerChanged | None = None,
+    paid_messages_waived: PaidMessagesWaived | None = None,
 ) -> Message:
     author = human() if user is _UNSET else user
     return Message(
@@ -110,6 +137,15 @@ def make_message(
         photo=photo,
         document=document,
         reply_to_message=reply_to,
+        pinned_message=pinned_message,
+        new_chat_members=new_chat_members,
+        left_chat_member=left_chat_member,
+        new_chat_title=new_chat_title,
+        new_chat_photo=new_chat_photo,
+        delete_chat_photo=delete_chat_photo,
+        group_chat_created=group_chat_created,
+        message_auto_delete_timer_changed=message_auto_delete_timer_changed,
+        paid_messages_waived=paid_messages_waived,
     )
 
 
@@ -199,6 +235,87 @@ def test_message_without_media_is_not_a_media_ref() -> None:
     assert media_of(make_message()) is None
 
 
+# --- служебные события -------------------------------------------------------
+
+
+def test_service_text_keeps_regular_text_and_media() -> None:
+    """Служебный текст не подменяет обычный текст, подпись и вложение."""
+    photo = [PhotoSize(file_id="p", file_unique_id="u", width=10, height=10, file_size=100)]
+    assert service_text(make_message(text="привет")) is None
+    assert service_text(make_message(text=None, caption="подпись")) is None
+    assert service_text(make_message(text=None, photo=photo)) is None
+    assert service_text(make_message(text=None)) is None
+    assert feed_text(make_message(text="привет")) == "привет"
+
+
+def test_service_text_describes_join_and_leave() -> None:
+    joined = make_message(
+        text=None,
+        new_chat_members=[
+            human(8, "bob", first_name="Боб"),
+            human(9, None, first_name="Кэрол"),
+        ],
+    )
+    assert service_text(joined) == "Новые участники: Боб (@bob), Кэрол"
+
+    single = make_message(text=None, new_chat_members=[human(8, "bob", first_name="Боб")])
+    assert service_text(single) == "Новый участник: Боб (@bob)"
+
+    left = make_message(text=None, left_chat_member=human(8, "bob", first_name="Боб"))
+    assert service_text(left) == "Участник покинул чат: Боб (@bob)"
+
+
+def test_service_text_for_title_is_flat_single_line_and_bounded() -> None:
+    title = "Новое\nназвание\u202e" + "я" * 200
+    text = service_text(make_message(text=None, new_chat_title=title))
+
+    assert text is not None
+    assert text.startswith("Название чата изменено: «Новое название")
+    assert "\n" not in text and "\u202e" not in text
+    assert text.count("я") <= SERVICE_TITLE_LIMIT
+    assert len(text) <= SERVICE_TITLE_LIMIT + 32
+
+
+def test_service_text_for_photo_and_group_creation() -> None:
+    photo = [PhotoSize(file_id="p", file_unique_id="u", width=10, height=10, file_size=1)]
+    assert service_text(make_message(text=None, new_chat_photo=photo)) == "Фото чата обновлено"
+    assert service_text(make_message(text=None, delete_chat_photo=True)) == "Фото чата удалено"
+    assert service_text(make_message(text=None, group_chat_created=True)) == "Группа создана"
+
+
+def test_service_text_for_pin_keeps_only_message_number() -> None:
+    """Закрепление показывает номер: ни цитата, ни автор не утекают."""
+    pinned = make_message(
+        message_id=41,
+        user=human(8, "bob", first_name="Боб"),
+        text="секретная цитата",
+    )
+    message = make_message(message_id=42, text=None, pinned_message=pinned)
+    text = service_text(message)
+
+    assert text == "Закреплено сообщение #41"
+    assert "секретная" not in text and "bob" not in text and "Боб" not in text
+
+
+def test_service_text_for_auto_delete_timer() -> None:
+    timer = MessageAutoDeleteTimerChanged(message_auto_delete_time=86400)
+    assert (
+        service_text(make_message(text=None, message_auto_delete_timer_changed=timer))
+        == "Автоудаление сообщений: 1 д"
+    )
+    off = MessageAutoDeleteTimerChanged(message_auto_delete_time=0)
+    assert (
+        service_text(make_message(text=None, message_auto_delete_timer_changed=off))
+        == "Автоудаление отключено"
+    )
+
+
+def test_service_text_has_generic_fallback_for_unknown_event() -> None:
+    """Незнакомое служебное поле не оставляет «Без текста»."""
+    message = make_message(text=None, paid_messages_waived=PaidMessagesWaived())
+    assert service_text(message) == SERVICE_TEXT_FALLBACK
+
+
 # --- захват метаданных -------------------------------------------------------
 
 
@@ -239,6 +356,47 @@ async def test_capture_uses_caption_when_text_is_empty(
     assert await service.capture(make_message(text=None, caption="подпись")) is True
     rows = await fetch_rows(feed_db)
     assert rows[0]["text"] == "подпись"
+
+
+async def test_capture_stores_service_text_instead_of_empty(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    assert await service.capture(make_message(text=None, new_chat_title="Новое")) is True
+    row = (await fetch_rows(feed_db))[0]
+    assert row["text"] == "Название чата изменено: «Новое»"
+
+
+async def test_capture_does_not_store_pinned_quote(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    """В строке закрепления остаётся номер, а не чужая цитата."""
+    await bind_chat(feed_db)
+    pinned = make_message(
+        message_id=41,
+        user=human(8, "bob", first_name="Боб"),
+        text="секретная цитата",
+    )
+    service = FeedCaptureService(feed_db)
+    assert (
+        await service.capture(make_message(message_id=42, text=None, pinned_message=pinned)) is True
+    )
+
+    row = (await fetch_rows(feed_db))[0]
+    assert row["text"] == "Закреплено сообщение #41"
+    assert "секретная" not in (row["text"] or "")
+
+
+async def test_capture_prefers_regular_text_over_service_text(
+    feed_db: aiosqlite.Connection,
+) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db)
+    message = make_message(text="обычный текст", new_chat_title="Новое")
+    assert await service.capture(message) is True
+    row = (await fetch_rows(feed_db))[0]
+    assert row["text"] == "обычный текст"
 
 
 async def test_reply_author_is_stored_from_reply_message(
