@@ -35,8 +35,10 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import re
 import sqlite3
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -85,6 +87,104 @@ SAFE_MIME_TYPES = frozenset(
 
 #: Признаки того, что схема ленты ещё не готова: таблиц нет или колонок не хватает.
 SCHEMA_MISSING_MARKERS = ("no such table", "no such column", "has no column named")
+
+#: Пределы служебного текста: чужие имена и названия не раздувают запись.
+SERVICE_NAME_LIMIT = 64
+SERVICE_TITLE_LIMIT = 100
+
+#: Общий текст для служебного события, которое не названо точнее.
+SERVICE_TEXT_FALLBACK = "Служебное сообщение"
+
+#: Поля ``Message``, означающие служебное событие, а не контент.
+SERVICE_EVENT_FIELDS = (
+    "new_chat_members",
+    "left_chat_member",
+    "chat_owner_left",
+    "chat_owner_changed",
+    "new_chat_title",
+    "new_chat_photo",
+    "delete_chat_photo",
+    "group_chat_created",
+    "supergroup_chat_created",
+    "channel_chat_created",
+    "message_auto_delete_timer_changed",
+    "migrate_to_chat_id",
+    "migrate_from_chat_id",
+    "pinned_message",
+    "users_shared",
+    "chat_shared",
+    "connected_website",
+    "write_access_allowed",
+    "passport_data",
+    "proximity_alert_triggered",
+    "boost_added",
+    "chat_background_set",
+    "checklist_tasks_done",
+    "checklist_tasks_added",
+    "direct_message_price_changed",
+    "forum_topic_created",
+    "forum_topic_edited",
+    "forum_topic_closed",
+    "forum_topic_reopened",
+    "general_forum_topic_hidden",
+    "general_forum_topic_unhidden",
+    "giveaway_created",
+    "giveaway",
+    "giveaway_winners",
+    "giveaway_completed",
+    "managed_bot_created",
+    "paid_message_price_changed",
+    "paid_messages_waived",
+    "poll_option_added",
+    "poll_option_deleted",
+    "suggested_post_approved",
+    "suggested_post_approval_failed",
+    "suggested_post_declined",
+    "suggested_post_paid",
+    "suggested_post_refunded",
+    "video_chat_scheduled",
+    "video_chat_started",
+    "video_chat_ended",
+    "video_chat_participants_invited",
+    "web_app_data",
+    "community_chat_added",
+    "community_chat_removed",
+    "community_chat_joined",
+    "gift",
+    "unique_gift",
+    "gift_upgrade_sent",
+    "widget",
+    "ton_wallet_transfer",
+)
+
+#: Поля контента: служебный текст не подменяет ни текст, ни вложение.
+CONTENT_FIELDS = (
+    "photo",
+    "video",
+    "document",
+    "audio",
+    "voice",
+    "video_note",
+    "animation",
+    "sticker",
+    "story",
+    "live_photo",
+    "paid_media",
+    "poll",
+    "dice",
+    "contact",
+    "game",
+    "location",
+    "venue",
+    "invoice",
+    "successful_payment",
+    "refunded_payment",
+    "checklist",
+    "rich_message",
+)
+
+#: Username для служебного текста: только привычный алфавит Telegram.
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 
 # Атомарная вставка метаданных: организация берётся из текущего состояния
 # ``chats`` в том же операторе, поэтому переатрибуция между чтением и записью
@@ -203,6 +303,243 @@ def message_text(message: Message) -> str | None:
     """Текст сообщения; подпись к медиа считается текстом."""
     body = getattr(message, "text", None) or getattr(message, "caption", None)
     return body or None
+
+
+def _plain(value: Any, limit: int) -> str:
+    """Плоская строка: без управляющих/bidi-символов, переводов строк и хвоста."""
+    if value is None:
+        return ""
+    cleaned = "".join(
+        " " if unicodedata.category(char).startswith("C") else char for char in str(value)
+    )
+    text = " ".join(cleaned.split())
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _title(value: Any) -> str:
+    """Название в кавычках; пустое название не оставляет пустых кавычек."""
+    text = _plain(value, SERVICE_TITLE_LIMIT)
+    return f"«{text}»" if text else ""
+
+
+def _user_label(user: Any) -> str:
+    """Имя участника для служебного текста: имя и, если есть, ``@username``."""
+    if user is None:
+        return "участник"
+    name = _plain(
+        getattr(user, "full_name", None) or getattr(user, "first_name", None),
+        SERVICE_NAME_LIMIT,
+    )
+    username = getattr(user, "username", None)
+    handle = f"@{username}" if isinstance(username, str) and USERNAME_RE.fullmatch(username) else ""
+    if name and handle:
+        return f"{name} ({handle})"
+    return name or handle or "участник"
+
+
+def _duration(seconds: Any) -> str:
+    """Длительность из секунд короткой записью: ``1 д``, ``2 ч``, ``90 мин``."""
+    if not isinstance(seconds, int) or isinstance(seconds, bool) or seconds <= 0:
+        return ""
+    for unit, size in (("д", 86400), ("ч", 3600), ("мин", 60)):
+        if seconds % size == 0:
+            return f"{seconds // size} {unit}"
+    return f"{seconds} с"
+
+
+def _has_content(message: Message) -> bool:
+    """В сообщении есть обычный текст, подпись или вложение."""
+    if message_text(message) is not None:
+        return True
+    return any(getattr(message, name, None) is not None for name in CONTENT_FIELDS)
+
+
+def _is_service_event(message: Message) -> bool:
+    """Сообщение несёт служебное событие Telegram."""
+    return any(getattr(message, name, None) for name in SERVICE_EVENT_FIELDS)
+
+
+def service_text(message: Message) -> str | None:
+    """Понятный текст служебного события; ``None`` для обычного сообщения.
+
+    Лента показывает колонку ``text``, поэтому события Telegram без текста
+    («вступил», «закреплено», «фото обновлено») иначе выглядели бы как
+    «Без текста». Правила:
+
+    * обычный текст, подпись и любое вложение не подменяются — для них
+      возвращается ``None``;
+    * результат — plain text без HTML: управляющие и bidi-символы заменены
+      пробелами, переводы строк схлопнуты, длина ограничена (одно событие —
+      одна строка);
+    * для закрепления берётся только номер сообщения: текст и автор чужой
+      цитаты в ленту не попадают.
+    """
+    if _has_content(message):
+        return None
+
+    pinned = getattr(message, "pinned_message", None)
+    if pinned is not None:
+        pinned_id = getattr(pinned, "message_id", None)
+        if isinstance(pinned_id, int) and not isinstance(pinned_id, bool) and pinned_id > 0:
+            return f"Закреплено сообщение #{pinned_id}"
+        return "Сообщение закреплено"
+
+    members = getattr(message, "new_chat_members", None)
+    if members:
+        labels = [_user_label(user) for user in list(members)[:4]]
+        if len(members) == 1:
+            return f"Новый участник: {labels[0]}"
+        suffix = "" if len(members) <= 4 else f" и ещё {len(members) - 4}"
+        return f"Новые участники: {', '.join(labels)}{suffix}"
+
+    left = getattr(message, "left_chat_member", None)
+    if left is not None:
+        return f"Участник покинул чат: {_user_label(left)}"
+
+    title = getattr(message, "new_chat_title", None)
+    if title is not None:
+        quoted = _title(title)
+        return f"Название чата изменено: {quoted}" if quoted else "Название чата изменено"
+
+    if getattr(message, "new_chat_photo", None):
+        return "Фото чата обновлено"
+    if getattr(message, "delete_chat_photo", None):
+        return "Фото чата удалено"
+    if getattr(message, "group_chat_created", None) or getattr(
+        message, "supergroup_chat_created", None
+    ):
+        return "Группа создана"
+    if getattr(message, "channel_chat_created", None):
+        return "Канал создан"
+    if getattr(message, "migrate_to_chat_id", None):
+        return "Группа преобразована в супергруппу"
+    if getattr(message, "migrate_from_chat_id", None):
+        return "Группа создана из обычной группы"
+
+    timer = getattr(message, "message_auto_delete_timer_changed", None)
+    if timer is not None:
+        seconds = getattr(timer, "message_auto_delete_time", 0)
+        duration = _duration(seconds)
+        return f"Автоудаление сообщений: {duration}" if duration else "Автоудаление отключено"
+
+    created = getattr(message, "forum_topic_created", None)
+    if created is not None:
+        name = _plain(getattr(created, "name", None), SERVICE_TITLE_LIMIT)
+        return f"Создана тема: {name}" if name else "Создана тема"
+
+    edited = getattr(message, "forum_topic_edited", None)
+    if edited is not None:
+        name = _plain(getattr(edited, "name", None), SERVICE_TITLE_LIMIT)
+        return f"Тема изменена: {name}" if name else "Тема изменена"
+
+    if getattr(message, "forum_topic_closed", None):
+        return "Тема закрыта"
+    if getattr(message, "forum_topic_reopened", None):
+        return "Тема открыта"
+    if getattr(message, "general_forum_topic_hidden", None):
+        return "Основная тема скрыта"
+    if getattr(message, "general_forum_topic_unhidden", None):
+        return "Основная тема показана"
+
+    if getattr(message, "video_chat_scheduled", None):
+        return "Запланирован видеозвонок"
+    if getattr(message, "video_chat_started", None):
+        return "Начат видеозвонок"
+    ended = getattr(message, "video_chat_ended", None)
+    if ended is not None:
+        duration = _duration(getattr(ended, "duration", 0))
+        return f"Видеозвонок завершён: {duration}" if duration else "Видеозвонок завершён"
+    if getattr(message, "video_chat_participants_invited", None):
+        return "В видеозвонок приглашены участники"
+
+    if getattr(message, "boost_added", None):
+        return "Чат получил буст"
+    if getattr(message, "chat_background_set", None):
+        return "Фон чата изменён"
+
+    shared = getattr(message, "chat_shared", None)
+    if shared is not None:
+        name = _plain(getattr(shared, "title", None), SERVICE_TITLE_LIMIT)
+        return f"Чат передан в сервис: {name}" if name else "Чат передан в сервис"
+
+    users = getattr(message, "users_shared", None)
+    if users is not None:
+        count = len(getattr(users, "users", None) or getattr(users, "user_ids", None) or ())
+        return (
+            f"Переданы данные пользователей: {count}" if count else "Переданы данные пользователей"
+        )
+
+    if getattr(message, "connected_website", None):
+        return "Аккаунт подключён к сайту"
+    if getattr(message, "write_access_allowed", None):
+        return "Разрешена отправка сообщений"
+    if getattr(message, "passport_data", None):
+        return "Получены данные Telegram Passport"
+    if getattr(message, "proximity_alert_triggered", None):
+        return "Сработало оповещение о нахождении рядом"
+    if getattr(message, "web_app_data", None):
+        return "Данные из веб-приложения"
+
+    if getattr(message, "giveaway_created", None):
+        return "Создан розыгрыш"
+    if getattr(message, "giveaway", None):
+        return "Розыгрыш"
+    if getattr(message, "giveaway_winners", None):
+        return "Опубликованы победители розыгрыша"
+    if getattr(message, "giveaway_completed", None):
+        return "Розыгрыш завершён"
+
+    owner = getattr(message, "chat_owner_changed", None)
+    if owner is not None:
+        new_owner = getattr(owner, "new_owner", None)
+        if new_owner is not None:
+            return f"Новый владелец чата: {_user_label(new_owner)}"
+        return "Владелец чата изменён"
+    if getattr(message, "chat_owner_left", None):
+        return "Владелец чата покинул чат"
+
+    if getattr(message, "checklist_tasks_done", None):
+        return "Задачи чек-листа выполнены"
+    if getattr(message, "checklist_tasks_added", None):
+        return "В чек-лист добавлены задачи"
+
+    if getattr(message, "poll_option_added", None):
+        return "В опрос добавлен вариант"
+    if getattr(message, "poll_option_deleted", None):
+        return "Из опроса удалён вариант"
+
+    if getattr(message, "managed_bot_created", None):
+        return "Создан управляемый бот"
+    if getattr(message, "paid_message_price_changed", None):
+        return "Изменена цена платных сообщений"
+    if getattr(message, "direct_message_price_changed", None):
+        return "Изменена цена сообщений"
+    if getattr(message, "suggested_post_approved", None):
+        return "Предложенный пост одобрен"
+    if getattr(message, "suggested_post_approval_failed", None):
+        return "Не удалось одобрить предложенный пост"
+    if getattr(message, "suggested_post_declined", None):
+        return "Предложенный пост отклонён"
+    if getattr(message, "suggested_post_paid", None):
+        return "Предложенный пост оплачен"
+    if getattr(message, "suggested_post_refunded", None):
+        return "Возврат за предложенный пост"
+
+    if getattr(message, "gift", None):
+        return "Отправлен подарок"
+    if getattr(message, "unique_gift", None):
+        return "Отправлен уникальный подарок"
+    if getattr(message, "gift_upgrade_sent", None):
+        return "Подарок улучшен"
+
+    return SERVICE_TEXT_FALLBACK if _is_service_event(message) else None
+
+
+def feed_text(message: Message) -> str | None:
+    """Текст записи ленты: обычный текст/подпись, иначе служебное событие."""
+    return message_text(message) or service_text(message)
 
 
 def author_of(message: Message | None) -> tuple[int | None, str | None]:
@@ -427,7 +764,7 @@ class FeedCaptureService:
                 user_id=user_id,
                 username=username,
                 created_at=message_unix(message, self.clock),
-                text=message_text(message),
+                text=feed_text(message),
                 reply_to_message_id=getattr(reply, "message_id", None),
                 reply_to_user_id=reply_user_id,
                 reply_to_username=reply_username,
@@ -575,8 +912,13 @@ __all__ = [
     "RETENTION_SECONDS",
     "SAFE_MIME_TYPES",
     "SCHEMA_MISSING_MARKERS",
+    "SERVICE_EVENT_FIELDS",
+    "SERVICE_NAME_LIMIT",
+    "SERVICE_TEXT_FALLBACK",
+    "SERVICE_TITLE_LIMIT",
     "author_of",
     "chat_type_of",
+    "feed_text",
     "mark_feed_group",
     "media_of",
     "message_text",
@@ -585,4 +927,5 @@ __all__ = [
     "purge_feed",
     "reply_author",
     "safe_mime_type",
+    "service_text",
 ]
