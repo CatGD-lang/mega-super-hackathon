@@ -28,6 +28,7 @@ from app.handlers import portal as portal_flow
 # правила, /me), manual (ручная модерация), pins (закрепы и настройки варнов).
 from app.middlewares.command_gate import CommandGate
 from app.services import branding
+from app.services.manual import ManualError, TargetRef, resolve_target
 from app.services.moderation import ModerationService
 from app.services.strikes import format_duration
 from app.services.warn_settings import describe_chat_limit
@@ -368,18 +369,6 @@ async def cmd_stats(
     )
 
 
-def _whitelist_target(message: Message, args: str) -> int | None:
-    """Кого добавить/убрать: автор сообщения в ответе или явный user_id."""
-    reply = message.reply_to_message
-    if reply is not None and reply.from_user is not None:
-        return reply.from_user.id
-
-    token = args.strip().split(maxsplit=1)[0] if args.strip() else ""
-    if token.lstrip("-").isdigit():
-        return int(token)
-    return None
-
-
 @handler("wl")
 async def cmd_wl(
     message: Message,
@@ -414,9 +403,18 @@ async def cmd_wl(
         await message.answer(ru.WL_USAGE)
         return
 
-    target = _whitelist_target(message, rest)
-    if target is None:
-        await message.answer(ru.WL_BAD_TARGET)
+    token = rest.split(maxsplit=1)[0] if rest else ""
+    ref = None
+    if token.startswith("@") and len(token) > 1:
+        ref = TargetRef(username=token[1:])
+    elif token.removeprefix("-").isdecimal() and len(token) <= 20:
+        user_id = int(token)
+        if -(2**63) <= user_id < 2**63:
+            ref = TargetRef(user_id=user_id)
+    try:
+        target = (await resolve_target(message, ref, repos.seen_users)).user_id
+    except ManualError as exc:
+        await message.answer(exc.text if ref is not None else ru.WL_BAD_TARGET)
         return
 
     if action == "add":
