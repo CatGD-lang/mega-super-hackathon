@@ -20,6 +20,25 @@
     return node;
   }
 
+  function errorMessage(data, statusCode) {
+    var detail = data && data.detail;
+    if (typeof detail === "string" && detail) return detail;
+    if (Array.isArray(detail)) {
+      var parts = [];
+      detail.forEach(function (item) {
+        if (typeof item === "string" && item) {
+          parts.push(item);
+        } else if (item && typeof item.msg === "string" && item.msg) {
+          var loc = Array.isArray(item.loc) ? item.loc[item.loc.length - 1] : "";
+          parts.push(loc && loc !== "body" ? loc + ": " + item.msg : item.msg);
+        }
+      });
+      if (parts.length) return parts.join("; ");
+    }
+    if (data && typeof data.message === "string" && data.message) return data.message;
+    return "HTTP " + statusCode;
+  }
+
   function request(method, path, body) {
     var options = {
       method: method,
@@ -43,8 +62,7 @@
         return {};
       }).then(function (data) {
         if (!response.ok) {
-          var message = data.detail || ("HTTP " + response.status);
-          throw new Error(message);
+          throw new Error(errorMessage(data, response.status));
         }
         return data;
       });
@@ -85,6 +103,8 @@
   function showAuth(mode) {
     $("#auth-view").hidden = false;
     $("#account-view").hidden = true;
+    $("#account-id").textContent = "—";
+    $("#account-email").textContent = "—";
     Array.prototype.forEach.call(document.querySelectorAll("[data-auth-tab]"), function (tab) {
       tab.classList.toggle("is-active", tab.getAttribute("data-auth-tab") === mode);
     });
@@ -108,12 +128,18 @@
     $("#login-form").addEventListener("submit", function (event) {
       event.preventDefault();
       var button = event.target.querySelector("button[type=submit]");
+      var login = $("#login").value.trim();
+      if (!login) {
+        status("Введите Telegram ID или email.", "error");
+        return;
+      }
       busy(button, true);
       status("");
       request("POST", "/auth/login", {
-        telegram_id: Number($("#login-id").value),
+        login: login,
         password: $("#login-password").value,
       }).then(function () {
+        $("#login-password").value = "";
         return loadMe();
       }).catch(function (error) {
         status(error.message, "error");
@@ -125,21 +151,61 @@
     $("#register-form").addEventListener("submit", function (event) {
       event.preventDefault();
       var button = event.target.querySelector("button[type=submit]");
+      var email = $("#reg-email").value.trim();
       var code = $("#reg-code").value.trim();
+      if (!email) {
+        status("Укажите email.", "error");
+        return;
+      }
+      var registered = false;
       busy(button, true);
       status("");
       request("POST", "/auth/register", {
         telegram_id: Number($("#reg-id").value),
+        email: email,
         password: $("#reg-password").value,
       }).then(function () {
-        if (code) {
-          return request("POST", "/auth/redeem", { code: code });
+        // Аккаунт создан и сессия уже открыта: ошибка кода не отменяет
+        // регистрацию и не должна возвращать к форме «Создать аккаунт».
+        registered = true;
+        $("#reg-password").value = "";
+        $("#reg-code").value = "";
+        if (!code) return { codeError: null, redeemed: false };
+        return request("POST", "/auth/redeem", { code: code }).then(function () {
+          return { codeError: null, redeemed: true };
+        }, function (error) {
+          return { codeError: error, redeemed: false };
+        });
+      }).then(function (result) {
+        if (result.codeError) {
+          $("#redeem-code").value = code;
         }
-        return null;
-      }).then(function () {
-        return loadMe();
+        return loadMe().then(function () {
+          var inAccount = !!(state.me && state.me.authenticated);
+          if (result.codeError) {
+            var reason = String(result.codeError.message || "код не подошёл").replace(/[.\s]+$/, "");
+            var suffix = inAccount
+              ? " Введите код в кабинете ниже."
+              : " Войдите и введите код в кабинете.";
+            status("Аккаунт создан, но код не применён: " + reason + "." + suffix, "error");
+          } else if (inAccount) {
+            status(
+              result.redeemed
+                ? "Аккаунт создан, организация подключена."
+                : "Аккаунт создан, вы вошли в кабинет.",
+              "success"
+            );
+          }
+        });
       }).catch(function (error) {
-        status(error.message, "error");
+        if (registered) {
+          status(
+            "Аккаунт создан, но не удалось открыть кабинет: " + error.message + ". Обновите страницу.",
+            "error"
+          );
+        } else {
+          status(error.message, "error");
+        }
       }).finally(function () {
         busy(button, false);
       });
@@ -164,6 +230,7 @@
 
   function renderAccount() {
     $("#account-id").textContent = state.me.telegram_id;
+    $("#account-email").textContent = state.me.email || "—";
     var list = $("#org-list");
     list.textContent = "";
     (state.me.orgs || []).forEach(function (org) {
