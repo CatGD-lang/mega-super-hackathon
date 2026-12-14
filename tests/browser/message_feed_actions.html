@@ -19,8 +19,9 @@
   let nextTimer = -1;
   window.setTimeout = (fn, delay) => {
     if (delay < 1500) return realSetTimeout(fn, delay);
-    timers.set(nextTimer, fn);
-    return nextTimer--;
+    const id = nextTimer--;
+    timers.set(id, { fn, delay, id });
+    return id;
   };
   window.clearTimeout = id => id < 0 ? timers.delete(id) : realClearTimeout(id);
 
@@ -30,6 +31,16 @@
   let deferTwo = false;
   let uploaded = false;
   const now = Math.floor(Date.now() / 1000);
+
+  // Действия строки: сервер отвечает 202 + id, статус меняется по сценарию.
+  const actionPosts = [];
+  const statusCalls = [];
+  const statusPlan = {}; // actionId -> очередь ответов {status} | {http}
+  let actionSeq = 0;
+  let confirmAnswer = true;
+  const confirmTexts = [];
+  window.confirm = text => { confirmTexts.push(text); return confirmAnswer; };
+  document.cookie = 'portal_csrf=tok_123';
 
   function response(body, status = 200) {
     return { status, ok: status < 400, headers: new Headers(), text: async () => JSON.stringify(body) };
@@ -72,7 +83,21 @@
 
   window.fetch = (url, init) => {
     calls.push({ url, init });
+    const method = (init && init.method) || 'GET';
     if (url === '/api/auth/me') return json({ ...me, capabilities: { message_feed: true } });
+    if (method === 'POST' && /\/actions$/.test(url)) {
+      actionPosts.push({ url, init });
+      const id = 'act-' + (++actionSeq);      statusPlan[id] = [];
+      return json({ id, status: 'queued' }, 202);
+    }
+    if (method === 'GET' && /\/message-feed\/actions\//.test(url)) {
+      const id = decodeURIComponent(url.split('/').pop());
+      statusCalls.push(id);
+      const plan = statusPlan[id] || [];
+      const step = plan.length ? plan.shift() : { status: 'queued' };
+      if (step.http) return json({ detail: 'boom' }, step.http);
+      return json({ id, status: step.status });
+    }
     if (url === '/api/message-feed/chats') {
       return json({ items: [
         { chat_id: '@one', title: 'Чат один' },
@@ -109,8 +134,30 @@
   const status = () => document.querySelector('.feed-status');
   const wait = () => new Promise(resolve => realSetTimeout(resolve, 0));
   const tick = async () => {
-    for (const [id, fn] of [...timers]) { timers.delete(id); fn(); }
+    for (const [id, t] of [...timers]) { timers.delete(id); t.fn(); }
     await wait();
+  };
+  // setTimeout=0 перезапускается в цикле, пока не останется макрозадач fetch.
+  const flush = async () => { for (let i = 0; i < 25; i += 1) await wait(); };
+  // Прокручивает опрос действия: на каждом шаге срабатывает самый близкий
+  // по задержке таймер (опрос 1500мс идёт раньше автообновления 15000мс).
+  const runPolls = async (until, steps = 20) => {
+    for (let i = 0; i < steps; i += 1) {
+      await flush();
+      if (until && until()) return;
+      const list = [...timers.values()].sort((a, b) => a.delay - b.delay);
+      if (!list.length) return;
+      const next = list[0];
+      timers.delete(next.id);
+      next.fn();
+    }
+    await flush();
+  };
+  const panel = id => document.querySelector('[data-actions-for="' + id + '"]');
+  const actionBtn = (id, action) => panel(id) && panel(id).querySelector('[data-action="' + action + '"]');
+  const actionNote = id => {
+    const box = panel(id) && panel(id).querySelector('.feed-action-status');
+    return box ? box.textContent : '';
   };
   const render = user => ShieldLive.pages.messages(user);
   const enabled = { ...me, capabilities: { message_feed: true } };
@@ -136,6 +183,111 @@
       'no capability: closed card');
     await render({ ...me, capabilities: { message_feed: 'true' } });
     check(!document.querySelector('.tab-list'), 'capability must be boolean true');
+
+    // Действия строки без отдельной возможности не появляются.
+    await render(enabled);
+    await wait();
+    check(!document.querySelector('.feed-actions'), 'no actions capability: no row actions');
+    check(actionPosts.length === 0, 'no actions capability: no action requests');
+    window.dispatchEvent(new Event('pagehide'));
+    await wait();
+
+    // Возможность действий: кнопки у строк, мутации только при явном user_id.
+    await render({ ...me, capabilities: { message_feed: true, message_feed_actions: true } });
+    await wait();
+    check(Boolean(panel('30')), 'row actions appear with capability');
+    check(actionBtn('30', 'mute') && actionBtn('30', 'ban') && actionBtn('30', 'kick'),
+      'user actions only when user_id is present');
+    check(actionBtn('30', 'pin') && actionBtn('30', 'unpin') && actionBtn('30', 'delete'),
+      'message actions are always offered');
+    check(panel('10') && !actionBtn('10', 'mute') && !actionBtn('10', 'ban') &&
+      !actionBtn('10', 'kick') && Boolean(actionBtn('10', 'pin')),
+      'no user_id: only message actions');
+
+    // Отмена подтверждения не отправляет запрос.
+    confirmAnswer = false;
+    actionBtn('30', 'delete').click();
+    await flush();
+    check(confirmTexts.length === 1 && /#30/.test(confirmTexts[0]), 'action asks for confirmation');
+    check(actionPosts.length === 0 && !actionNote('30'), 'cancel sends nothing');
+    confirmAnswer = true;
+
+    // Смена чата отменяет ожидающий опрос и не переносит статус.
+    actionBtn('20', 'delete').click();
+    await flush();
+    const leaveId = [...Object.keys(statusPlan)].pop();
+    const beforeLeave = statusCalls.length;
+    check(timers.size >= 2, 'action poll is scheduled with autorefresh');
+    tabs()[1].click();
+    await wait();
+    check(timers.size === 1, 'chat switch cancels action polling');
+    statusPlan[leaveId].push({ status: 'succeeded' });
+    await flush();
+    check(statusCalls.length === beforeLeave, 'cancelled poll never runs');
+    tabs()[0].click();
+    await wait();
+    check(panel('20') && actionNote('20') === '', 'reloaded chat starts with clean action state');
+
+    // Успех: 202 queued -> GET succeeded, статус берётся из очереди.
+    const delBtn = actionBtn('30', 'delete');
+    delBtn.click();
+    check(delBtn.disabled, 'button locks right after click');
+    await flush();
+    check(actionPosts.length === 2, 'action posted once'); // 1 — отменённый выше
+    const post = actionPosts[1];
+    check(post.url === '/api/message-feed/chats/%40one/messages/30/actions', 'action path uses chat and message ids');
+    check(post.init.method === 'POST' && JSON.parse(post.init.body).action === 'delete', 'action body');
+    check(post.init.credentials === 'same-origin' && post.init.mode === 'same-origin', 'csrf request stays same-origin');
+    check(post.init.headers['X-CSRF-Token'] === 'tok_123', 'csrf header from portal_csrf cookie');
+    check(/очереди|Отправляем/i.test(actionNote('30')), 'queued state visible before result');
+    const queuedId = [...Object.keys(statusPlan)].pop();
+    check(statusPlan[queuedId].length === 0, 'no result invented before status arrives');
+
+    // Повторный клик по заблокированной кнопке не шлёт второй POST.
+    delBtn.click();
+    await flush();
+    check(actionPosts.length === 2, 'duplicate click is ignored');
+
+    statusPlan[queuedId].push({ status: 'running' }, { status: 'succeeded' });
+    await runPolls(() => /удалено/i.test(actionNote('30')));
+    check(statusCalls.filter(id => id === queuedId).length >= 2, 'status polled until terminal');
+    check(/удалено/i.test(actionNote('30')), 'success text shown after status succeeds');
+
+    // unknown: успех не выдумывается, повтор блокируется.
+    actionBtn('10', 'pin').click();
+    await flush();
+    const unknownId = [...Object.keys(statusPlan)].pop();
+    statusPlan[unknownId].push({ status: 'unknown' });
+    await runPolls(() => /[Нн]еизвестен|[Пп]роверьте/i.test(actionNote('10')));
+    check(/[Нн]еизвестен|[Пп]роверьте/i.test(actionNote('10')), 'unknown status is not success');
+    check(actionBtn('10', 'pin').disabled, 'unknown result keeps the row locked');
+
+    // Статус сохраняется, когда строка пересобирается из-за нового медиа.
+    uploaded = true;
+    await tick();
+    check(ids().join(',') === '30,20,10', 'media refresh keeps the row');
+    check(list()[2].querySelector('a.feed-link'), 'media appears after refresh');
+    check(/[Нн]еизвестен|[Пп]роверьте/i.test(actionNote('10')), 'action status survives media re-render');
+    check(actionBtn('10', 'pin').disabled, 'unfinished state stays locked after re-render');
+    uploaded = false;
+
+    // failed: явный провал не считается успехом, повтор разрешён.
+    actionBtn('20', 'pin').click();
+    await flush();
+    const failId = [...Object.keys(statusPlan)].pop();
+    statusPlan[failId].push({ status: 'failed' });
+    await runPolls(() => /не выполнено/i.test(actionNote('20')));
+    check(/не выполнено/i.test(actionNote('20')), 'failed status is reported as failure');
+    check(actionBtn('20', 'unpin').disabled === false, 'failed action can be retried');
+
+    // Обрыв опроса: после лимита попыток итог unknown, а не успех.
+    actionBtn('20', 'unpin').click();
+    await flush();
+    const brokeId = [...Object.keys(statusPlan)].pop();
+    statusPlan[brokeId].push({ http: 503 });
+    await runPolls(() => /[Нн]е удалось|[неизвестн]/i.test(actionNote('20')));
+    check(/[Нн]е удалось|[неизвестн]/i.test(actionNote('20')), 'lost status polling ends unknown, not success');
+    check(actionBtn('20', 'delete').disabled, 'unknown result after polling keeps the row locked');
 
     // Лента чата: вкладки, порядок, безопасный рендер.
     await render(enabled);
@@ -174,7 +326,7 @@
     check(third.querySelector('.feed-author').textContent === 'отправитель неизвестен',
       'unknown sender is not invented');
 
-    const head = calls.filter(call => call.url === '/api/message-feed/chats/%40one/messages')[0];
+    const head = calls.filter(call => call.url === '/api/message-feed/chats/%40one/messages').pop();
     check(head.init.cache === 'no-store' && head.init.credentials === 'same-origin' &&
       !head.init.signal.aborted, 'fresh GET with active signal');
 
