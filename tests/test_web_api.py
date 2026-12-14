@@ -295,9 +295,16 @@ def test_static_site_served(client) -> None:
     assert css.status_code == 200
     assert "text/css" in css.headers["content-type"]
 
-    bridge = client.get("/assets/js/api-bridge.js")
-    assert bridge.status_code == 200
-    assert "javascript" in bridge.headers["content-type"]
+    script = client.get("/assets/js/shield-api.js")
+    assert script.status_code == 200
+    assert "javascript" in script.headers["content-type"]
+
+
+def test_demo_playground_is_removed(client) -> None:
+    assert client.get("/playground.html").status_code == 404
+    assert client.get("/assets/js/playground.js").status_code == 404
+    assert client.get("/assets/js/live/playground.js").status_code == 404
+    assert client.get("/assets/js/api-bridge.js").status_code == 404
 
 
 def test_api_has_priority_over_static(client) -> None:
