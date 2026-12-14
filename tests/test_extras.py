@@ -7,8 +7,9 @@ from types import SimpleNamespace
 
 import aiosqlite
 import pytest
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import CommandObject
+from aiogram.methods import SendMessage
 
 from app.analysis.stopwords import MAX_LENGTH, MAX_WORDS
 from app.commands import HANDLERS, Access, get_spec, implemented_commands
@@ -23,7 +24,7 @@ from app.handlers.extras import (
     cmd_testlog,
     cmd_un,
 )
-from app.services.chat_rules import RULES_MAX_LENGTH
+from app.services.chat_rules import RULES_MAX_LENGTH, RulesRepository
 from app.services.stopwords import StopwordService
 from app.texts import ru
 
@@ -461,7 +462,7 @@ async def test_rules_empty_set_show_and_clear(
 
     await cmd_rules(message, bot, db, Access.ALL)  # type: ignore[arg-type]
     shown = message.answers[-1]
-    assert "1. Без рекламы\n2. &lt;b&gt;Без&lt;/b&gt; мата" in shown
+    assert "1. Без рекламы\n2. <b>Без</b> мата" in shown
 
     await cmd_setrules(message, args("off"), bot, db, repos, Access.ADMIN)  # type: ignore[arg-type]
     assert message.answers[-1] == ru.SETRULES_CLEARED
@@ -469,6 +470,68 @@ async def test_rules_empty_set_show_and_clear(
     assert message.answers[-1] == ru.SETRULES_NOTHING
     await cmd_rules(message, bot, db, Access.ALL)  # type: ignore[arg-type]
     assert message.answers[-1] == ru.RULES_EMPTY
+
+
+async def test_rules_render_links_and_escape_text(
+    db: aiosqlite.Connection, repos: Repositories
+) -> None:
+    bot, message = FakeBot(), FakeMessage()
+    text = '<i>A & B</i>\n1 < 2; <a href="https://example.com/?a=1&b=2">ссылка</a>'
+    await cmd_setrules(message, args(text), bot, db, repos, Access.MODERATOR)  # type: ignore[arg-type]
+    await cmd_rules(message, bot, db, Access.ALL)  # type: ignore[arg-type]
+    assert message.answers[-1] == ru.RULES_SHOW.format(
+        text='<i>A &amp; B</i>\n1 &lt; 2; <a href="https://example.com/?a=1&amp;b=2">ссылка</a>'
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<b>не закрыт",
+        "<b><i>перепутано</b></i>",
+        "<script>alert(1)</script>",
+        '<a href="javascript:alert(1)">ссылка</a>',
+        '<b onclick="alert(1)">стиль</b>',
+    ],
+)
+async def test_invalid_rules_html_keeps_previous_rules(
+    db: aiosqlite.Connection, repos: Repositories, text: str
+) -> None:
+    bot, message = FakeBot(), FakeMessage()
+    await repos.chats.get_or_create(CHAT_ID)
+    rules = RulesRepository(db)
+    await rules.set(CHAT_ID, "Прежние правила")
+    await cmd_setrules(message, args(text), bot, db, repos, Access.ADMIN)  # type: ignore[arg-type]
+    assert message.answers == [ru.SETRULES_BAD_HTML]
+    assert await rules.get(CHAT_ID) == "Прежние правила"
+
+
+async def test_legacy_rules_with_invalid_markup_remain_readable(
+    db: aiosqlite.Connection, repos: Repositories
+) -> None:
+    await repos.chats.get_or_create(CHAT_ID)
+    await RulesRepository(db).set(CHAT_ID, "Не пишите <script>")
+    message = FakeMessage()
+    await cmd_rules(message, FakeBot(), db, Access.ALL)  # type: ignore[arg-type]
+    assert message.answers == [ru.RULES_SHOW.format(text="Не пишите &lt;script&gt;")]
+
+
+async def test_rules_fallback_when_telegram_rejects_markup(
+    db: aiosqlite.Connection, repos: Repositories
+) -> None:
+    class RejectMarkup(FakeMessage):
+        async def answer(self, text: str, **kwargs: object) -> None:
+            if "<i>" in text:
+                raise TelegramBadRequest(
+                    method=SendMessage(chat_id=CHAT_ID, text=text), message="Can't parse entities"
+                )
+            await super().answer(text, **kwargs)
+
+    await repos.chats.get_or_create(CHAT_ID)
+    await RulesRepository(db).set(CHAT_ID, "<i>Правило</i>")
+    message = RejectMarkup()
+    await cmd_rules(message, FakeBot(), db, Access.ALL)  # type: ignore[arg-type]
+    assert message.answers == [ru.RULES_SHOW.format(text="&lt;i&gt;Правило&lt;/i&gt;")]
 
 
 async def test_setrules_denied_for_regular_member(
