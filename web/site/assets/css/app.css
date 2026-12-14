@@ -1516,31 +1516,27 @@ img, svg {
   flex-direction: column;
 }
 
+.chart-scroll {
+  overflow-x: auto;
+  padding: 8px 0 4px;
+}
+
 .chart-cols {
-  display: flex;
-  flex: 1;
-  align-items: flex-end;
-  gap: 8px;
-  min-height: 222px;
-  height: auto;
-  padding-top: 8px;
+  display: grid;
+  grid-template-columns: repeat(var(--chart-days, 1), minmax(28px, 1fr));
+  gap: 4px;
 }
 
 .chart-col {
   display: flex;
-  flex: 1;
   flex-direction: column;
   align-items: center;
-  justify-content: flex-end;
   gap: 7px;
-  min-width: 0;
-  height: 100%;
 }
 
 .chart-bar-wrap {
   position: relative;
   display: flex;
-  flex: 0 0 190px;
   align-items: flex-end;
   justify-content: center;
   width: 100%;
@@ -4689,14 +4685,6 @@ body.drawer-open .drawer {
 
   .reputation-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .chart-cols {
-    gap: 5px;
-  }
-
-  .chart-label {
-    font-size: 8.5px;
   }
 
   .chart-summary-note {

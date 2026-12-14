@@ -55,14 +55,20 @@
     if (!max) {
       body.appendChild(ui.empty("Сообщений за период нет", "Как только бот начнёт проверять сообщения, здесь появится поток по дням."));
     } else {
+      var scroll = el("div", "chart-scroll");
+      scroll.tabIndex = 0;
+      scroll.setAttribute("role", "region");
+      scroll.setAttribute("aria-label", "График по дням, с горизонтальной прокруткой на узком экране");
       var cols = el("div", "chart-cols");
+      cols.style.setProperty("--chart-days", daily.length);
       cols.setAttribute("role", "img");
-      cols.setAttribute("aria-label", "Столбчатый график потока сообщений");
+      var descriptions = [];
       daily.forEach(function (day) {
         var col = el("div", "chart-col");
         col.title =
           day.date + ": " + day.total + " сообщений · " + day.blocks +
           " блокировок · " + day.reviews + " в карантине";
+        descriptions.push(col.title);
         var wrap = el("div", "chart-bar-wrap");
         var bar = el("div", "chart-bar");
         bar.style.height = (day.total * 100) / max + "%";
@@ -72,7 +78,9 @@
         col.appendChild(el("span", "chart-label", day.date));
         cols.appendChild(col);
       });
-      body.appendChild(cols);
+      cols.setAttribute("aria-label", descriptions.join("; "));
+      scroll.appendChild(cols);
+      body.appendChild(scroll);
 
       var total = 0;
       var peak = 0;
@@ -89,11 +97,13 @@
       body.appendChild(summary);
     }
 
-    return ui.card({
+    var card = ui.card({
       title: "Поток сообщений по дням",
       subtitle: "Последние " + (data.days || daily.length) + " дней",
       body: body,
     });
+    card.classList.add("chart-card");
+    return card;
   }
 
   function html(tag, markup) {
