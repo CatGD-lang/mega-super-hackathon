@@ -120,6 +120,7 @@
           var height = Math.max(2, (day.total / (step * CHART_INTERVALS)) * CHART_HEIGHT);
           var bar = document.createElementNS(SVG_NS, "rect");
           bar.setAttribute("class", "chart-bar");
+          bar.setAttribute("pointer-events", "visiblePainted");
           bar.setAttribute("y", CHART_HEIGHT - height);
           bar.setAttribute("width", "24");
           bar.setAttribute("height", height);
@@ -142,8 +143,8 @@
             tooltip.style.left = Math.max(0, Math.min(x, bounds.width - tooltip.offsetWidth)) + "px";
             tooltip.style.top = y + "px";
           }
-          wrap.addEventListener("pointerenter", showTooltip);
-          wrap.addEventListener("pointerleave", function () {
+          bar.addEventListener("pointerenter", showTooltip);
+          bar.addEventListener("pointerleave", function () {
             if (document.activeElement !== col) hideTooltip(col);
           });
           col.addEventListener("focus", showTooltip);
