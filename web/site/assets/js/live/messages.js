@@ -26,6 +26,9 @@
   var MAX_POLL_MS = 60000; // потолок паузы после ошибок
   var CHATS_TTL_MS = 60000; // как часто перечитывать список чатов
   var RETENTION_SECONDS = 12 * 60 * 60;
+  var ACTION_POLL_MS = 1500; // первый опрос результата действия
+  var ACTION_POLL_MAX_MS = 15000; // потолок паузы опроса действия
+  var ACTION_POLL_LIMIT = 10; // попыток опроса на одно действие
   var URL_PATTERN = /(https?:\/\/[^\s<>"']+)/gi;
   var URL_TAIL = ",.;:!?»\"'…";
   var URL_BRACKETS = { ")": "(", "]": "[", "}": "{" };
@@ -34,6 +37,36 @@
 
   function positiveInt(value) {
     return Number.isSafeInteger(value) && value > 0;
+  }
+
+  // user_id в ленте приходит строкой; действия с участником без него недоступны.
+  function userIdOf(item) {
+    var raw = item && item.user_id;
+    if (typeof raw === "number") return positiveInt(raw) ? raw : null;
+    if (typeof raw === "string" && /^[1-9][0-9]{0,18}$/.test(raw)) {
+      var value = Number(raw);
+      return positiveInt(value) ? value : null;
+    }
+    return null;
+  }
+
+  function actionPath(chatId, messageId) {
+    return "/message-feed/chats/" + encodeURIComponent(String(chatId)) +
+      "/messages/" + encodeURIComponent(String(messageId)) + "/actions";
+  }
+
+  function actionStatusPath(actionId) {
+    return "/message-feed/actions/" + encodeURIComponent(String(actionId));
+  }
+
+  function actionDoneText(action) {
+    if (action === "mute") return "Мут выдан на 1 час";
+    if (action === "ban") return "Бан выдан";
+    if (action === "kick") return "Участник исключён";
+    if (action === "pin") return "Сообщение закреплено";
+    if (action === "unpin") return "Сообщение откреплено";
+    if (action === "delete") return "Сообщение удалено";
+    return "Действие выполнено";
   }
 
   function capability(me, key) {
@@ -154,7 +187,7 @@
     });
   }
 
-  function messageNode(item) {
+  function messageNode(item, decorate) {
     var row = el("article", "feed-message");
     row.setAttribute("data-message-id", String(item.message_id));
     row.dataset.createdAt = String(item.created_at);
@@ -211,6 +244,11 @@
       row.appendChild(foot);
     }
 
+    if (typeof decorate === "function") {
+      var extra = decorate(item);
+      if (extra) row.appendChild(extra);
+    }
+
     return row;
   }
 
@@ -218,6 +256,7 @@
     stopPage();
 
     var enabled = positiveInt(me.active_org_id) && capability(me, "message_feed");
+    var actionsEnabled = enabled && capability(me, "message_feed_actions");
     var main = live.startPage(me, {
       eyebrow: function (org) {
         return "Лента сообщений · " + org.name;
@@ -256,7 +295,9 @@
     var head = el("div", "card-head");
     var headInfo = el("div");
     var feedTitle = el("h2", "", "Лента сообщений");
-    var feedSubtitle = el("p", "card-subtitle", "Выберите чат: сообщения идут новыми сверху");
+    var feedSubtitle = el("p", "card-subtitle", actionsEnabled
+      ? "Выберите чат: действия с сообщениями спрашивают подтверждение и показывают итог из очереди"
+      : "Выберите чат: сообщения идут новыми сверху");
     headInfo.appendChild(feedTitle);
     headInfo.appendChild(feedSubtitle);
     head.appendChild(headInfo);
@@ -311,6 +352,7 @@
       feedEpoch += 1; // поздние ответы прежней ленты уже не нужны
       controller.abort();
       if (chatAbort) chatAbort.abort();
+      cancelActions();
       timers.forEach(function (timer) {
         window.clearTimeout(timer);
       });
@@ -361,6 +403,12 @@
     var lastLoadedAt = null; // секунды, как created_at
     var pollDelay = POLL_MS;
 
+    // Действия строки живут отдельно от узла: при обновлении медиа строка
+    // пересобирается, а статус принятого действия должен сохраниться.
+    var actionStates = Object.create(null); // message_id -> состояние
+    var actionAbort = null; // отменяет POST/опрос покинутого чата
+    var actionTimers = new Set();
+
     function setStatus(text, tone) {
       statusSlot.textContent = "";
       if (!text) return;
@@ -379,6 +427,292 @@
       moreButton.hidden = nextBefore === null || renderedCount === 0;
     }
 
+    // --- Ручные действия строки -----------------------------------------
+    //
+    // Кнопки есть только при message_feed_actions === true. POST лишь ставит
+    // действие в очередь (202), поэтому успех показывается только после
+    // GET-статуса succeeded. Опрос ограничен по числу попыток, а смена чата
+    // или организации отменяет его вместе с ещё не отправленным запросом.
+
+    function cancelActions() {
+      if (actionAbort) {
+        actionAbort.abort();
+        actionAbort = null;
+      }
+      actionTimers.forEach(function (timer) {
+        window.clearTimeout(timer);
+      });
+      actionTimers.clear();
+    }
+
+    function paintActions(key) {
+      var node = rendered[key];
+      if (!node) return;
+      var box = node.querySelector(".feed-actions");
+      if (!box) return;
+      var state = actionStates[key];
+      var status = box.querySelector(".feed-action-status");
+      if (status) {
+        status.textContent = "";
+        if (state && state.text) {
+          status.appendChild(ui.badge(state.text, state.tone || "slate"));
+        }
+      }
+      // Пока запрос в пути, результат уже получен или судьба действия
+      // неизвестна, повторный клик не должен отправить действие ещё раз.
+      var locked = Boolean(state && (state.busy || state.locked));
+      Array.prototype.forEach.call(box.querySelectorAll("button"), function (button) {
+        button.disabled = locked;
+      });
+    }
+
+    function setActionState(key, patch) {
+      var state = actionStates[key];
+      if (!state) {
+        state = {};
+        actionStates[key] = state;
+      }
+      Object.keys(patch).forEach(function (field) {
+        state[field] = patch[field];
+      });
+      return state;
+    }
+
+    function pendingAction(key, status, text, tone) {
+      setActionState(key, {
+        status: status,
+        text: text,
+        tone: tone,
+        busy: true,
+        terminal: false,
+      });
+      paintActions(key);
+    }
+
+    function finishAction(key, status, text, tone) {
+      var state = actionStates[key];
+      if (!state) return;
+      setActionState(key, {
+        status: status,
+        text: text,
+        tone: tone,
+        busy: false,
+        terminal: true,
+        // Повторить можно только явно проваленное действие: succeeded уже
+        // выполнено, а unknown могло быть принято — повтор опасен.
+        locked: status === "succeeded" || status === "unknown",
+      });
+      paintActions(key);
+    }
+
+    function confirmAction(action, item, userId) {
+      var messageId = "#" + item.message_id;
+      if (action === "pin") return "Закрепить сообщение " + messageId + "?";
+      if (action === "unpin") return "Открепить сообщение " + messageId + "?";
+      if (action === "delete") return "Удалить сообщение " + messageId + " из чата?";
+      var who = senderLabel(item.username, userId) || ("user " + userId);
+      if (item.username && userId) who += " (ID " + userId + ")";
+      if (action === "mute") return "Заглушить " + who + " на 1 час?";
+      if (action === "ban") return "Забанить " + who + "?";
+      if (action === "kick") return "Исключить " + who + " из чата?";
+      return "Выполнить действие " + action + "?";
+    }
+
+    function scheduleActionPoll(key, actionId, signal, delay) {
+      if (controller.signal.aborted || signal.aborted) return;
+      var timer = window.setTimeout(function () {
+        actionTimers.delete(timer);
+        if (controller.signal.aborted || signal.aborted) return;
+        pollAction(key, actionId, signal, delay);
+      }, delay);
+      actionTimers.add(timer);
+    }
+
+    function pollAction(key, actionId, signal, delay) {
+      if (controller.signal.aborted || signal.aborted) return;
+      var state = actionStates[key];
+      if (!state || state.actionId !== actionId) return;
+      if (state.attempts >= ACTION_POLL_LIMIT) {
+        finishAction(key, "unknown", "Не удалось подтвердить результат", "amber");
+        return;
+      }
+      state.attempts += 1;
+      api.request(actionStatusPath(actionId), { signal: signal, noCache: true }).then(
+        function (data) {
+          if (controller.signal.aborted || signal.aborted) return;
+          var current = actionStates[key];
+          if (!current || current.actionId !== actionId) return;
+          if (!data || String(data.id) !== String(actionId)) {
+            finishAction(key, "unknown", "Не удалось подтвердить результат", "amber");
+            return;
+          }
+          var status = data.status;
+          if (status === "succeeded") {
+            finishAction(key, "succeeded", actionDoneText(current.action), "green");
+            return;
+          }
+          if (status === "failed") {
+            finishAction(key, "failed", "Действие не выполнено", "red");
+            return;
+          }
+          if (status === "unknown") {
+            finishAction(key, "unknown", "Результат неизвестен — проверьте чат в Telegram", "amber");
+            return;
+          }
+          if (status === "queued" || status === "running") {
+            if (current.attempts >= ACTION_POLL_LIMIT) {
+              finishAction(key, "unknown", "Не удалось подтвердить результат", "amber");
+              return;
+            }
+            if (status === "running") {
+              pendingAction(key, "running", "Выполняется — результат не подтверждён", "amber");
+            } else {
+              pendingAction(key, "queued", "В очереди — результат не подтверждён", "amber");
+            }
+            scheduleActionPoll(key, actionId, signal, Math.min(delay * 2, ACTION_POLL_MAX_MS));
+            return;
+          }
+          finishAction(key, "unknown", "Неизвестный статус действия", "amber");
+        },
+        function (error) {
+          if (controller.signal.aborted || signal.aborted) return;
+          var current = actionStates[key];
+          if (!current || current.actionId !== actionId) return;
+          var info = api.errorInfo ? api.errorInfo(error) : null;
+          var code = info && info.status;
+          // Временная ошибка не означает провал: повторяем в пределах лимита.
+          if (!code || code >= 500 || code === 429) {
+            if (current.attempts >= ACTION_POLL_LIMIT) {
+              finishAction(key, "unknown", "Не удалось подтвердить результат", "amber");
+              return;
+            }
+            pendingAction(key, "unknown", "Статус временно недоступен — проверим снова", "amber");
+            scheduleActionPoll(key, actionId, signal, Math.min(delay * 2, ACTION_POLL_MAX_MS));
+            return;
+          }
+          finishAction(key, "unknown", "Не удалось проверить статус действия", "amber");
+        }
+      );
+    }
+
+    function runAction(action, item, userId, chatId, key, signal) {
+      var state = actionStates[key];
+      if (state && (state.busy || state.locked)) return;
+      if (controller.signal.aborted || signal.aborted) return;
+      if (activeChatId === null || chatKey(activeChatId) !== chatKey(chatId)) return;
+      if (!window.confirm(confirmAction(action, item, userId))) return;
+      if (controller.signal.aborted || signal.aborted) return;
+      if (activeChatId === null || chatKey(activeChatId) !== chatKey(chatId)) return;
+
+      setActionState(key, {
+        action: action,
+        status: "sending",
+        text: "Отправляем запрос…",
+        tone: "slate",
+        busy: true,
+        terminal: false,
+        locked: false,
+        actionId: "",
+        attempts: 0,
+      });
+      paintActions(key);
+
+      api.request(actionPath(chatId, item.message_id), {
+        method: "POST",
+        body: { action: action },
+        csrf: true,
+        signal: signal,
+      }).then(
+        function (data) {
+          if (controller.signal.aborted || signal.aborted) return;
+          var actionId = data && typeof data.id === "string" ? data.id : "";
+          if (!actionId) {
+            // Без id опросить нечего: приём не подтверждён, успеха не показываем.
+            finishAction(key, "unknown", "Нет подтверждения приёма: результат неизвестен", "amber");
+            return;
+          }
+          setActionState(key, { actionId: actionId, attempts: 0 });
+          if (data.status === "running") {
+            pendingAction(key, "running", "Выполняется — результат не подтверждён", "amber");
+          } else {
+            pendingAction(key, "queued", "В очереди — результат не подтверждён", "amber");
+          }
+          scheduleActionPoll(key, actionId, signal, ACTION_POLL_MS);
+        },
+        function (error) {
+          if (controller.signal.aborted || signal.aborted) return;
+          var info = api.errorInfo ? api.errorInfo(error) : null;
+          var code = info && info.status;
+          if (code === 403) {
+            finishAction(key, "failed", "Действие недоступно: проверьте права", "red");
+          } else if (code === 404) {
+            finishAction(key, "failed", "Сообщение или чат не найдены", "red");
+          } else if (code === 409) {
+            finishAction(key, "failed", "Действие уже выполняется", "red");
+          } else if (code === 400 || code === 422) {
+            finishAction(key, "failed", "Запрос действия отклонён", "red");
+          } else {
+            // Ответ потерян: сервер мог принять действие, повтор опасен.
+            finishAction(key, "unknown", "Нет подтверждения приёма: результат неизвестен", "amber");
+          }
+        }
+      );
+    }
+
+    function actionPanel(item, chatId) {
+      if (!actionsEnabled || !item || !positiveInt(item.message_id)) return null;
+      var key = String(item.message_id);
+      var userId = userIdOf(item);
+      var signal = actionAbort ? actionAbort.signal : controller.signal;
+      var state = actionStates[key];
+
+      var wrap = el("div", "feed-foot feed-actions");
+      wrap.setAttribute("data-actions-for", key);
+      var bar = el("div", "ticket-tags");
+      var status = el("span", "feed-action-status");
+      status.setAttribute("role", "status");
+      bar.appendChild(status);
+      wrap.appendChild(bar);
+
+      var buttons = [];
+      function addButton(action, label, kind) {
+        var button = el("button", "btn btn-sm " + (kind || "btn-ghost") + " feed-action", label);
+        button.type = "button";
+        button.setAttribute("data-action", action);
+        button.addEventListener("click", function () {
+          runAction(action, item, userId, chatId, key, signal);
+        });
+        bar.insertBefore(button, status);
+        buttons.push(button);
+      }
+
+      // Действия с участником — только когда известен user_id.
+      if (userId) {
+        addButton("mute", "Мут 1 ч", "btn-ghost");
+        addButton("ban", "Бан", "btn-danger-outline");
+        addButton("kick", "Кик", "btn-ghost");
+      }
+      addButton("pin", "Закрепить", "btn-ghost");
+      addButton("unpin", "Открепить", "btn-ghost");
+      addButton("delete", "Удалить", "btn-danger-outline");
+
+      if (state && state.text) {
+        status.appendChild(ui.badge(state.text, state.tone || "slate"));
+      }
+      var locked = Boolean(state && (state.busy || state.locked));
+      buttons.forEach(function (button) {
+        button.disabled = locked;
+      });
+      return wrap;
+    }
+
+    function actionDecorator(chatId) {
+      if (!actionsEnabled) return null;
+      return function (item) {
+        return actionPanel(item, chatId);
+      };
+    }
+
     function pruneExpired() {
       var cutoff = Math.floor(Date.now() / 1000) - RETENTION_SECONDS;
       Object.keys(rendered).forEach(function (key) {
@@ -386,6 +720,7 @@
         if (Number(node.dataset.createdAt) > cutoff) return;
         node.remove();
         delete rendered[key];
+        delete actionStates[key];
         renderedCount -= 1;
       });
     }
@@ -409,7 +744,7 @@
       }
     }
 
-    function prepend(items) {
+    function prepend(items, decorate) {
       var fragment = document.createDocumentFragment();
       var added = 0;
       items.forEach(function (item) {
@@ -417,13 +752,15 @@
         var key = String(item.message_id);
         if (rendered[key]) {
           if (rendered[key].dataset.mediaUrl !== (item.media_url || "")) {
-            var updated = messageNode(item);
+            // Строка пересобирается, но состояние действия берётся из
+            // actionStates и переносится в новый узел.
+            var updated = messageNode(item, decorate);
             rendered[key].replaceWith(updated);
             rendered[key] = updated;
           }
           return;
         }
-        var node = messageNode(item);
+        var node = messageNode(item, decorate);
         rendered[key] = node;
         fragment.appendChild(node);
         added += 1;
@@ -436,14 +773,14 @@
       return added;
     }
 
-    function appendOlder(items) {
+    function appendOlder(items, decorate) {
       var fragment = document.createDocumentFragment();
       var added = 0;
       items.forEach(function (item) {
         if (!item || !positiveInt(item.message_id)) return;
         var key = String(item.message_id);
         if (rendered[key]) return;
-        var node = messageNode(item);
+        var node = messageNode(item, decorate);
         rendered[key] = node;
         fragment.appendChild(node);
         added += 1;
@@ -526,6 +863,10 @@
       feedEpoch += 1;
       if (chatAbort) chatAbort.abort();
       chatAbort = new AbortController();
+      // Действия прежнего чата больше не нужны: отменяем POST и опрос.
+      cancelActions();
+      actionAbort = new AbortController();
+      actionStates = Object.create(null);
       nextBefore = null;
       deeper = false;
       lastLoadedAt = null;
@@ -552,7 +893,7 @@
           if (signal.aborted || token !== feedEpoch) return;
           var items = Array.isArray(data && data.items) ? data.items : [];
           if (first) clearFeed();
-          prepend(items);
+          prepend(items, actionDecorator(chatId));
           pruneExpired();
           var next = data && data.next_before;
           if (!deeper) nextBefore = positiveInt(next) ? next : null;
@@ -599,7 +940,7 @@
       return api.request(feedPath(activeChatId, nextBefore), { signal: signal, noCache: true }).then(
         function (data) {
           if (signal.aborted || token !== feedEpoch) return;
-          appendOlder(Array.isArray(data && data.items) ? data.items : []);
+          appendOlder(Array.isArray(data && data.items) ? data.items : [], actionDecorator(activeChatId));
           deeper = true;
           var next = data && data.next_before;
           nextBefore = positiveInt(next) ? next : null;
