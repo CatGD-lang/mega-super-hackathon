@@ -259,6 +259,57 @@
     return { frame, doc, applied };
   }
 
+  async function checkDashboardChart(html) {
+    const name = 'dashboard chart';
+    const { frame, doc } = await mountShell(html);
+    try {
+      const win = frame.contentWindow;
+      const daily = Array.from({ length: 15 }, (_, i) => ({
+        date: String(i + 10) + '.12', total: [0, 5, 10][i % 3], blocks: 0, reviews: 0,
+      }));
+      const data = { days: 14, daily, kpis: { chats_total: 1 } };
+      win.fetch = () => mockResponse(data);
+      for (const src of ['live-core.js', 'live/dashboard.js']) {
+        await new Promise((resolve, reject) => {
+          const script = doc.createElement('script');
+          script.src = SITE + 'assets/js/' + src;
+          script.onload = resolve;
+          script.onerror = reject;
+          doc.body.appendChild(script);
+        });
+      }
+      await win.ShieldLive.pages.dashboard({ ...MOCK_ME, permissions: ['dashboard'] });
+      const chart = doc.querySelector('.chart-scroll');
+      if (!chart) return fail(name, 'график не отрисован');
+      for (const width of [1280, 390, 320]) {
+        frame.style.width = width + 'px';
+        chart.scrollLeft = 0;
+        const heights = [...chart.querySelectorAll('.chart-bar')].map(bar => bar.offsetHeight);
+        if (heights.length !== 15 || heights.some((h, i) => h !== [0, 95, 190][i % 3])) {
+          fail(name, width + 'px: неверные высоты столбцов ' + heights.join(', '));
+        }
+        const labels = [...chart.querySelectorAll('.chart-label')].map(label => label.getBoundingClientRect());
+        if (labels.some((label, i) => i && label.left < labels[i - 1].right)) {
+          fail(name, width + 'px: подписи дат перекрываются');
+        }
+        if (width <= 390) {
+          chart.scrollLeft = chart.scrollWidth;
+          const last = chart.querySelector('.chart-col:last-child .chart-label').getBoundingClientRect();
+          if (!chart.scrollLeft || last.right > chart.getBoundingClientRect().right + 1) {
+            fail(name, width + 'px: последняя дата не видна после прокрутки');
+          }
+        }
+        if (doc.documentElement.scrollWidth > width) fail(name, width + 'px: график расширил страницу');
+      }
+      data.daily = daily.map(day => ({ ...day, total: 0 }));
+      await win.ShieldLive.pages.dashboard({ ...MOCK_ME, permissions: ['dashboard'] });
+      const empty = doc.querySelector('.chart-card .empty-state');
+      if (doc.querySelector('.chart-scroll') || !empty) fail(name, 'пустой период не показан');
+    } finally {
+      frame.remove();
+    }
+  }
+
   function verticalGap(upper, lower) {
     return Math.round(lower.getBoundingClientRect().top - upper.getBoundingClientRect().bottom);
   }
@@ -421,6 +472,9 @@
       }
 
       let before = problems.length;
+      await checkDashboardChart(docs['dashboard.html'].html);
+      lines.push('dashboard chart: ' + (problems.length === before ? 'ok' : 'проблемы'));
+      before = problems.length;
       await checkPortal();
       lines.push('portal.html: ' + (problems.length === before ? 'ok' : 'проблемы'));
       before = problems.length;
