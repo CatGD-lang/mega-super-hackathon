@@ -318,6 +318,22 @@
           doc.querySelector('.chart-axis span').textContent.replace(/\s/g, '') !== '10000') {
         fail(name, 'четыре дня не растянуты по ширине или шкала не соответствует данным');
       }
+      const tip = doc.querySelector('.chart-tooltip');
+      const wrap = cols[1].querySelector('.chart-bar-wrap');
+      wrap.dispatchEvent(new win.PointerEvent('pointerenter'));
+      const tipRect = tip.getBoundingClientRect();
+      const barRect = cols[1].querySelector('.chart-bar').getBoundingClientRect();
+      if (tip.hidden || tip.querySelector('.chart-tooltip-date').textContent !== '16.12' ||
+          tip.querySelector('.chart-tooltip-value').textContent.replace(/\s/g, '') !== '5600' ||
+          tipRect.bottom >= barRect.top || !cols[1].classList.contains('chart-col-active')) {
+        fail(name, 'подсказка не показывает дату и число над активным столбцом');
+      }
+      wrap.dispatchEvent(new win.PointerEvent('pointerleave'));
+      if (!tip.hidden) fail(name, 'подсказка не скрылась после ухода курсора');
+      cols[1].focus();
+      if (tip.hidden) fail(name, 'подсказка не открылась с клавиатуры');
+      cols[1].dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape' }));
+      if (!tip.hidden) fail(name, 'Escape не закрыл подсказку');
       data.daily = daily.map(day => ({ ...day, total: 0 }));
       await win.ShieldLive.pages.dashboard({ ...MOCK_ME, permissions: ['dashboard'] });
       const empty = doc.querySelector('.chart-card .empty-state');
