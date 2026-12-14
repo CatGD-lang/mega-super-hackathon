@@ -8,7 +8,7 @@ import aiosqlite
 
 from app import __version__
 from app.db.factory import StoreBundle
-from app.handlers.commands import cmd_health, cmd_help, cmd_id, cmd_ping, cmd_start
+from app.handlers.commands import cmd_help, cmd_id, cmd_ping, cmd_start
 from app.handlers.membership import on_bot_membership
 from app.texts import ru
 
@@ -47,7 +47,7 @@ async def test_start_and_help() -> None:
 
     await cmd_help(message)
     assert "/id" in message.answers[1]
-    assert "/health" in message.answers[1]
+    assert "/ping" in message.answers[1]
 
 
 async def test_start_in_private_shows_portal(db: aiosqlite.Connection) -> None:
@@ -73,23 +73,6 @@ async def test_ping_and_id() -> None:
     assert "-1001" in message.answers[1]
     assert "42" in message.answers[1]
     assert "supergroup" in message.answers[1]
-
-
-async def test_health_ok(db: aiosqlite.Connection) -> None:
-    message = FakeMessage()
-    await cmd_health(message, db)
-    assert "ok" in message.answers[0]
-    assert "Чатов" in message.answers[0]
-
-
-async def test_health_reports_db_failure() -> None:
-    class BrokenDB:
-        def execute(self, *args: object, **kwargs: object) -> None:
-            raise RuntimeError("db is down")
-
-    message = FakeMessage()
-    await cmd_health(message, BrokenDB())  # type: ignore[arg-type]
-    assert message.answers == [ru.HEALTH_FAIL]
 
 
 async def test_membership_add_and_remove(bundle: StoreBundle) -> None:

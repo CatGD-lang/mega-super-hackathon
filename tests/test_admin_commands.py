@@ -12,7 +12,6 @@ from app.db.repositories import Repositories
 from app.handlers.commands import (
     cmd_banduration,
     cmd_check,
-    cmd_diag,
     cmd_editpolicy,
     cmd_lastlog,
     cmd_mode,
@@ -520,28 +519,3 @@ async def test_lastlog_empty_and_usage(db: aiosqlite.Connection) -> None:
 
     await cmd_lastlog(message, CommandObject(args="abc"), FakeBot(), repos)  # type: ignore[arg-type]
     assert message.answers[-1] == ru.LASTLOG_USAGE
-
-
-async def test_diag_reports_rules_lists_and_rights(db: aiosqlite.Connection) -> None:
-    repos = Repositories.from_connection(db)
-    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
-    message = FakeMessage()
-
-    await cmd_diag(message, FakeBot(), db, repos)  # type: ignore[arg-type]
-
-    text = message.answers[-1]
-    assert "administrator" in text
-    assert "Правил" in text
-    assert "Запрещённых доменов" in text
-    assert message.answers[-1] != ru.DIAG_BOT_MISSING
-
-
-async def test_diag_warns_when_bot_is_not_admin(db: aiosqlite.Connection) -> None:
-    repos = Repositories.from_connection(db)
-    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
-    message = FakeMessage()
-    bot = FakeBot(bot_status="member", can_delete=False, can_restrict=False)
-
-    await cmd_diag(message, bot, db, repos)  # type: ignore[arg-type]
-
-    assert message.answers[-1] == ru.DIAG_BOT_MISSING

@@ -145,12 +145,6 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!айди",
     ),
     CommandSpec(
-        "health",
-        ru=("здоровье",),
-        summary="состояние БД",
-        example="/health",
-    ),
-    CommandSpec(
         "check",
         ru=("проверка",),
         access=AUD,
@@ -180,13 +174,6 @@ COMMANDS: tuple[CommandSpec, ...] = (
         summary="последние события модерации",
         args="[1-20]",
         example="!журнал 10",
-    ),
-    CommandSpec(
-        "diag",
-        ru=("диагностика", "диаг"),
-        access=AUD,
-        summary="диагностика и права бота",
-        example=".диаг",
     ),
     CommandSpec(
         "wl",
