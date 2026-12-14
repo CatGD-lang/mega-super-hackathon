@@ -290,6 +290,9 @@ def create_app(
         return {
             "authenticated": True,
             "telegram_id": telegram_id,
+            "display_name": (await portal.get_profile(conn, telegram_id) or {}).get(
+                "display_name"
+            ),
             "orgs": orgs,
             "active_org_id": active_org_id,
             "role_key": role_key,
@@ -409,6 +412,20 @@ def create_app(
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             await portal.select_org(conn, session["token"], int(org["id"]), session["telegram_id"])
         return {**org, "active": True}
+
+    @app.patch("/api/orgs/{org_id}")
+    async def rename_org(org_id: int, body: OrgBody, request: Request) -> dict[str, Any]:
+        """Переименовать организацию: владелец или право ``settings``."""
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _require_session(conn, request)
+            try:
+                org = await portal.rename_org(
+                    conn, org_id, session["telegram_id"], body.name
+                )
+            except portal.PortalError as exc:
+                status = 403 if exc.code == "forbidden" else 400
+                raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return org
 
     @app.post("/api/orgs/{org_id}/select")
     async def select_org(org_id: int, request: Request) -> dict[str, Any]:

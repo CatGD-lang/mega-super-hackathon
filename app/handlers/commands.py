@@ -19,6 +19,7 @@ from app import __version__
 from app.analysis.lists import load_link_lists
 from app.analysis.rules import load_ruleset
 from app.commands import Access, bind_commands, get_spec, handler, render_help
+from app.db.contract.protocol import PortalStore
 from app.db.repositories import Repositories
 from app.filters.roles import ensure_allowed
 from app.handlers import portal as portal_flow
@@ -90,9 +91,14 @@ async def _allowed(message: Message, bot: Bot, name: str, access: Access | None)
 
 
 @handler("start")
-async def cmd_start(message: Message, app_settings: Settings | None = None) -> None:
+async def cmd_start(
+    message: Message,
+    app_settings: Settings | None = None,
+    portal_store: PortalStore | None = None,
+) -> None:
     if message.chat.type == "private":
         user_id = message.from_user.id if message.from_user else "—"
+        await _remember_profile(message, portal_store)
         site_url = app_settings.site_url if app_settings is not None else DEFAULT_SITE_URL
         await message.answer(
             ru.PORTAL_START.format(version=__version__, user_id=user_id, site_url=site_url),
@@ -100,6 +106,22 @@ async def cmd_start(message: Message, app_settings: Settings | None = None) -> N
         )
         return
     await message.answer(ru.START.format(version=__version__))
+
+
+async def _remember_profile(message: Message, portal_store: PortalStore | None) -> None:
+    """Сохранить first_name/last_name из доверенного Telegram update.
+
+    Сбой БД не должен ломать /start: имя — украшение панели, а не вход.
+    """
+    user = message.from_user
+    if user is None or portal_store is None:
+        return
+    try:
+        await portal_store.touch_profile(
+            user.id, first_name=user.first_name, last_name=user.last_name
+        )
+    except Exception:  # noqa: BLE001 - /start обязан ответить даже при сбое БД
+        logging.getLogger(__name__).exception("portal: не удалось сохранить имя %s", user.id)
 
 
 @handler("help")

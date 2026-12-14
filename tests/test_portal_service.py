@@ -232,3 +232,65 @@ async def test_members_feed_reflects_invites(db) -> None:
     members = await portal.members(db, org["id"])
     assert {int(item["telegram_id"]) for item in members} == {OWNER, MEMBER}
     assert {item["role_key"] for item in members} == {"owner", "analyst"}
+
+
+async def test_rename_org_owner_and_settings_permission(db) -> None:
+    org = await portal.create_org(db, OWNER, "Старое имя")
+    renamed = await portal.rename_org(db, org["id"], OWNER, "  Новое имя  ")
+    assert renamed["name"] == "Новое имя"
+    assert (await portal.get_org(db, org["id"]))["name"] == "Новое имя"
+
+    # Право settings есть у admin-пресета: переименование разрешено.
+    await portal.register_account(db, MEMBER, "secret123")
+    code = await portal.create_invite_code(db, org["id"], OWNER, "admin")
+    await portal.redeem_code(db, code["code"], MEMBER)
+    await portal.rename_org(db, org["id"], MEMBER, "Имя от админа")
+    assert (await portal.get_org(db, org["id"]))["name"] == "Имя от админа"
+
+
+async def test_rename_org_rejects_foreign_tenant_and_empty_name(db) -> None:
+    org = await portal.create_org(db, OWNER, "Своя")
+    foreign = await portal.create_org(db, MEMBER, "Чужая")
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.rename_org(db, org["id"], MEMBER, "Взлом")
+    assert error.value.code == "forbidden"
+    assert (await portal.get_org(db, org["id"]))["name"] == "Своя"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.rename_org(db, foreign["id"], MEMBER, "   ")
+    assert error.value.code == "bad_name"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.rename_org(db, foreign["id"], MEMBER, "x" * (portal.MAX_ORG_NAME + 1))
+    assert error.value.code == "bad_name"
+
+
+async def test_profile_comes_from_telegram_parts(db) -> None:
+    saved = await portal.touch_profile(
+        db, OWNER, first_name=" Ирина ", last_name="Соколова"
+    )
+    assert saved["display_name"] == "Ирина Соколова"
+
+    profile = await portal.get_profile(db, OWNER)
+    assert profile is not None
+    assert profile["first_name"] == "Ирина"
+    assert profile["last_name"] == "Соколова"
+    assert profile["display_name"] == "Ирина Соколова"
+
+    # Повторное касание обновляет имя, а не дублирует строку.
+    await portal.touch_profile(db, OWNER, first_name="Ирина", last_name="Петрова")
+    assert (await portal.get_profile(db, OWNER))["display_name"] == "Ирина Петрова"
+
+    with pytest.raises(portal.PortalError) as error:
+        await portal.touch_profile(db, OWNER, first_name=" ", last_name="")
+    assert error.value.code == "bad_name"
+
+
+async def test_profile_falls_back_to_seen_users(db) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.seen_users.touch(1, OWNER, username="irina", full_name="Ирина Соколова")
+    profile = await portal.get_profile(db, OWNER)
+    assert profile is not None
+    assert profile["display_name"] == "Ирина Соколова"
+    assert await portal.get_profile(db, 999) is None

@@ -34,6 +34,9 @@ import aiosqlite
 from app.services import auth
 
 MAX_ORGS_PER_OWNER = 10
+MAX_ORG_NAME = 120
+# Части имени Telegram: ограничение колонки и разумный запас для UI.
+MAX_PROFILE_PART = 64
 CONNECT_CODE_TTL = 5 * 60
 INVITE_CODE_TTL = 7 * 24 * 60 * 60
 # TTL сессии — один источник истины: ``app.services.auth``. Раньше здесь было
@@ -348,6 +351,130 @@ async def get_org(conn: aiosqlite.Connection, org_id: int) -> dict[str, Any] | N
     async with conn.execute("SELECT * FROM portal_orgs WHERE id = ?", (org_id,)) as cur:
         row = await cur.fetchone()
     return _org_dict(row) if row else None
+
+
+def _clean_org_name(name: str | None) -> str:
+    """Проверить новое название организации (переименование, не создание)."""
+    clean = (name or "").strip()
+    if not clean:
+        raise PortalError("bad_name", "название организации не может быть пустым")
+    if len(clean) > MAX_ORG_NAME:
+        raise PortalError("bad_name", f"название не длиннее {MAX_ORG_NAME} символов")
+    return clean
+
+
+async def rename_org(
+    conn: aiosqlite.Connection,
+    org_id: int,
+    telegram_id: int,
+    name: str | None,
+    *,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Переименовать организацию: владелец или обладатель права ``settings``.
+
+    Проверка идёт по ``org_id`` из пути и ``telegram_id`` сессии, поэтому чужой
+    тенант получает ``forbidden``: ``ensure_permission`` не находит членство.
+    """
+    await ensure_permission(conn, org_id, telegram_id, PERM_SETTINGS)
+    clean = _clean_org_name(name)
+    await conn.execute(
+        "UPDATE portal_orgs SET name = ? WHERE id = ?",
+        (clean, int(org_id)),
+    )
+    await conn.commit()
+    org = await get_org(conn, org_id)
+    if org is None:  # pragma: no cover - строка существует, раз право сработало
+        raise PortalError("org_missing", "организация не найдена")
+    return org
+
+
+# --- Профиль аккаунта ---------------------------------------------------------
+#
+# Имя приходит только из доверенного Telegram update (``User.first_name`` /
+# ``User.last_name``): веб-форма не может его подставить. Если строки нет,
+# ``get_profile`` берёт последнее известное ``seen_users.full_name`` — это
+# тоже запись из Telegram, а не произвольная подпись.
+
+
+def _clean_name_part(value: str | None) -> str:
+    return (value or "").strip()[:MAX_PROFILE_PART]
+
+
+async def touch_profile(
+    conn: aiosqlite.Connection,
+    telegram_id: int,
+    *,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Сохранить имя из Telegram update и вернуть актуальный профиль."""
+    telegram_id = normalize_telegram_id(telegram_id)
+    first = _clean_name_part(first_name)
+    last = _clean_name_part(last_name)
+    if not first and not last:
+        raise PortalError("bad_name", "пустое имя профиля")
+    await conn.execute(
+        """
+        INSERT INTO portal_profiles(telegram_id, first_name, last_name, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(telegram_id) DO UPDATE SET
+            first_name = excluded.first_name,
+            last_name  = excluded.last_name,
+            updated_at = excluded.updated_at
+        """,
+        (telegram_id, first, last, _now(now)),
+    )
+    await conn.commit()
+    return {
+        "telegram_id": telegram_id,
+        "first_name": first,
+        "last_name": last,
+        "display_name": " ".join(part for part in (first, last) if part),
+    }
+
+
+async def get_profile(conn: aiosqlite.Connection, telegram_id: int) -> dict[str, Any] | None:
+    """Имя для верхней панели или ``None`` (тогда фронт покажет «Аккаунт»)."""
+    telegram_id = int(telegram_id)
+    async with conn.execute(
+        "SELECT first_name, last_name FROM portal_profiles WHERE telegram_id = ?",
+        (telegram_id,),
+    ) as cur:
+        row = await cur.fetchone()
+    display = ""
+    if row is not None:
+        display = " ".join(
+            part for part in (row["first_name"], row["last_name"]) if part
+        ).strip()
+    if not display:
+        # Фолбэк для аккаунтов, у которых ещё не было /start после релиза:
+        # последняя запись имени из Telegram в любом чате.
+        async with conn.execute(
+            "SELECT full_name FROM seen_users "
+            "WHERE user_id = ? AND full_name <> '' "
+            "ORDER BY last_seen DESC LIMIT 1",
+            (telegram_id,),
+        ) as cur:
+            fallback = await cur.fetchone()
+        if fallback is None:
+            return None
+        display = str(fallback["full_name"]).strip()
+        if not display:
+            return None
+        return {
+            "telegram_id": telegram_id,
+            "first_name": "",
+            "last_name": "",
+            "display_name": display,
+        }
+    return {
+        "telegram_id": telegram_id,
+        "first_name": row["first_name"],
+        "last_name": row["last_name"],
+        "display_name": display,
+    }
 
 
 async def get_membership(conn: aiosqlite.Connection, org_id: int, telegram_id: int) -> str | None:
