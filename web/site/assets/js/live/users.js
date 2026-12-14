@@ -64,10 +64,13 @@
         ui.table(
           ["Участник", "Username", "Роль", "Варны", "Наказания", "Последняя активность"],
           items.map(function (item) {
+            var role = item.telegram_chat_status === "creator" ? "Владелец чата"
+              : item.telegram_chat_status === "administrator" ? "Администратор чата"
+              : item.staff_role || "участник";
             return [
               item.full_name || "ID " + item.user_id,
               item.username ? "@" + item.username : "—",
-              item.staff_role || "участник",
+              role,
               fmt.number(item.warnings_active || 0),
               fmt.number(item.punishments_active || 0),
               fmt.dateTime(item.last_seen),

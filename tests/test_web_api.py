@@ -36,6 +36,7 @@ async def seeded(db, tmp_path):
     await repos.filters.upsert(CHAT_ID, "keywords", weight=1.2, threshold=40)
     await repos.chats.update(CHAT_ID, mode="auto")
     await repos.seen_users.touch(CHAT_ID, 555, username="ivan", full_name="Иван", now=base - 900)
+    await repos.chat_roles.set(CHAT_ID, 555, "administrator", is_admin=True, now=base - 900)
     await repos.warnings.add(CHAT_ID, 555, reason="спам", now=base - 800)
     e_block = await repos.events.add(
         CHAT_ID,
@@ -203,6 +204,8 @@ def test_users_and_punishments(client) -> None:
     assert users["total"] == 1
     user = users["items"][0]
     assert user["username"] == "ivan"
+    assert user["telegram_chat_status"] == "administrator"
+    assert user["staff_role"] is None
     assert user["warnings_active"] == 1
 
     puns = client.get("/api/punishments").json()
