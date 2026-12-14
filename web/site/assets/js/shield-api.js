@@ -4,14 +4,13 @@
  * подставляет организацию в шапку и сайдбар и даёт маленький набор
  * UI-хелперов, чтобы страницы рисовали данные в существующих CSS-классах.
  *
- * Демо-режим (вход demo123 на index.html) не трогается: если реальной
- * сессии нет, а демо-флаг есть, страницы остаются синтетическими.
+ * Без реальной сессии страницы не показываются: клиент уводит на вход
+ * (portal.html), а 401 во время работы считается протухшей сессией.
  */
 (function () {
   "use strict";
 
   var base = document.documentElement.getAttribute("data-api") || "/api";
-  var DEMO_KEY = "shield_static_session";
 
   var ROLE_LABELS = {
     owner: "Владелец",
@@ -25,14 +24,6 @@
     review: { label: "Карантин", kind: "amber" },
     block: { label: "Заблокировано", kind: "red" },
   };
-
-  function demoMode() {
-    try {
-      return Boolean(JSON.parse(localStorage.getItem(DEMO_KEY) || "null"));
-    } catch (error) {
-      return false;
-    }
-  }
 
   // --- Ошибки в формате ProblemDetail ----------------------------------
   //
@@ -549,14 +540,9 @@
       }
     );
 
-    var gov = document.querySelector(".topbar-gov");
-    if (gov) {
-      gov.innerHTML = "";
-      gov.className = "badge badge-green topbar-gov";
-      gov.appendChild(el("span", "badge-dot"));
-      gov.appendChild(document.createTextNode("данные из БД"));
-      gov.title = "Данные читаются из базы бота";
-    }
+    Array.prototype.forEach.call(document.querySelectorAll(".topbar-gov"), function (node) {
+      node.remove();
+    });
 
     // Имя из доверенного Telegram-профиля. Telegram ID в панели не показываем:
     // без имени (ещё не было /start) — нейтральная подпись, а не цифры.
@@ -622,18 +608,16 @@
       me = data;
       if (data && data.authenticated) {
         applyShell(data);
-      } else if (!demoMode()) {
+      } else {
         window.location.replace("portal.html");
       }
       return data;
     })
     .catch(function (error) {
-      if (!demoMode()) {
-        banner(
-          "API недоступен: " + (error.detail || error.message) + ". Проверьте, что сервер запущен.",
-          "error"
-        );
-      }
+      banner(
+        "API недоступен: " + (error.detail || error.message) + ". Проверьте, что сервер запущен.",
+        "error"
+      );
       return { authenticated: false, orgs: [], permissions: [] };
     });
 
@@ -644,7 +628,6 @@
     on: on,
     emit: emit,
     errorInfo: errorInfo,
-    demoMode: demoMode,
     activeOrg: activeOrg,
     roleLabel: roleLabel,
     can: can,

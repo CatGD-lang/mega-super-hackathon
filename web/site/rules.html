@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="Щит-Контур — AI-премодерация и защита от угроз. Демонстрационный веб-кабинет.">
+  <meta name="description" content="Щит-Контур — AI-премодерация и защита от угроз. Кабинет организации.">
   <title>Правила и страйки — Щит-Контур</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563c9'/%3E%3Cpath d='M16 5l9 3.4v5.9c0 5.4-3.6 9.4-9 11.7-5.4-2.3-9-6.3-9-11.7V8.4L16 5z' fill='white'/%3E%3Cpath d='m12 16 2.7 2.7L21 12' fill='none' stroke='%232563c9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="assets/css/app.css">
@@ -33,8 +33,7 @@
         <div class="sidebar-tenant-label">Текущий чат</div>
         <div class="sidebar-tenant-name">Академия ТОП</div>
         <div class="sidebar-tenant-meta">
-          <span class="badge badge-gov">демо</span>
-          <span class="sidebar-plan">синтетические данные</span>
+          <span class="sidebar-plan"></span>
         </div>
       </div>
 
@@ -50,8 +49,6 @@
         <a class="nav-item" href="quarantine.html">
           <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-quarantine"></use></svg></span>
           <span class="nav-text">Карантин</span>
-          
-          <span class="nav-count" title="Ожидают решения">7</span>
           
         </a>
         
@@ -85,22 +82,10 @@
           
         </a>
         
-        <a class="nav-item" href="playground.html">
-          <span class="nav-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-playground"></use></svg></span>
-          <span class="nav-text">Live-стенд</span>
-          
-        </a>
-        
       </nav>
 
-      <div class="sidebar-demo">
-        <div class="sidebar-demo-title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-info"></use></svg> Демо-режим</div>
-        <p>Синтетические данные и имитация действий. Внешние сервисы не требуются — стенд работает автономно.</p>
-        <button class="link-btn" type="button" data-demo="Демо-сценарий: вход → обзор → карантин → live-стенд → вебхук. Все переходы доступны в меню.">Как проходит показ <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-arrow-right"></use></svg></button>
-      </div>
-
       <div class="sidebar-foot">
-        <span class="sidebar-version">v0.2.0 · демо</span>
+        <span class="sidebar-version">v0.2.0</span>
         <span class="sidebar-status"><span class="live-dot"></span> Контур доступен</span>
       </div>
     </aside>
@@ -123,13 +108,6 @@
         <div class="topbar-right">
           
 
-          <span class="badge badge-gov topbar-gov" title="Все данные на страницах синтетические"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg> демо: синтетические данные</span>
-
-          <span class="live-pill" title="Демонстрационный поток активен">
-            <span class="live-dot"></span>
-            <span>Live</span>
-          </span>
-
           <div class="topbar-user" title="admin@academy-top.ru · Админ чата">
             <span class="avatar">ИС</span>
             <span class="user-meta">
@@ -138,7 +116,7 @@
             </span>
           </div>
 
-          <a class="btn btn-ghost btn-sm logout-btn" href="index.html" title="Выйти из кабинета">
+          <a class="btn btn-ghost btn-sm logout-btn" href="portal.html" title="Выйти из кабинета">
             <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-logout"></use></svg>
             <span class="logout-text">Выйти</span>
           </a>
@@ -155,10 +133,10 @@
           <div class="page-actions">
             
   <span class="badge badge-slate"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-file"></use></svg> Политика v12</span>
-  <button class="btn btn-secondary btn-sm" type="button" data-confirm data-confirm-title="Сбросить настройки?" data-confirm-text="Пороги, детекторы и лестница вернутся к значениям по умолчанию платформы «Щит-Контур»." data-confirm-done="Настройки сброшены к демо-значениям по умолчанию." data-reload-after-confirm>
+  <button class="btn btn-secondary btn-sm" type="button" data-confirm data-confirm-title="Сбросить настройки?" data-confirm-text="Пороги, детекторы и лестница вернутся к значениям по умолчанию платформы «Щит-Контур»." data-confirm-done="Настройки сброшены к значениям по умолчанию." data-reload-after-confirm>
     <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-reset"></use></svg> Сбросить
   </button>
-  <button class="btn btn-primary btn-sm" type="button" data-demo="Сохранение правил будет доступно в рабочей версии.">
+  <button class="btn btn-primary btn-sm" type="button">
     <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-check"></use></svg> Сохранить изменения
   </button>
 
@@ -400,7 +378,7 @@
                 <td><span class="cell-main">Предупреждение</span></td>
                 <td>без ограничений</td>
                 <td class="cell-sub">первое нарушение</td>
-                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button">Настроить</button></td>
               </tr>
               
               <tr>
@@ -408,7 +386,7 @@
                 <td><span class="cell-main">Мут</span></td>
                 <td>1 час</td>
                 <td class="cell-sub">повторное нарушение</td>
-                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button">Настроить</button></td>
               </tr>
               
               <tr>
@@ -416,7 +394,7 @@
                 <td><span class="cell-main">Мут</span></td>
                 <td>24 часа</td>
                 <td class="cell-sub">повторное нарушение</td>
-                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button">Настроить</button></td>
               </tr>
               
               <tr>
@@ -424,7 +402,7 @@
                 <td><span class="cell-main">Бан в канале</span></td>
                 <td>7 дней</td>
                 <td class="cell-sub">повторное нарушение</td>
-                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button">Настроить</button></td>
               </tr>
               
               <tr>
@@ -432,14 +410,14 @@
                 <td><span class="cell-main">Глобальный бан</span></td>
                 <td>бессрочно</td>
                 <td class="cell-sub">глобальный бан</td>
-                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button" data-demo="Редактирование шага лестницы будет доступно после подключения tenant_policies.">Настроить</button></td>
+                <td class="cell-tail"><button class="btn btn-ghost btn-xs" type="button">Настроить</button></td>
               </tr>
               
             </tbody>
           </table>
         </div>
         <div class="ladder-actions">
-          <button class="btn btn-secondary btn-sm" type="button" data-demo="Добавление шага в демо имитируется."><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg> Добавить шаг</button>
+          <button class="btn btn-secondary btn-sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg> Добавить шаг</button>
           <span class="form-note"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-clock"></use></svg> Изменения вступят в силу после сохранения политики.</span>
         </div>
       </div>
@@ -521,9 +499,8 @@
       <div class="card-body">
         <div class="callout callout-warning callout-flush">
           <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>
-          <p><strong>Осторожно с порогами.</strong> Снижение границы block увеличит число удалений. Перед демонстрацией проверьте пресеты на Live-стенде.</p>
+          <p><strong>Осторожно с порогами.</strong> Снижение границы block увеличит число удалений. Перед изменением проверьте пресеты на тестовых сообщениях.</p>
         </div>
-        <a class="btn btn-ghost btn-sm btn-block" href="playground.html"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-playground"></use></svg> Проверить на стенде</a>
       </div>
     </section>
   </aside>
@@ -532,8 +509,8 @@
       </main>
 
       <footer class="app-footer">
-        <span>© 2026 «Щит-Контур». Демонстрационный контур AI-премодерации.</span>
-        <span class="footer-meta">Данные синтетические · v0.2.0</span>
+        <span>© 2026 «Щит-Контур». AI-премодерация и защита от угроз.</span>
+        <span class="footer-meta">v0.2.0</span>
       </footer>
     </div>
   </div>
@@ -546,7 +523,7 @@
         <button class="icon-btn" type="button" data-modal-close aria-label="Закрыть"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>
       </div>
       <div class="modal-body">
-        <p id="confirm-text" class="text-secondary">В демо-режиме действие будет только имитировано.</p>
+        <p id="confirm-text" class="text-secondary">Проверьте действие перед подтверждением.</p>
       </div>
       <div class="modal-foot">
         <button class="btn btn-secondary" type="button" data-modal-close>Отмена</button>
@@ -626,6 +603,5 @@
   <script src="assets/js/live-core.js" defer></script>
   <script src="assets/js/live/rules.js" defer></script>
 
-  <script src="assets/js/static-demo.js"></script>
 </body>
 </html>

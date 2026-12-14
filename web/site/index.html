@@ -1,234 +1,37 @@
-
 <!DOCTYPE html>
 <html lang="ru">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="Вход в демонстрационный веб-кабинет «Щит-Контур».">
-  <title>Вход — Щит-Контур</title>
+  <meta name="description" content="«Щит-Контур» — вход в кабинет организации.">
+  <meta http-equiv="refresh" content="0; url=portal.html">
+  <link rel="canonical" href="portal.html">
+  <title>Щит-Контур — вход в кабинет</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563c9'/%3E%3Cpath d='M16 5l9 3.4v5.9c0 5.4-3.6 9.4-9 11.7-5.4-2.3-9-6.3-9-11.7V8.4L16 5z' fill='white'/%3E%3Cpath d='m12 16 2.7 2.7L21 12' fill='none' stroke='%232563c9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="assets/css/app.css">
+  <style>
+    .redirect-shell { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+    .redirect-card { max-width: 420px; text-align: center; background: var(--surface); border: 1px solid var(--line);
+      border-radius: var(--radius); box-shadow: var(--shadow-sm); padding: 32px 28px; }
+    .redirect-card svg { width: 44px; height: 48px; color: var(--accent); }
+    .redirect-card h1 { margin: 14px 0 8px; font-size: 20px; color: var(--navy); }
+    .redirect-card p { margin: 0 0 20px; color: var(--text-2); font-size: 14px; line-height: 1.55; }
+  </style>
 </head>
-<body class="auth-body">
-  <a class="skip-link" href="#login-form">Перейти к форме входа</a>
-
-  <main class="login-shell">
-    <section class="login-brand-panel">
-      <svg class="login-watermark" viewBox="0 0 420 460" aria-hidden="true">
-        <path d="M210 18 384 86v118c0 106-68 185-174 228C114 389 46 310 46 204V86L210 18Z" fill="none" stroke="currentColor" stroke-width="2"/>
-        <path d="M210 64 344 118v86c0 78-50 136-134 170-84-34-134-92-134-170v-86L210 64Z" fill="none" stroke="currentColor" stroke-width="1.4"/>
-        <path d="m154 232 38 38 78-80" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<body>
+  <main class="redirect-shell">
+    <section class="redirect-card" aria-live="polite">
+      <svg viewBox="0 0 40 44" fill="none" aria-hidden="true">
+        <path d="M20 2.5 36 8.5v11.8c0 10.2-6.6 17.7-16 21.2C10.6 38 4 30.5 4 20.3V8.5L20 2.5Z" fill="currentColor"/>
+        <path d="m14.5 21.5 3.6 3.6 7.4-7.4" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
-
-      <div class="login-brand-top">
-        <span class="brand-mark">
-          <svg class="brand-shield" viewBox="0 0 40 44" fill="none" aria-hidden="true">
-            <path d="M20 2.5 36 8.5v11.8c0 10.2-6.6 17.7-16 21.2C10.6 38 4 30.5 4 20.3V8.5L20 2.5Z" fill="currentColor"/>
-            <path d="M20 7.5 31.5 11.8v8.5c0 7.2-4.7 12.7-11.5 15.4-6.8-2.7-11.5-8.2-11.5-15.4v-8.5L20 7.5Z" fill="#ffffff" fill-opacity=".14"/>
-            <path d="m14.5 21.5 3.6 3.6 7.4-7.4" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </span>
-        <span class="brand-text">
-          <span class="brand-name">Щит-Контур</span>
-          <span class="brand-sub">AI-премодерация и защита от угроз</span>
-        </span>
-      </div>
-
-      <div class="login-brand-content">
-        <span class="badge badge-gov-light"><span class="badge-dot"></span>Telegram-бот · разворачивается самостоятельно</span>
-        <h1>Спокойный контроль сообщений в образовательных сообществах</h1>
-        <p>Бот проверяет сообщения в группах, куда его добавили администратором, объясняет вердикты и оставляет людям решения, которые требуют контекста. Python, aiogram 3 и SQLite, без внешних LLM.</p>
-        <p><strong>Бесплатно для всех: школ, организаций и частных чатов.</strong></p>
-
-        <ul class="login-features">
-          <li>
-            <span class="login-feature-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-bolt"></use></svg></span>
-            <span><strong>Правила и пороги чата</strong><small>Нормализация текста, правила с весами, проверка ссылок. Review от 30, block от 70.</small></span>
-          </li>
-          <li>
-            <span class="login-feature-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-quarantine"></use></svg></span>
-            <span><strong>Ручная проверка</strong><small>Карточка админам: оставить, удалить, предупредить, мут, кик, бан.</small></span>
-          </li>
-          <li>
-            <span class="login-feature-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-graph"></use></svg></span>
-            <span><strong>Ссылки и пересылки</strong><small>Инвайты t.me/+, сокращатели, обфускация, белые и чёрные списки доменов.</small></span>
-          </li>
-          <li>
-            <span class="login-feature-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-webhook"></use></svg></span>
-            <span><strong>Варны и журнал</strong><small>Эскалация «предупреждение → мут → бан», журнал событий и канал-журнал.</small></span>
-          </li>
-        </ul>
-      </div>
-
-      <div class="login-metrics" aria-label="Показатели демо-контура">
-        <div class="login-metric">
-          <span class="login-metric-value">3</span>
-          <span class="login-metric-label">демо-чата</span>
-        </div>
-        <div class="login-metric">
-          <span class="login-metric-value">7</span>
-          <span class="login-metric-label">каналов «Академии ТОП»</span>
-        </div>
-        <div class="login-metric">
-          <span class="login-metric-value">24 651</span>
-          <span class="login-metric-label">сообщение за сутки</span>
-        </div>
-        <div class="login-metric">
-          <span class="login-metric-value">74,7%</span>
-          <span class="login-metric-label">вердикт allow</span>
-        </div>
-      </div>
-
-      <div class="login-brand-foot">
-        <span><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg> Демо: синтетические данные. Не является промышленной системой.</span>
-        <span>v0.2.0</span>
-      </div>
-    </section>
-
-    <section class="login-form-panel">
-      <div class="login-form-wrap">
-        <div class="login-form-head">
-          <span class="badge badge-blue"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-user"></use></svg> Вход в кабинет</span>
-          <h2>Вход для сотрудников</h2>
-          <p>Используйте демо-аккаунт или данные, выданные администратором чата.</p>
-        </div>
-
-        
-
-        <form class="login-form" id="login-form" method="post" action="index.html" autocomplete="on">
-          <input type="hidden" name="csrf_token" value="oUQTfGwrKQ1Lrsy-lll0ZmFcIAr9eNmZ17SgIFRnpe4">
-          <div class="field">
-            <label for="email">Рабочая почта</label>
-            <div class="input-with-icon">
-              <span class="input-icon" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-mail"></use></svg></span>
-              <input class="input" type="email" id="email" name="email" value="" placeholder="name@organization.ru" autocomplete="username" required>
-            </div>
-          </div>
-
-          <div class="field">
-            <div class="field-label-row">
-              <label for="password">Пароль</label>
-              <span class="field-hint">демо-пароль: <code>demo123</code></span>
-            </div>
-            <div class="input-with-icon input-with-action">
-              <span class="input-icon" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg></span>
-              <input class="input" type="password" id="password" name="password" placeholder="Введите пароль" autocomplete="current-password" required>
-              <button class="input-action" type="button" data-toggle-password="password" aria-label="Показать пароль" title="Показать пароль"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-eye"></use></svg></button>
-            </div>
-          </div>
-
-          <button class="btn btn-primary btn-block btn-lg" type="submit">
-            Войти в кабинет
-            <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-arrow-right"></use></svg>
-          </button>
-        </form>
-
-        <div class="login-note" style="margin-top: 12px">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-user"></use></svg>
-          <span>Регистрация по Telegram ID: <a href="portal.html">создать аккаунт организации</a>.
-            ID присылает бот в личных сообщениях по <code>/start</code>.</span>
-        </div>
-
-        <div class="login-divider"><span>Демо-аккаунты</span></div>
-
-        <div class="demo-accounts">
-          
-          <article class="demo-account">
-            <div class="demo-account-main">
-              <div class="demo-account-top">
-                <span class="badge badge-blue">Админ нескольких чатов</span>
-                <span class="demo-account-tenant">3 демо-чата</span>
-              </div>
-              <div class="demo-account-email">super@shield.local</div>
-              <div class="demo-account-desc">Сергей Кузнецов · Переключение между чатами и демо-сброс</div>
-            </div>
-            <button class="btn btn-ghost btn-sm demo-fill" type="button" data-fill-email="super@shield.local" data-fill-password="demo123">Заполнить</button>
-          </article>
-          
-          <article class="demo-account">
-            <div class="demo-account-main">
-              <div class="demo-account-top">
-                <span class="badge badge-green">Админ чата</span>
-                <span class="demo-account-tenant">Академия ТОП</span>
-              </div>
-              <div class="demo-account-email">admin@academy-top.ru</div>
-              <div class="demo-account-desc">Ирина Соколова · Пользователи, ключи, правила, вебхуки</div>
-            </div>
-            <button class="btn btn-ghost btn-sm demo-fill" type="button" data-fill-email="admin@academy-top.ru" data-fill-password="demo123">Заполнить</button>
-          </article>
-          
-          <article class="demo-account">
-            <div class="demo-account-main">
-              <div class="demo-account-top">
-                <span class="badge badge-amber">Модератор</span>
-                <span class="demo-account-tenant">Академия ТОП</span>
-              </div>
-              <div class="demo-account-email">moderator@academy-top.ru</div>
-              <div class="demo-account-desc">Павел Морозов · Обзор, карантин, журнал и граф</div>
-            </div>
-            <button class="btn btn-ghost btn-sm demo-fill" type="button" data-fill-email="moderator@academy-top.ru" data-fill-password="demo123">Заполнить</button>
-          </article>
-          
-          <article class="demo-account">
-            <div class="demo-account-main">
-              <div class="demo-account-top">
-                <span class="badge badge-slate">Аудитор</span>
-                <span class="demo-account-tenant">Академия ТОП</span>
-              </div>
-              <div class="demo-account-email">auditor@academy-top.ru</div>
-              <div class="demo-account-desc">Елена Ветрова · Только чтение разделов и решений</div>
-            </div>
-            <button class="btn btn-ghost btn-sm demo-fill" type="button" data-fill-email="auditor@academy-top.ru" data-fill-password="demo123">Заполнить</button>
-          </article>
-          
-        </div>
-
-        <div class="extra-accounts">
-          <span class="extra-accounts-label">Другие чаты:</span>
-          
-          <button class="chip chip-sm" type="button" data-fill-email="admin@municipal-pilot.ru" data-fill-password="demo123" title="Мария Лебедева · Админ чата">
-            admin@municipal-pilot.ru
-          </button>
-          
-          <button class="chip chip-sm" type="button" data-fill-email="admin@north-networks.ru" data-fill-password="demo123" title="Артём Белов · Админ чата">
-            admin@north-networks.ru
-          </button>
-          
-        </div>
-
-        <div class="login-note">
-          <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg>
-          <span>Публичная регистрация отключена. Учётные записи создаёт администратор чата. Восстановление пароля в демо недоступно.</span>
-        </div>
-      </div>
-
-      <footer class="login-footer">
-        <span>© 2026 «Щит-Контур»</span>
-        <span>Демо-контур · 05.12.2026</span>
-      </footer>
+      <h1>Щит-Контур</h1>
+      <p>Страница входа переехала в кабинет организации. Если переход не начался автоматически, откройте его вручную.</p>
+      <a class="btn btn-primary" href="portal.html">Перейти к входу</a>
     </section>
   </main>
 
-  <div class="toast-host" id="toast-host" aria-live="polite" aria-atomic="false"></div>
-
-  <svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21.5c4.2-2 7-5.6 7-10V5.8L12 2.5 5 5.8v5.7c0 4.4 2.8 8 7 10Z"/></symbol>
-    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4.1 2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 4.1a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4"/><path d="M12 16.5h.01"/></symbol>
-    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></symbol>
-    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.2 4.2L19 7"/></symbol>
-    <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></symbol>
-    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
-    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
-    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M4 12h16"/><path d="m14 6 6 6-6 6"/></symbol>
-    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 21a7.5 7.5 0 0 1 15 0"/></symbol>
-    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4.5 13.2H11l-1 8.8L19.5 10H13l0-8Z"/></symbol>
-    <symbol id="i-quarantine" viewBox="0 0 24 24"><path d="M12 21.5c4.2-2 7-5.6 7-10V5.8L12 2.5 5 5.8v5.7c0 4.4 2.8 8 7 10Z"/><path d="M12 8v4.2"/><path d="M12 16.1h.01"/></symbol>
-    <symbol id="i-graph" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.4"/><circle cx="18" cy="7" r="2.4"/><circle cx="12" cy="18" r="2.4"/><path d="m8.1 7.2 7.6-.1M7.2 8.1l3.6 7.6M16.6 9.1l-3.5 6.7"/></symbol>
-    <symbol id="i-webhook" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 12h4.5l3-4M13 12l3 4"/></symbol>
-  </svg>
-
-  <script src="assets/js/app.js" defer></script>
-  <script src="assets/js/static-demo.js"></script>
+  <script>window.location.replace("portal.html");</script>
 </body>
 </html>

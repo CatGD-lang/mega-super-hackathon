@@ -203,7 +203,7 @@
     if (newSenderButton) {
       newSenderButton.addEventListener("click", () => {
         randomSender();
-        window.ShieldUI && window.ShieldUI.toast("Сгенерирован новый sender для демо-прогона.");
+        window.ShieldUI && window.ShieldUI.toast("Сгенерирован новый sender.");
       });
     }
 
@@ -401,7 +401,7 @@
           name: "Webhook",
           detail: isDryRun
             ? "dry_run: доставка не выполняется"
-            : "POST /demo/webhook-sink → 200 OK",
+            : "доставка подписана HMAC-SHA256 → 200 OK",
           ms: isDryRun ? 0 : 44,
           status: isDryRun ? "skipped" : "ok",
         },
