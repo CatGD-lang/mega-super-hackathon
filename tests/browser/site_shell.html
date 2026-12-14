@@ -230,13 +230,19 @@
 
   // Монтирует разметку вкладки в скрытый iframe без её скриптов и применяет
   // оболочку через настоящий shield-api поверх mock-сессии.
-  async function mountShell(html) {
+  async function mountPage(html) {
     const frame = document.createElement('iframe');
     frame.style.cssText = 'position:absolute;left:-10000px;top:0;width:1280px;height:900px;border:0';
-    frame.srcdoc = html.replace(/<script\b[\s\S]*?<\/script>/gi, '');
+    frame.srcdoc = html.replace(/<script\b[\s\S]*?<\/script>/gi, '')
+      .replace('<head>', '<head><base href="' + new URL(SITE, location.href).href + '">');
     const loaded = new Promise(resolve => { frame.onload = resolve; });
     document.body.appendChild(frame);
     await loaded;
+    return frame;
+  }
+
+  async function mountShell(html) {
+    const frame = await mountPage(html);
     const win = frame.contentWindow;
     const doc = win.document;
     win.fetch = () => mockResponse(MOCK_ME);
@@ -251,6 +257,30 @@
     const applied = await waitFor(
       () => doc.documentElement.getAttribute('data-live') === '1', 4000);
     return { frame, doc, applied };
+  }
+
+  function verticalGap(upper, lower) {
+    return Math.round(lower.getBoundingClientRect().top - upper.getBoundingClientRect().bottom);
+  }
+
+  function checkSectionSpacing(name, doc, frame) {
+    const main = doc.querySelector('main.content');
+    if (!main) {
+      fail(name, 'нет общего контейнера секций');
+      return;
+    }
+    main.innerHTML = '<header class="page-head">Заголовок</header>' +
+      '<div class="card filter-card">Фильтры</div>' +
+      '<div class="filter-actions"><button hidden>Показать ещё</button></div>' +
+      '<section class="card">Первая секция</section><section class="card">Вторая секция</section>';
+    for (const [width, expected] of [[1280, 24], [390, 18]]) {
+      frame.style.width = width + 'px';
+      const blocks = [...main.children].filter(block => block.getClientRects().length);
+      const gaps = blocks.slice(1).map((block, index) => verticalGap(blocks[index], block));
+      if (blocks.length !== 4 || gaps.some(gap => gap !== expected)) {
+        fail(name, 'отступы при ' + width + 'px: [' + gaps.join(', ') + '], ожидалось три по ' + expected + 'px');
+      }
+    }
   }
 
   async function checkTabShell(name, html) {
@@ -296,6 +326,7 @@
         fail(name, 'после загрузки ссылка «Кабинет организации» не единственная/не на portal.html');
       }
       checkForbiddenText(name + ' (после загрузки)', visibleText(doc.body));
+      checkSectionSpacing(name, doc, frame);
       return {
         nav: navLinks(doc).map(item => item.href + '|' + item.text).join('\n'),
         shell: shellLinks(doc).map(item => item.href + '|' + item.text).join('\n'),
@@ -321,6 +352,22 @@
       fail(PORTAL, 'нет шапки портала');
     }
     checkForbiddenText(PORTAL, visibleText(doc.body));
+
+    const frame = await mountPage(html);
+    try {
+      const page = frame.contentDocument;
+      const account = page.querySelector('#account-view');
+      const panel = page.querySelector('#org-panel');
+      account.hidden = false;
+      panel.hidden = false;
+      for (const [width, expected] of [[1280, 24], [390, 18]]) {
+        frame.style.width = width + 'px';
+        const gap = verticalGap(account.firstElementChild, panel);
+        if (gap !== expected) fail(PORTAL, 'между карточками при ' + width + 'px: ' + gap + 'px вместо ' + expected + 'px');
+      }
+    } finally {
+      frame.remove();
+    }
   }
 
   async function checkIndexRedirect() {
