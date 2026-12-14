@@ -144,3 +144,21 @@ async def test_start_maintenance_is_idempotent(db: aiosqlite.Connection, monkeyp
         assert app._maintenance is first
     finally:
         await app.close()
+
+
+async def test_build_app_wires_feed_actions_consumer(tmp_path, monkeypatch) -> None:
+    """Потребитель очереди создан на своей БД и живёт в maintenance-задаче."""
+    monkeypatch.setenv("SHIELD_STORE", "sqlite")
+    path = tmp_path / "app.db"
+    app = await build_app(make_settings(path))
+    try:
+        consumer = app.feed_actions
+        assert consumer is not None
+        assert consumer.db_path == path
+        app.start_maintenance()
+        assert app._feed_actions_task is not None
+    finally:
+        await app.close()
+    assert app._feed_actions_task is None
+    # Соединение очереди закрыто вместе с приложением.
+    assert consumer._conn is None
