@@ -252,6 +252,23 @@
     await runPolls(() => /удалено/i.test(actionNote('30')));
     check(statusCalls.filter(id => id === queuedId).length >= 2, 'status polled until terminal');
     check(/удалено/i.test(actionNote('30')), 'success text shown after status succeeds');
+    check([...panel('30').querySelectorAll('button')].every(button => button.disabled),
+      'deleted message stays locked');
+
+    actionBtn('20', 'pin').click();
+    await flush();
+    statusPlan['act-' + actionSeq].push({ status: 'succeeded' });
+    await runPolls(() => /Сообщение закреплено/.test(actionNote('20')));
+    check(actionBtn('20', 'pin').disabled && ['unpin', 'mute', 'ban', 'kick', 'delete'].every(
+      action => !actionBtn('20', action).disabled), 'pin success leaves other actions available');
+
+    actionBtn('20', 'unpin').click();
+    await flush();
+    check(JSON.parse(actionPosts[actionPosts.length - 1].init.body).action === 'unpin', 'unpin can be sent after pin');
+    statusPlan['act-' + actionSeq].push({ status: 'succeeded' });
+    await runPolls(() => /Сообщение откреплено/.test(actionNote('20')));
+    check(actionBtn('20', 'unpin').disabled && !actionBtn('20', 'pin').disabled,
+      'unpin success makes pin available again');
 
     // unknown: успех не выдумывается, повтор блокируется.
     actionBtn('10', 'pin').click();
@@ -278,10 +295,10 @@
     statusPlan[failId].push({ status: 'failed' });
     await runPolls(() => /не выполнено/i.test(actionNote('20')));
     check(/не выполнено/i.test(actionNote('20')), 'failed status is reported as failure');
-    check(actionBtn('20', 'unpin').disabled === false, 'failed action can be retried');
+    check(!actionBtn('20', 'pin').disabled, 'failed action can be retried');
 
     // Обрыв опроса: после лимита попыток итог unknown, а не успех.
-    actionBtn('20', 'unpin').click();
+    actionBtn('20', 'pin').click();
     await flush();
     const brokeId = [...Object.keys(statusPlan)].pop();
     statusPlan[brokeId].push({ http: 503 });
