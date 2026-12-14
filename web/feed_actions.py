@@ -28,7 +28,7 @@ import sqlite3
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Literal
 
 import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -123,10 +123,12 @@ async def _check_scope(
     return int(user_id) if user_id is not None else None
 
 
+#: Соединение, сессия и активная организация одного запроса.
+Scope = tuple[aiosqlite.Connection, dict[str, object], int]
+
+
 def feed_actions_router(db_path: Path) -> APIRouter:
     router = APIRouter(prefix="/api/message-feed", tags=["message-feed-actions"])
-
-    Scope = tuple[aiosqlite.Connection, dict[str, object], int]
 
     async def read_scope(request: Request) -> AsyncIterator[Scope]:
         try:
@@ -158,7 +160,7 @@ def feed_actions_router(db_path: Path) -> APIRouter:
     async def enqueue_action(
         body: FeedActionBody,
         request: Request,
-        scope: Annotated[tuple[aiosqlite.Connection, dict[str, object], int], Depends(write_scope)],
+        scope: Scope = Depends(write_scope),  # noqa: B008
         chat_id: int = PathParam(ge=-MAX_BIGINT, le=-1),  # noqa: B008
         message_id: int = PathParam(gt=0, le=MAX_BIGINT),  # noqa: B008
     ) -> JSONResponse:
@@ -213,7 +215,7 @@ def feed_actions_router(db_path: Path) -> APIRouter:
 
     @router.get("/actions/{action_id}")
     async def action_status(
-        scope: Annotated[tuple[aiosqlite.Connection, dict[str, object], int], Depends(read_scope)],
+        scope: Scope = Depends(read_scope),  # noqa: B008
         action_id: int = PathParam(gt=0, le=MAX_BIGINT),  # noqa: B008
     ) -> JSONResponse:
         conn, _session, org_id = scope
