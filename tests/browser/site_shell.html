@@ -265,14 +265,18 @@
     try {
       const win = frame.contentWindow;
       const daily = Array.from({ length: 15 }, (_, i) => ({
-        date: String(i + 10) + '.12', total: [0, 5, 10][i % 3], blocks: 0, reviews: 0,
+        date: (i === 0 ? '30.11' : String(i).padStart(2, '0') + '.12'),
+        total: i === 13 ? 1 : i === 14 ? 23 : 0, blocks: 0, reviews: 0,
       }));
       const data = { days: 14, daily, kpis: { chats_total: 1 } };
       win.fetch = () => mockResponse(data);
-      for (const src of ['live-core.js', 'live/dashboard.js']) {
+      const sourceDoc = new DOMParser().parseFromString(html, 'text/html');
+      const chartScript = [...sourceDoc.querySelectorAll('script[src]')]
+        .map(node => node.getAttribute('src')).find(src => /^assets\/js\/live\/dashboard\.js(?:\?|$)/.test(src));
+      for (const src of ['assets/js/live-core.js', chartScript]) {
         await new Promise((resolve, reject) => {
           const script = doc.createElement('script');
-          script.src = SITE + 'assets/js/' + src;
+          script.src = SITE + src;
           script.onload = resolve;
           script.onerror = reject;
           doc.body.appendChild(script);
@@ -284,8 +288,11 @@
       for (const width of [1280, 390, 320]) {
         frame.style.width = width + 'px';
         chart.scrollLeft = 0;
-        const heights = [...chart.querySelectorAll('.chart-bar')].map(bar => bar.offsetHeight);
-        if (heights.length !== 15 || heights.some((h, i) => h !== [0, 95, 190][i % 3])) {
+        const heights = [...chart.querySelectorAll('.chart-col')].map(col => {
+          const bar = col.querySelector('.chart-bar');
+          return bar ? Math.round(bar.getBoundingClientRect().height) : 0;
+        });
+        if (heights.length !== 15 || heights.some((h, i) => h !== (i === 13 ? 8 : i === 14 ? 190 : 0))) {
           fail(name, width + 'px: неверные высоты столбцов ' + heights.join(', '));
         }
         const labels = [...chart.querySelectorAll('.chart-label')].map(label => label.getBoundingClientRect());
