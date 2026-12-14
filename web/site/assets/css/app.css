@@ -1543,12 +1543,13 @@ img, svg {
   height: 190px;
 }
 
-.chart-bar {
-  position: relative;
+.chart-plot {
   width: min(70%, 34px);
-  min-height: 4px;
-  border-radius: 6px 6px 2px 2px;
-  background: var(--accent);
+  height: 100%;
+}
+
+.chart-bar {
+  fill: var(--accent);
   transition: filter 0.15s ease;
 }
 

@@ -8,6 +8,8 @@
   var el = live.el;
   var ui = live.ui;
   var fmt = live.fmt;
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var CHART_HEIGHT = 190;
 
   function todayLabel() {
     return fmt.date(Math.floor(Date.now() / 1000));
@@ -70,10 +72,22 @@
           " блокировок · " + day.reviews + " в карантине";
         descriptions.push(col.title);
         var wrap = el("div", "chart-bar-wrap");
-        var bar = el("div", "chart-bar");
-        bar.style.height = (day.total * 100) / max + "%";
-        bar.hidden = day.total === 0;
-        wrap.appendChild(bar);
+        if (day.total > 0) {
+          var plot = document.createElementNS(SVG_NS, "svg");
+          plot.setAttribute("class", "chart-plot");
+          plot.setAttribute("viewBox", "0 0 24 " + CHART_HEIGHT);
+          plot.setAttribute("preserveAspectRatio", "none");
+          plot.setAttribute("aria-hidden", "true");
+          var height = Math.max(2, (day.total / max) * CHART_HEIGHT);
+          var bar = document.createElementNS(SVG_NS, "rect");
+          bar.setAttribute("class", "chart-bar");
+          bar.setAttribute("y", CHART_HEIGHT - height);
+          bar.setAttribute("width", "24");
+          bar.setAttribute("height", height);
+          bar.setAttribute("rx", "3");
+          plot.appendChild(bar);
+          wrap.appendChild(plot);
+        }
         col.appendChild(wrap);
         col.appendChild(el("span", "chart-label", day.date));
         cols.appendChild(col);
