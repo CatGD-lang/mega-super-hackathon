@@ -30,7 +30,7 @@ from app.analysis.manager import AnalysisContext, AnalysisManager
 from app.analysis.normalize import normalize_text
 from app.db.event_provenance import positive_bot_id, record_event
 from app.db.incident_text_store import IncidentTextFacet, store_incident_text
-from app.db.repositories import Chat, Repositories
+from app.db.repositories import Chat, EventRepository, Repositories
 from app.keyboards import admin as review_keys
 from app.services.actions import (
     ActionExecutor,
@@ -254,7 +254,7 @@ class ModerationService:
             if request.message_id is not None:
                 self._add_delete(actions, request)
             event_id = await self._safe_record(chat, request, verdict, actions)
-            await self._apply(actions)
+            await self._apply(actions, auto_event_id=event_id)
             return ModerationOutcome(
                 verdict=verdict,
                 actions=tuple(actions),
@@ -280,7 +280,7 @@ class ModerationService:
             actions.append(notify)
 
         event_id = await self._safe_record(chat, request, verdict, actions)
-        applied = await self._apply(actions)
+        applied = await self._apply(actions, auto_event_id=event_id)
         sanction_recorded = (
             warning_recorded if decision.punishment is Punishment.WARN
             else any(action.kind.value == decision.punishment.value for action in applied)
@@ -538,7 +538,7 @@ class ModerationService:
             # саму ссылку всё равно удаляем, но автора не наказываем.
             self._add_delete(actions, request)
         event_id = await self._safe_record(chat, request, verdict, actions)
-        await self._apply(actions)
+        await self._apply(actions, auto_event_id=event_id)
         return ModerationOutcome(
             verdict=verdict,
             actions=tuple(actions),
@@ -636,7 +636,7 @@ class ModerationService:
                 # дополняется уже после записи события. notify добавлен
                 # последним — после возможного DELETE по edit_policy.
                 actions[-1] = replace(notify, keyboard=review_keys.review_keyboard(event_id))
-        await self._apply(actions)
+        await self._apply(actions, auto_event_id=event_id)
         return ModerationOutcome(
             verdict=verdict,
             actions=tuple(actions),
@@ -860,5 +860,22 @@ class ModerationService:
             now=int(self.clock()),
         )
 
-    async def _apply(self, actions: list[ModerationAction]) -> tuple[ModerationAction, ...]:
-        return await apply_actions(self.executor, actions)
+    async def _apply(
+        self, actions: list[ModerationAction], *, auto_event_id: int | None = None
+    ) -> tuple[ModerationAction, ...]:
+        applied = await apply_actions(
+            self.executor, actions, require_delete_confirmation=auto_event_id is not None
+        )
+        events = self.repos.events
+        if (
+            auto_event_id is not None
+            and isinstance(events, EventRepository)
+            and any(action.kind is ActionKind.DELETE for action in applied)
+        ):
+            try:
+                await events.confirm_auto_delete(auto_event_id, now=int(self.clock()))
+            except Exception:
+                logger.exception(
+                    "не удалось сохранить подтверждение удаления события %s", auto_event_id
+                )
+        return applied

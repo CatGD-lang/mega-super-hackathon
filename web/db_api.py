@@ -232,7 +232,7 @@ def _parse_findings(raw: str | None) -> list[dict[str, Any]]:
     return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
 
-def _event_row(row: aiosqlite.Row) -> dict[str, Any]:
+def _event_row(row: aiosqlite.Row, *, quarantine: bool = False) -> dict[str, Any]:
     item = dict(row)
     findings = _parse_findings(item.pop("findings_json", None))
     item["findings"] = findings
@@ -241,6 +241,8 @@ def _event_row(row: aiosqlite.Row) -> dict[str, Any]:
     item["categories"] = categories
     item["category"] = categories[0] if categories else None
     text = item.pop("incident_text", None)
+    if not quarantine or item.get("auto_delete_confirmed_at") is None:
+        item.pop("auto_delete_confirmed_at", None)
     item["text"] = text
     return item
 
@@ -366,7 +368,7 @@ async def list_quarantine(
     rows = await cur.fetchall()
     await cur.close()
     has_more = len(rows) > limit
-    items = [_event_row(row) for row in rows[:limit]]
+    items = [_event_row(row, quarantine=True) for row in rows[:limit]]
     next_cursor = None
     if has_more and items:
         last = items[-1]

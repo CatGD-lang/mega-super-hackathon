@@ -363,6 +363,13 @@ class EventRepository:
             row = await cur.fetchone()
         return Event.from_row(row) if row else None
 
+    async def confirm_auto_delete(self, event_id: int, *, now: int) -> None:
+        await self.conn.execute(
+            "UPDATE events SET auto_delete_confirmed_at = ? WHERE id = ?",
+            (now, event_id),
+        )
+        await self.conn.commit()
+
     async def mark_action(self, event_id: int, action: str) -> bool:
         """Атомарно пометить событие решением админа (``manual:*``).
 
