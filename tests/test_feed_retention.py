@@ -54,7 +54,9 @@ async def test_retention_upgrade_caps_existing_history(tmp_path):
                SELECT -1001, n, 1, n FROM seq"""
         )
         await db.commit()
-        assert await init_db(db) == ["018_message_feed_retention"]
+        assert await init_db(db) == [
+            "018_message_feed_retention", "019_dashboard_feed_event_lookup",
+        ]
         async with db.execute("SELECT count(*), min(created_at) FROM message_feed") as cur:
             assert tuple(await cur.fetchone()) == (20000, 151)
     finally:
