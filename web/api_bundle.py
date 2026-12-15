@@ -37,6 +37,7 @@ from app.db.contract.errors import Unavailable
 from app.services import portal
 from web.actions_api import QUEUE_STATE
 from web.deps import get_bundle
+from web.graph_view import graph_view
 from web.security import CSRF_COOKIE, clear_session_cookie, csrf_issue, set_session_cookie
 
 # Имя cookie сессии — совпадает с ``web.app.SESSION_COOKIE``/``web.security``.
@@ -556,9 +557,10 @@ def bundle_router(*, secure: bool | None = None) -> APIRouter:
     ) -> dict[str, Any]:
         """Граф связей «правило -> категория» по последним событиям."""
         org_id, _scoped = await _read_scope(bundle, request, READ_PERMISSIONS["graph"])
-        return await _adapted(
+        data = await _adapted(
             bundle.analytics.link_graph(chat_id=chat_id, limit=limit, org_id=org_id)
         )
+        return graph_view(data)
 
     @router.get("/api/users")
     async def users(

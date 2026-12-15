@@ -336,6 +336,26 @@ async def test_graph_parity(owner_pair) -> None:
     assert data["node_count"] > 0
     assert {node["type"] for node in data["nodes"]} <= {"rule", "category"}
     assert data["edge_count"] == len(data["edges"])
+    assert data["sample_size"] == 3  # Includes the check with no findings.
+    assert sum(edge["weight"] for edge in data["edges"]) == 3
+    assert (await assert_parity(*owner_pair, "/api/graph", limit=1))["edges"] == []
+    foreign = await assert_parity(*owner_pair, "/api/graph", chat_id=FOREIGN_CHAT)
+    assert foreign["sample_size"] == 0
+
+
+async def test_graph_rule_titles_preserve_ids_and_fall_back(env, owner_pair) -> None:
+    await env["bundle"].store.events.add(
+        ORG_CHAT, verdict="review", score=40, findings=[
+            {"rule_id": "recr_invite_link", "category": "RECRUITMENT", "score": 40},
+            {"rule_id": "old_rule", "category": "SPAM", "score": 40},
+        ],
+    )
+    data = await assert_parity(*owner_pair, "/api/graph", chat_id=ORG_CHAT, limit=1)
+    assert data["sample_size"] == 1
+    rules = {node["id"]: node for node in data["nodes"] if node["type"] == "rule"}
+    assert rules["rule:recr_invite_link"]["label"] == "recr_invite_link"
+    assert rules["rule:recr_invite_link"]["title"] == "Инвайт-ссылка Telegram"
+    assert rules["rule:old_rule"]["title"] == "old_rule"
 
 
 async def test_users_parity(owner_pair) -> None:

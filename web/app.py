@@ -43,6 +43,7 @@ from app.db.factory import create_store, resolve_backend
 from app.services import branding, portal
 from web import db_api
 from web.feed_actions import feed_actions_router
+from web.graph_view import graph_view
 from web.message_feed import message_feed_router
 from web.runtime import LegacyProbe
 from web.runtime import install as install_runtime
@@ -689,12 +690,13 @@ def create_app(
     ) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
             org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["graph"])
-            return await db_api.link_graph(
+            data = await db_api.link_graph(
                 conn,
                 chat_id=chat_id,
                 limit=limit,
                 org_id=org_id if scoped else None,
             )
+            return graph_view(data)
 
         return await _fetch(call)
 
