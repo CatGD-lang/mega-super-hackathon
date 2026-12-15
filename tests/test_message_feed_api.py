@@ -46,7 +46,8 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             + [(1, org_a, now - RETENTION_SECONDS, "expired", b"old", "image/png")],
         )
         await db.execute(
-            """UPDATE message_feed SET user_id = 505, reply_to_message_id = 101,
+            """UPDATE message_feed SET user_id = 505, via_bot_username = 'sounds',
+                   reply_to_message_id = 101,
                    reply_to_user_id = 9007199254740993, reply_to_username = 'original'
                WHERE chat_id = -1001 AND message_id = 102"""
         )
@@ -82,6 +83,8 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             page = (await client.get(msgs)).raise_for_status().json()
             assert len(page["items"]) == 100
             assert page["items"][0]["text"] == "message 102"
+            assert page["items"][0]["via_bot_username"] == "sounds"
+            assert page["items"][1]["via_bot_username"] is None
             assert page["items"][1]["text"] == page["items"][2]["text"] == "Опрос"
             assert page["items"][1]["is_content_label"] is True
             assert page["items"][2]["is_content_label"] is False
@@ -141,8 +144,8 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             assert (await client.get(f"{msgs}/1/media")).status_code == 404
             await db.executemany(
                 """INSERT INTO message_feed_edits(chat_id,message_id,org_id,created_at,text,
-                        reply_to_message_id,media,media_type,revision_key)
-                   VALUES (-1001,102,?,?,?,101,?,'image/png',?)""",
+                        reply_to_message_id,media,media_type,via_bot_username,revision_key)
+                   VALUES (-1001,102,?,?,?,101,?,'image/png','sounds',?)""",
                 [(org_a, now + 1, "edited", b"edit", "1"),
                  (org_b, now + 2, "foreign edit", b"foreign", "2"),
                  (org_a, now - RETENTION_SECONDS, "expired edit", b"old", "3")],
@@ -152,6 +155,7 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             edit, original = page["items"][:2]
             assert edit["message_id"] == original["message_id"] == 102
             assert edit["text"] == "edited" and edit["edited"] is True
+            assert edit["via_bot_username"] == "sounds"
             assert edit["reply_to_message_id"] == 101
             assert (original["text"], original["edited"]) == ("message 102", False)
             edited_file = (await client.get(edit["media_url"])).raise_for_status()
@@ -183,6 +187,7 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             bucket = (await client.get(msgs, params=interval)).raise_for_status().json()
             assert bucket["total"] == 3
             assert [entry["message_id"] for entry in bucket["items"]] == [102, 101]
+            assert bucket["items"][0]["via_bot_username"] == "sounds"
             bucket_tail = (await client.get(msgs, params={
                 **interval, "before": bucket["next_before"], "before_at": bucket["next_before_at"],
                 "before_edit": bucket["next_before_edit"],

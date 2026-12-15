@@ -186,7 +186,7 @@ CONTENT_LABELS = {
     "rich_message": "Форматированное сообщение",
 }
 
-#: Username для служебного текста: только привычный алфавит Telegram.
+#: Username для служебного текста и inline-ботов: только алфавит Telegram.
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 
 # Атомарная вставка метаданных: организация берётся из текущего состояния
@@ -197,9 +197,9 @@ INSERT_METADATA_SQL = """
 INSERT OR IGNORE INTO message_feed(
     chat_id, message_id, org_id, chat_title, user_id, username,
     created_at, text, reply_to_message_id, reply_to_user_id, reply_to_username,
-    message_url, media, media_type, is_content_label
+    message_url, media, media_type, is_content_label, via_bot_username
 )
-SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?
+SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
   FROM chats c
   JOIN portal_orgs o ON o.id = c.org_id
  WHERE c.chat_id = ?
@@ -210,9 +210,9 @@ INSERT_EDIT_SQL = """
 INSERT OR IGNORE INTO message_feed_edits(
     chat_id, message_id, org_id, chat_title, user_id, username,
     created_at, text, reply_to_message_id, reply_to_user_id, reply_to_username,
-    message_url, media, media_type, is_content_label, revision_key
+    message_url, media, media_type, is_content_label, via_bot_username, revision_key
 )
-SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
+SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?
   FROM chats c
   JOIN portal_orgs o ON o.id = c.org_id
  WHERE c.chat_id = ? AND c.enabled = 1
@@ -654,6 +654,7 @@ class FeedStore:
         reply_to_username: str | None,
         url: str | None,
         is_content_label: bool = False,
+        via_bot_username: str | None = None,
         revision_key: str | None = None,
     ) -> tuple[int, int] | None:
         """Записать метаданные; вернуть ``(org_id, edit_id)`` (0 для оригинала).
@@ -678,6 +679,7 @@ class FeedStore:
                     reply_to_username,
                     url,
                     int(is_content_label),
+                    via_bot_username,
                     *((revision_key,) if revision_key is not None else ()),
                     int(chat_id),
                 ),
@@ -821,6 +823,9 @@ class FeedCaptureService:
         reply_user_id, reply_username = reply_author(message)
         user_id, username = author_of(message)
         text, is_content_label = feed_text(message)
+        via_bot_username = getattr(getattr(message, "via_bot", None), "username", None)
+        if not isinstance(via_bot_username, str) or not USERNAME_RE.fullmatch(via_bot_username):
+            via_bot_username = None
         revision_key = None
         if edited:
             if update_id is not None:
@@ -842,6 +847,7 @@ class FeedCaptureService:
                 reply_to_username=reply_username,
                 url=message_url(chat, message.message_id),
                 is_content_label=is_content_label,
+                via_bot_username=via_bot_username,
                 revision_key=revision_key,
             )
         except sqlite3.Error as exc:
