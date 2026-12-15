@@ -145,6 +145,23 @@ COMMANDS: tuple[CommandSpec, ...] = (
         example="!айди",
     ),
     CommandSpec(
+        "rating",
+        ru=("рейтинг",),
+        summary="локальный и общий рейтинг нарушений",
+        args="<@username или ID> (или ответом)",
+        example="/rating @user",
+        scope=G,
+    ),
+    CommandSpec(
+        "ratingsettings",
+        ru=("настрейтинг",),
+        access=ADM,
+        summary="настройки показа рейтинга в чате",
+        args="[lookup|join on|off]",
+        example="/ratingsettings join on",
+        scope=G,
+    ),
+    CommandSpec(
         "check",
         ru=("проверка",),
         access=AUD,

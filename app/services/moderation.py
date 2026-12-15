@@ -57,7 +57,6 @@ logger = logging.getLogger(__name__)
 
 # Наказания, которые попадают в реестр ``punishments`` (основа для unmute/unban,
 # unmuteall/unbanall и журнала). Варн живёт в ``warnings``.
-_RECORDED_PUNISHMENTS = frozenset({Punishment.MUTE, Punishment.KICK, Punishment.BAN})
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,10 +265,11 @@ class ModerationService:
         if request.message_id is not None:
             self._add_delete(actions, request)
 
+        warning_recorded = False
         if decision.punishment is not Punishment.NONE:
             actions.append(self._strike_action(request, decision))
             if request.user_id is not None:
-                await self._add_warning(chat, request, verdict, decision)
+                warning_recorded = await self._add_warning(chat, request, verdict, decision)
 
         if decision.punishment is Punishment.NONE:
             notify_text = self._review_text(request, verdict)
@@ -280,7 +280,12 @@ class ModerationService:
             actions.append(notify)
 
         event_id = await self._safe_record(chat, request, verdict, actions)
-        if decision.punishment in _RECORDED_PUNISHMENTS and request.user_id is not None:
+        applied = await self._apply(actions)
+        sanction_recorded = (
+            warning_recorded if decision.punishment is Punishment.WARN
+            else any(action.kind.value == decision.punishment.value for action in applied)
+        )
+        if request.user_id is not None and sanction_recorded:
             await self._record_punishment(
                 chat.chat_id,
                 request.user_id,
@@ -290,7 +295,6 @@ class ModerationService:
                 reason=decision.reason,
                 event_id=event_id,
             )
-        await self._apply(actions)
         return ModerationOutcome(
             verdict=verdict,
             actions=tuple(actions),
@@ -396,6 +400,16 @@ class ModerationService:
                     ttl_seconds=self.warn_ttl,
                     now=int(self.clock()),
                 )
+                await self._record_punishment(
+                    chat.chat_id,
+                    user_id,
+                    "warn",
+                    duration=0,
+                    source="manual",
+                    reason="review",
+                    event_id=event_id,
+                    moderator_id=moderator_id,
+                )
             elif (
                 action in {review_keys.MUTE, review_keys.KICK, review_keys.BAN}
                 and user_id is not None
@@ -410,18 +424,21 @@ class ModerationService:
                         duration=duration,
                     )
                 )
+        executed = await self._apply(actions)
+        for sanction in executed:
+            if sanction.kind.value == action and sanction.user_id is not None and action in {
+                review_keys.MUTE, review_keys.KICK, review_keys.BAN
+            }:
                 await self._record_punishment(
                     chat.chat_id,
-                    user_id,
-                    str(action),
-                    duration=duration,
+                    sanction.user_id,
+                    action,
+                    duration=sanction.duration,
                     source="manual",
                     reason="review",
                     event_id=event_id,
                     moderator_id=moderator_id,
                 )
-
-        await self._apply(actions)
         return ReviewResolution(
             event_id=event_id,
             action=action,
@@ -450,8 +467,11 @@ class ModerationService:
         if punishments is None:
             return
         now = int(self.clock())
-        # kick снимается сразу, у мута и бана 0 значит «навсегда».
-        until = now + duration if duration > 0 and kind != "kick" else None
+        # У варна TTL ограничивает /unwarn, но не делает его срочной санкцией для рейтинга.
+        if kind == "warn":
+            until = now + self.warn_ttl
+        else:
+            until = now + duration if duration > 0 and kind != "kick" else None
         try:
             await punishments.add(
                 chat_id,
@@ -561,10 +581,10 @@ class ModerationService:
         request: ModerationRequest,
         verdict: Verdict,
         decision: StrikeDecision,
-    ) -> None:
+    ) -> bool:
         """Записать предупреждение; сбой БД не должен срывать наказание."""
         if request.user_id is None:
-            return
+            return False
         try:
             await self.repos.warnings.add(
                 chat.chat_id,
@@ -581,12 +601,14 @@ class ModerationService:
                     request.user_id,
                     now=int(self.clock()),
                 )
+            return True
         except Exception:
             logger.exception(
                 "не удалось записать предупреждение в чате %s (автор %s)",
                 chat.chat_id,
                 request.user_id,
             )
+            return False
 
     async def _review_outcome(
         self,
@@ -838,5 +860,5 @@ class ModerationService:
             now=int(self.clock()),
         )
 
-    async def _apply(self, actions: list[ModerationAction]) -> None:
-        await apply_actions(self.executor, actions)
+    async def _apply(self, actions: list[ModerationAction]) -> tuple[ModerationAction, ...]:
+        return await apply_actions(self.executor, actions)

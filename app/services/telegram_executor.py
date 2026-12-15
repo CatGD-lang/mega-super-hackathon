@@ -85,12 +85,12 @@ class TelegramActionExecutor:
         self._tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
-    async def execute(self, action: ModerationAction) -> None:
-        """Выполнить действие, не пробрасывая ошибки Telegram наверх."""
+    async def execute(self, action: ModerationAction) -> bool:
+        """Выполнить действие и вернуть подтверждение, не пробрасывая ошибки Telegram."""
         try:
-            await self._execute(action)
+            return await self._execute(action) is not False
         except TelegramRetryAfter as exc:
-            delay = exc.retry_after.total_seconds()
+            delay = float(exc.retry_after)
             if delay > MAX_RETRY_AFTER:
                 logger.warning(
                     "действие %s в чате %s отложено Telegram на %.0f c — пропускаем",
@@ -98,7 +98,7 @@ class TelegramActionExecutor:
                     action.chat_id,
                     delay,
                 )
-                return
+                return False
             logger.warning(
                 "действие %s в чате %s: flood wait %.0f c, повтор",
                 action.kind.value,
@@ -107,7 +107,7 @@ class TelegramActionExecutor:
             )
             try:
                 await self.sleep(delay)
-                await self._execute(action)
+                return await self._execute(action) is not False
             except TelegramAPIError as retry_exc:
                 logger.warning(
                     "повтор действия %s в чате %s не удался: %s",
@@ -131,6 +131,8 @@ class TelegramActionExecutor:
                 exc,
             )
 
+        return False
+
     async def close(self) -> None:
         """Отменить отложенные удаления при остановке приложения."""
         self._closed = True
@@ -141,18 +143,18 @@ class TelegramActionExecutor:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
 
-    async def _execute(self, action: ModerationAction) -> None:
+    async def _execute(self, action: ModerationAction) -> bool | None:
         if action.kind is ActionKind.DELETE:
             await self._delete(action)
         elif action.kind is ActionKind.WARN:
             # Предупреждение — это текст в уведомлении, отдельного метода нет.
             logger.debug("предупреждение в чате %s учтено", action.chat_id)
         elif action.kind is ActionKind.MUTE:
-            await self._mute(action)
+            return await self._mute(action)
         elif action.kind is ActionKind.KICK:
-            await self._kick(action)
+            return await self._kick(action)
         elif action.kind is ActionKind.BAN:
-            await self._ban(action)
+            return await self._ban(action)
         elif action.kind is ActionKind.NOTIFY_ADMINS:
             await self._notify(action)
         elif action.kind is ActionKind.SEND_HELP:
@@ -163,30 +165,31 @@ class TelegramActionExecutor:
             return
         await self.bot.delete_message(action.chat_id, action.message_id)
 
-    async def _mute(self, action: ModerationAction) -> None:
+    async def _mute(self, action: ModerationAction) -> bool:
         if action.user_id is None:
             logger.warning("мут без user_id в чате %s", action.chat_id)
-            return
-        await self.bot.restrict_chat_member(
+            return False
+        return await self.bot.restrict_chat_member(
             action.chat_id,
             action.user_id,
             permissions=MUTE_PERMISSIONS,
             until_date=self._until(action.duration),
         )
 
-    async def _kick(self, action: ModerationAction) -> None:
+    async def _kick(self, action: ModerationAction) -> bool:
         if action.user_id is None:
             logger.warning("кик без user_id в чате %s", action.chat_id)
-            return
-        await self.bot.ban_chat_member(action.chat_id, action.user_id)
+            return False
+        if await self.bot.ban_chat_member(action.chat_id, action.user_id) is False:
+            return False
         # Снимаем бан сразу, чтобы человек мог вернуться по новой ссылке.
-        await self.bot.unban_chat_member(action.chat_id, action.user_id)
+        return await self.bot.unban_chat_member(action.chat_id, action.user_id)
 
-    async def _ban(self, action: ModerationAction) -> None:
+    async def _ban(self, action: ModerationAction) -> bool:
         if action.user_id is None:
             logger.warning("бан без user_id в чате %s", action.chat_id)
-            return
-        await self.bot.ban_chat_member(
+            return False
+        return await self.bot.ban_chat_member(
             action.chat_id,
             action.user_id,
             until_date=self._until(action.duration),

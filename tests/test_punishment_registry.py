@@ -89,8 +89,10 @@ async def test_auto_mute_on_limit_is_recorded_with_until(db: aiosqlite.Connectio
 
     assert kinds == [Punishment.WARN, Punishment.WARN, Punishment.MUTE]
     records = await repos.punishments.list_for_user(CHAT_ID, USER_ID)
-    # Варны живут в warnings, в реестр санкций попадает только мут.
-    assert [(r.kind, r.source) for r in records] == [("mute", "auto")]
+    # Счётчик варнов сбрасывается, но история остаётся для рейтинга.
+    assert [(r.kind, r.source) for r in records] == [
+        ("mute", "auto"), ("warn", "auto"), ("warn", "auto"),
+    ]
     assert records[0].until == NOW + 3600
 
 
@@ -117,4 +119,16 @@ async def test_review_keep_records_nothing(db: aiosqlite.Connection) -> None:
 
     await service.resolve_review(outcome.review_event_id, "keep", moderator_id=ADMIN_ID)
 
+    assert await repos.punishments.list_for_user(CHAT_ID, USER_ID) == []
+
+
+async def test_unconfirmed_auto_ban_is_not_recorded(db: aiosqlite.Connection) -> None:
+    class RejectedExecutor:
+        async def execute(self, action: ModerationAction) -> bool:
+            return False
+
+    service, repos = build(db)
+    service.executor = RejectedExecutor()
+    outcome = await service.handle(request(FORCED_TEXT))
+    assert outcome.punishment is Punishment.BAN
     assert await repos.punishments.list_for_user(CHAT_ID, USER_ID) == []

@@ -424,7 +424,8 @@ class ManualService:
             now=now,
         )
         event_id = await self._record(
-            chat_id, target, "warn", moderator_id, reason, message_id=message_id
+            chat_id, target, "warn", moderator_id, reason,
+            message_id=message_id, until=now + self.warn_ttl,
         )
         count = decision.warnings_after
         if not needs_telegram:

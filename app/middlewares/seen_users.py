@@ -22,6 +22,7 @@ from aiogram.enums import ChatType
 from aiogram.types import Message, TelegramObject, User
 
 from app.db.repositories import Repositories
+from app.services.rating import on_join
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +52,15 @@ class SeenUsersMiddleware(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         repos = data.get("repos")
+        bot = data.get("bot")
         if isinstance(event, Message) and event.chat.type in GROUP_TYPES and repos is not None:
             # Флаг для политики первого сообщения: автор пишет в этот чат
             # впервые. Заполняется до вызова хендлера, иначе он всегда
             # видел False и уведомление о новичке не срабатывало.
             data["seen_user_is_new"] = await self._remember(repos, event)
+            if bot is not None and isinstance(repos, Repositories):
+                for user in event.new_chat_members or ():
+                    await on_join(repos.seen_users.conn, bot, event.chat.id, user)
         return await handler(event, data)
 
     async def _remember(self, repos: Repositories, message: Message) -> bool:
