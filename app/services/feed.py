@@ -317,6 +317,8 @@ def media_of(message: Message) -> FeedMedia | None:
         if item is None or not getattr(item, "file_id", None):
             continue
         mime = getattr(item, "mime_type", None)
+        if not mime and attr == "video_note":
+            mime = "video/mp4"  # Telegram VideoNote is always MPEG-4 and has no MIME field.
         return FeedMedia(
             file_id=item.file_id,
             mime_type=safe_mime_type(mime),

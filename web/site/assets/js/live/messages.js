@@ -228,17 +228,33 @@
         attachment.href = src;
         attachment.target = "_blank";
         attachment.rel = "noopener noreferrer";
-        var image = el("img", "feed-media");
-        image.alt = "Медиа из сообщения #" + item.message_id;
-        image.loading = "lazy";
-        image.decoding = "async";
-        image.setAttribute("referrerpolicy", "same-origin");
-        image.addEventListener("error", function () {
-          image.remove();
-        });
-        image.src = src;
         row.appendChild(attachment);
-        row.appendChild(image);
+        if (item.media_kind === "audio" || item.media_kind === "video") {
+          var player = el(item.media_kind, "feed-media");
+          player.controls = true;
+          player.preload = "none";
+          player.playsInline = true;
+          player.addEventListener("error", function () {
+            player.replaceWith(el("div", "feed-media-note",
+              "Браузер не смог воспроизвести файл. Скачайте его или откройте сообщение в Telegram."));
+          });
+          player.src = src;
+          row.appendChild(player);
+          attachment.textContent = "Скачать вложение";
+          attachment.removeAttribute("target");
+          attachment.setAttribute("download", "");
+        } else if (item.media_kind === "image" || item.media_kind === undefined) {
+          var image = el("img", "feed-media");
+          image.alt = "Медиа из сообщения #" + item.message_id;
+          image.loading = "lazy";
+          image.decoding = "async";
+          image.setAttribute("referrerpolicy", "same-origin");
+          image.addEventListener("error", function () {
+            image.remove();
+          });
+          image.src = src;
+          row.appendChild(image);
+        }
       } else {
         row.appendChild(el("div", "feed-media-note", "Медиа по внешней ссылке не показывается"));
       }

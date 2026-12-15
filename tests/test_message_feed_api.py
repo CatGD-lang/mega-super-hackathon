@@ -100,6 +100,26 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             assert file.headers["Content-Disposition"] == 'attachment; filename="telegram-102.bin"'
             assert "no-store" in file.headers["Cache-Control"]
             assert file.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+            await db.execute(
+                "UPDATE message_feed SET media_type = 'audio/ogg' "
+                "WHERE chat_id = -1001 AND message_id = 102"
+            )
+            await db.commit()
+            page = (await client.get(msgs)).raise_for_status().json()
+            assert page["items"][0]["media_kind"] == "audio"
+            src = page["items"][0]["media_url"]
+            audio = (await client.get(src)).raise_for_status()
+            assert audio.headers["Accept-Ranges"] == "bytes"
+            assert audio.headers["Content-Type"] == "audio/ogg"
+            for bounds, content, span in [
+                ("1-2", b"il", "1-2"), ("2-", b"le", "2-3"), ("-1", b"e", "3-3"),
+            ]:
+                partial = await client.get(src, headers={"Range": f"bytes={bounds}"})
+                assert partial.status_code == 206 and partial.content == content
+                assert partial.headers["Content-Range"] == f"bytes {span}/4"
+            invalid = await client.get(src, headers={"Range": "bytes=4-"})
+            assert invalid.status_code == 416
+            assert invalid.headers["Content-Range"] == "bytes */4"
             for mime, stored, expected in [
                 ("application/pdf", None, "pdf"),
                 ("application/octet-stream", "xlsx", "xlsx"),

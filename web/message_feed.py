@@ -44,7 +44,7 @@ _INLINE = {
 }
 _SELECT_ENTRIES = """SELECT f.edit_id, f.message_id, f.user_id, f.username, f.created_at, f.text,
     f.reply_to_message_id, f.reply_to_user_id, f.reply_to_username, f.message_url,
-    f.has_media, f.is_content_label, u.full_name, r.full_name AS reply_to_full_name
+    f.has_media, f.is_content_label, f.media_type, u.full_name, r.full_name AS reply_to_full_name
     FROM message_feed_list f
     LEFT JOIN seen_users u ON u.chat_id = f.chat_id AND u.user_id = f.user_id
     LEFT JOIN seen_users r ON r.chat_id = f.chat_id AND r.user_id = f.reply_to_user_id"""
@@ -76,6 +76,8 @@ async def _feed_items(conn, rows, chat_id: int, now: int) -> list[dict]:
         item = dict(row)
         item["edited"] = bool(item["edit_id"])
         item["is_content_label"] = bool(item["is_content_label"])
+        mime = item.pop("media_type")
+        item["media_kind"] = mime.split("/", 1)[0] if mime in _INLINE else None
         item["chat_id"] = str(chat_id)
         item["punishments"] = punishments.get(item["user_id"], {})
         for field in ("user_id", "reply_to_user_id"):
@@ -89,6 +91,22 @@ async def _feed_items(conn, rows, chat_id: int, now: int) -> list[dict]:
             item["media_url"] += f"?edit_id={item['edit_id']}"
         items.append(item)
     return items
+
+
+def _media_range(value: str, size: int) -> tuple[int, int] | None:
+    """Parse one byte range; ignore unsupported or malformed Range headers."""
+    unit, _, bounds = value.partition("=")
+    first, dash, last = bounds.partition("-")
+    if unit.lower() != "bytes" or not dash or not (first or last):
+        return None
+    if any(
+        not part.isascii() or not part.isdecimal() or len(part) > 19
+        for part in (first, last) if part
+    ):
+        return None
+    if not first:
+        return max(0, size - int(last)), size - 1
+    return int(first), min(int(last), size - 1) if last else size - 1
 
 
 def message_feed_router(db_path: Path) -> APIRouter:
@@ -290,6 +308,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
     async def media(
         chat_id: int,
         message_id: int,
+        request: Request,
         scope: Annotated[tuple[aiosqlite.Connection, int], Depends(authorized)],
         edit_id: Annotated[int, Query(ge=0, le=_MAX_ID)] = 0,
     ):
@@ -318,6 +337,22 @@ def message_feed_router(db_path: Path) -> APIRouter:
         headers["Content-Disposition"] = (
             f'{disposition}; filename="telegram-{message_id}.{extension or "bin"}"'
         )
-        return Response(row["media"], media_type=mime, headers=headers)
+        data = row["media"]
+        if mime in _INLINE:
+            headers["Accept-Ranges"] = "bytes"
+            bounds = (
+                None if "if-range" in request.headers
+                else _media_range(request.headers.get("range", ""), len(data))
+            )
+            if bounds is not None:
+                start, end = bounds
+                if start > end:
+                    headers["Content-Range"] = f"bytes */{len(data)}"
+                    return Response(status_code=416, headers=headers)
+                headers["Content-Range"] = f"bytes {start}-{end}/{len(data)}"
+                return Response(
+                    data[start:end + 1], status_code=206, media_type=mime, headers=headers,
+                )
+        return Response(data, media_type=mime, headers=headers)
 
     return router

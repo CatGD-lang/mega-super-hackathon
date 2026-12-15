@@ -28,6 +28,7 @@ from aiogram.types import (
     Sticker,
     Update,
     User,
+    VideoNote,
 )
 from aiohttp import web
 
@@ -290,6 +291,14 @@ def test_media_of_prefers_largest_photo_and_maps_safe_types() -> None:
 
 def test_message_without_media_is_not_a_media_ref() -> None:
     assert media_of(make_message()) is None
+
+
+def test_video_note_without_mime_is_mp4() -> None:
+    note = VideoNote(file_id="circle", file_unique_id="u", length=320, duration=1)
+    message = make_message(text=None).model_copy(update={"video_note": note})
+    media = media_of(message)
+    assert media is not None
+    assert (media.mime_type, media.extension) == ("video/mp4", "mp4")
 
 
 def make_sticker(emoji: str | None) -> Sticker:
