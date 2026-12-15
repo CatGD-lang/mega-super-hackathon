@@ -90,9 +90,24 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             file = (await client.get(page["items"][0]["media_url"])).raise_for_status()
             assert file.content == b"file"
             assert file.headers["Content-Type"] == "application/octet-stream"
-            assert file.headers["Content-Disposition"].startswith("attachment;")
+            assert file.headers["Content-Disposition"] == 'attachment; filename="telegram-102.bin"'
             assert "no-store" in file.headers["Cache-Control"]
             assert file.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+            for mime, stored, expected in [
+                ("application/pdf", None, "pdf"),
+                ("application/octet-stream", "xlsx", "xlsx"),
+                ("application/octet-stream", 'pdf"\r\nX-Injected: 1', "bin"),
+            ]:
+                await db.execute(
+                    "UPDATE message_feed SET media_type = ?, media_extension = ? "
+                    "WHERE chat_id = -1001 AND message_id = 102", (mime, stored),
+                )
+                await db.commit()
+                file = (await client.get(page["items"][0]["media_url"])).raise_for_status()
+                assert file.headers["Content-Type"] == "application/octet-stream"
+                assert file.headers["Content-Disposition"] == (
+                    f'attachment; filename="telegram-102.{expected}"'
+                )
             tail = (await client.get(msgs, params={"before": page["next_before"]})).json()
             assert [row["message_id"] for row in tail["items"]] == [2]
             assert tail["next_before"] is None
@@ -112,7 +127,12 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             assert edit["text"] == "edited" and edit["edited"] is True
             assert edit["reply_to_message_id"] == 101
             assert (original["text"], original["edited"]) == ("message 102", False)
-            assert (await client.get(edit["media_url"])).raise_for_status().content == b"edit"
+            edited_file = (await client.get(edit["media_url"])).raise_for_status()
+            assert edited_file.content == b"edit"
+            assert edited_file.headers["Content-Type"] == "image/png"
+            assert edited_file.headers["Content-Disposition"] == (
+                'inline; filename="telegram-102.png"'
+            )
             assert (await client.get(f"{msgs}/102/media?edit_id=2")).status_code == 404
             assert (await client.get(f"{msgs}/102/media?edit_id=3")).status_code == 404
             next_page = (await client.get(msgs, params={

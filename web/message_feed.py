@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 from app.services import portal
 from app.services.feed_delivery import TOKEN_ENV, TOKEN_HEADER, WEBHOOK_PATH
+from app.services.feed_media import media_extension, safe_extension
 from app.services.feed_policy import RETENTION_SECONDS
 from app.services.feed_punishments import active_punishments
 from web import db_api
@@ -295,7 +296,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
         if not (-_MAX_ID <= chat_id < 0 and 0 < message_id <= _MAX_ID):
             raise HTTPException(404, "файл не найден", headers=_PRIVATE)
         async with conn.execute(
-            """SELECT f.media, f.media_type FROM message_feed_entries f
+            """SELECT f.media, f.media_type, f.media_extension FROM message_feed_entries f
                JOIN chats c ON c.chat_id = f.chat_id AND c.org_id = f.org_id
                JOIN message_feed_groups g ON g.chat_id = c.chat_id
                WHERE f.chat_id = ? AND f.message_id = ? AND f.org_id = ? AND f.created_at > ?
@@ -307,9 +308,15 @@ def message_feed_router(db_path: Path) -> APIRouter:
             raise HTTPException(404, "файл не найден", headers=_PRIVATE)
         mime = row["media_type"]
         headers = {**_PRIVATE, "Content-Security-Policy": "default-src 'none'; sandbox"}
+        disposition = "inline"
+        extension = media_extension(mime)
         if mime not in _INLINE:
             mime = "application/octet-stream"
-            headers["Content-Disposition"] = f'attachment; filename="telegram-{message_id}"'
+            disposition = "attachment"
+            extension = safe_extension(row["media_extension"]) or extension
+        headers["Content-Disposition"] = (
+            f'{disposition}; filename="telegram-{message_id}.{extension or "bin"}"'
+        )
         return Response(row["media"], media_type=mime, headers=headers)
 
     return router

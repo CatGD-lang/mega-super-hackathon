@@ -656,6 +656,23 @@ async def test_unknown_mime_is_stored_as_octet_stream(feed_db: aiosqlite.Connect
     assert rows[0]["media_type"] == FALLBACK_MIME
 
 
+async def test_capture_saves_download_extensions_for_originals_and_edits(feed_db):
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db, bot=FakeBot(payload=b"file"))
+    original = Document(file_id="d1", file_unique_id="u1", file_name="Отчёт.XLSX")
+    edit = Document(file_id="d2", file_unique_id="u2", mime_type="application/zip")
+    assert await service.capture(make_message(document=original))
+    assert await service.capture(make_message(document=edit), edited=True, update_id=123)
+    await service.wait_idle()
+
+    async with feed_db.execute(
+        "SELECT media_type, media_extension FROM message_feed_entries ORDER BY edit_id"
+    ) as cur:
+        assert [tuple(row) for row in await cur.fetchall()] == [
+            (FALLBACK_MIME, "xlsx"), (FALLBACK_MIME, "zip"),
+        ]
+
+
 async def test_media_is_not_attached_after_org_transfer(
     feed_db: aiosqlite.Connection,
 ) -> None:
