@@ -197,9 +197,9 @@ INSERT_METADATA_SQL = """
 INSERT OR IGNORE INTO message_feed(
     chat_id, message_id, org_id, chat_title, user_id, username,
     created_at, text, reply_to_message_id, reply_to_user_id, reply_to_username,
-    message_url, media, media_type
+    message_url, media, media_type, is_content_label
 )
-SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL
+SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?
   FROM chats c
   JOIN portal_orgs o ON o.id = c.org_id
  WHERE c.chat_id = ?
@@ -210,9 +210,9 @@ INSERT_EDIT_SQL = """
 INSERT OR IGNORE INTO message_feed_edits(
     chat_id, message_id, org_id, chat_title, user_id, username,
     created_at, text, reply_to_message_id, reply_to_user_id, reply_to_username,
-    message_url, media, media_type, revision_key
+    message_url, media, media_type, is_content_label, revision_key
 )
-SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?
+SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
   FROM chats c
   JOIN portal_orgs o ON o.id = c.org_id
  WHERE c.chat_id = ? AND c.enabled = 1
@@ -561,20 +561,20 @@ def service_text(message: Message) -> str | None:
     return SERVICE_TEXT_FALLBACK if _is_service_event(message) else None
 
 
-def feed_text(message: Message) -> str | None:
-    """Текст/подпись, название типа контента или описание служебного события."""
+def feed_text(message: Message) -> tuple[str | None, bool]:
+    """Текст карточки и признак, что это название типа, а не текст автора."""
     body = message_text(message)
     if body is not None and body.strip():
-        return body
+        return body, False
     field = _content_field(message)
     if field is None:
-        return service_text(message)
+        return service_text(message), False
     label = CONTENT_LABELS[field]
     if field == "sticker":
         first = next(analyze(getattr(message.sticker, "emoji", None) or ""), None)
         if first is not None:
-            return f"{label} {first.chars}"
-    return label
+            return f"{label} {first.chars}", True
+    return label, True
 
 
 def author_of(message: Message | None) -> tuple[int | None, str | None]:
@@ -651,6 +651,7 @@ class FeedStore:
         reply_to_user_id: int | None,
         reply_to_username: str | None,
         url: str | None,
+        is_content_label: bool = False,
         revision_key: str | None = None,
     ) -> tuple[int, int] | None:
         """Записать метаданные; вернуть ``(org_id, edit_id)`` (0 для оригинала).
@@ -674,6 +675,7 @@ class FeedStore:
                     reply_to_user_id,
                     reply_to_username,
                     url,
+                    int(is_content_label),
                     *((revision_key,) if revision_key is not None else ()),
                     int(chat_id),
                 ),
@@ -816,13 +818,14 @@ class FeedCaptureService:
         reply = getattr(message, "reply_to_message", None)
         reply_user_id, reply_username = reply_author(message)
         user_id, username = author_of(message)
-        text = feed_text(message)
+        text, is_content_label = feed_text(message)
         revision_key = None
         if edited:
             if update_id is not None:
                 revision_key = f"update:{update_id}"
             else:
-                revision_key = f"content:{(text, media, getattr(reply, 'message_id', None))!r}"
+                content = (text, is_content_label, media, getattr(reply, "message_id", None))
+                revision_key = f"content:{content!r}"
         try:
             entry = await self.store.insert_metadata(
                 chat_id=chat.id,
@@ -836,6 +839,7 @@ class FeedCaptureService:
                 reply_to_user_id=reply_user_id,
                 reply_to_username=reply_username,
                 url=message_url(chat, message.message_id),
+                is_content_label=is_content_label,
                 revision_key=revision_key,
             )
         except sqlite3.Error as exc:

@@ -313,20 +313,21 @@ def make_sticker(emoji: str | None) -> Sticker:
 )
 def test_feed_text_uses_first_complete_sticker_emoji(emoji: str | None, label: str) -> None:
     message = make_message(text=None).model_copy(update={"sticker": make_sticker(emoji)})
-    assert feed_text(message) == label
+    assert feed_text(message) == (label, True)
 
 
 def test_feed_text_labels_non_text_content_without_replacing_caption() -> None:
     doc = Document(file_id="d", file_unique_id="u")
     photo = PhotoSize(file_id="p", file_unique_id="u", width=10, height=10)
-    assert feed_text(make_message(text=None, document=doc)) == "Файл"
-    assert feed_text(make_message(text=None, photo=[photo])) == "Фото"
-    assert feed_text(make_message(text=None, photo=[photo], caption="Подпись")) == "Подпись"
-    assert feed_text(make_message(text=None, document=doc, caption=" ")) == "Файл"
+    assert feed_text(make_message(text=None, document=doc)) == ("Файл", True)
+    assert feed_text(make_message(text=None, photo=[photo])) == ("Фото", True)
+    assert feed_text(make_message(text=None, photo=[photo], caption="Фото")) == ("Фото", False)
+    assert feed_text(make_message(text=None, document=doc, caption=" ")) == ("Файл", True)
     plain = make_message(text=None)
-    assert feed_text(plain.model_copy(update={"dice": Dice(emoji="🎲", value=4)})) == "Бросок"
+    dice = plain.model_copy(update={"dice": Dice(emoji="🎲", value=4)})
+    assert feed_text(dice) == ("Бросок", True)
     contact = Contact(phone_number="123456789", first_name="Alice")
-    assert feed_text(plain.model_copy(update={"contact": contact})) == "Контакт"
+    assert feed_text(plain.model_copy(update={"contact": contact})) == ("Контакт", True)
 
 
 # --- служебные события -------------------------------------------------------
@@ -339,7 +340,7 @@ def test_service_text_keeps_regular_text_and_media() -> None:
     assert service_text(make_message(text=None, caption="подпись")) is None
     assert service_text(make_message(text=None, photo=photo)) is None
     assert service_text(make_message(text=None)) is None
-    assert feed_text(make_message(text="привет")) == "привет"
+    assert feed_text(make_message(text="Опрос")) == ("Опрос", False)
 
 
 def test_service_text_describes_join_and_leave() -> None:
@@ -1009,10 +1010,11 @@ async def test_dispatcher_captures_sticker_and_poll_labels(feed_db: aiosqlite.Co
         await dispatcher.feed_update(bot, Update(update_id=3, edited_message=poll_edit))
 
     async with feed_db.execute(
-        "SELECT message_id, text FROM message_feed_list ORDER BY message_id, edit_id"
+        "SELECT message_id, text, is_content_label FROM message_feed_list "
+        "ORDER BY message_id, edit_id"
     ) as cur:
         assert [tuple(row) for row in await cur.fetchall()] == [
-            (1, "Стикер 💜"), (2, "Опрос"), (2, "Опрос"),
+            (1, "Стикер 💜", 1), (2, "Опрос", 1), (2, "Опрос", 1),
         ]
 
 
