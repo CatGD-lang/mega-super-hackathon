@@ -925,6 +925,7 @@ class PgAnalyticsStore:
         ]
         return {
             "chat_id": chat_id,
+            "sample_size": len(rows),
             "nodes": sorted(nodes.values(), key=lambda node: (-node["weight"], node["id"])),
             "edges": edge_items,
             "node_count": len(nodes),

@@ -610,11 +610,9 @@ async def link_graph(
     limit: int = 60,
     org_id: int | None = None,
 ) -> dict[str, Any]:
-    """Граф связей «правило -> категория -> событие».
+    """Граф связей «правило -> категория».
 
-    Узлы строятся из фактических findings (rule_id + category), рёбра —
-    сколько раз правило привело к событию этой категории. Это реальная
-    альтернатива синтетическому графу мошенников в демо-сайте.
+    Узлы и веса строятся по findings (rule_id + category), а не по числу сообщений.
     """
     params: list[Any] = []
     where: list[str] = []
@@ -660,6 +658,7 @@ async def link_graph(
     ]
     return {
         "chat_id": chat_id,
+        "sample_size": len(rows),
         "nodes": sorted(nodes.values(), key=lambda n: (-n["weight"], n["id"])),
         "edges": edge_items,
         "node_count": len(nodes),
