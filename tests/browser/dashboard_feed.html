@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ru" data-api="/api">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dashboard feed browser test</title>
+<link rel="stylesheet" href="../../web/site/assets/css/app.css">
+<body data-page="dashboard">
+<main id="main-content"></main>
+<pre id="result">pending</pre>
+<script>
+  const now = Math.floor(Date.now() / 1000);
+  const end = now + 1;
+  const start = now - 60;
+  const me = { authenticated: true, active_org_id: 7, orgs: [{ id: 7, name: 'Test' }],
+    permissions: ['dashboard'], capabilities: { message_feed: true, message_feed_actions: true } };
+  const requests = [];
+  let deferred = null;
+  function json(data) {
+    return { status: 200, ok: true, headers: new Headers(), text: async () => JSON.stringify(data) };
+  }
+  window.fetch = async (path, init) => {
+    const url = new URL(path, location.href);
+    if (url.pathname === '/api/auth/me') return json(me);
+    if (url.pathname === '/api/dashboard') return json({ daily: [
+      { date: '01.06', total: 4, blocks: 0, reviews: 0, bucket_start: start, bucket_end: end },
+    ] });
+    if (url.pathname === '/api/message-feed/chats') return json({ items: [
+      { chat_id: '-1001', title: 'Первый чат' }, { chat_id: '-1002', title: 'Второй чат' },
+    ] });
+    if (!url.pathname.endsWith('/messages')) throw new Error('unexpected path: ' + path);
+    requests.push({ url, signal: init.signal });
+    if (url.pathname.includes('-1002')) {
+      return new Promise(resolve => { deferred = resolve; });
+    }
+    const paged = url.searchParams.has('before');
+    return json({ items: [{ message_id: paged ? 4 : 5, created_at: start + 1,
+      user_id: '13', text: paged ? 'Вторая страница' : 'Первая страница', edited: !paged,
+      media_url: '/api/message-feed/chats/-1001/messages/5/media',
+    }], total: 2, next_before: paged ? null : 5, next_before_at: start + 1, next_before_edit: 2 });
+  };
+</script>
+<script src="../../web/site/assets/js/shield-api.js"></script>
+<script src="../../web/site/assets/js/live-core.js"></script>
+<script src="../../web/site/assets/js/live/messages.js"></script>
+<script src="../../web/site/assets/js/live/dashboard.js"></script>
+<script>
+  const wait = () => new Promise(resolve => setTimeout(resolve, 0));
+  const check = (value, label) => { if (!value) throw new Error(label); };
+
+  async function run() {
+    await ShieldLive.pages.dashboard(me);
+    const bar = document.querySelector('.chart-col[aria-haspopup="dialog"]');
+    check(bar, 'chart column is interactive');
+    bar.focus();
+    bar.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    await wait();
+    let dialog = document.querySelector('.chart-feed-dialog[open]');
+    check(dialog && dialog.textContent.includes('UTC'), 'dialog opens with an exact UTC interval');
+    const bounds = dialog.getBoundingClientRect();
+    check(bounds.left >= 0 && bounds.right <= innerWidth && bounds.bottom <= innerHeight, 'dialog fits viewport');
+    check(dialog.querySelector('h2').textContent.includes('Сохранено: 2'), 'shows saved entry count');
+    check(dialog.querySelector('.feed-list article').textContent.includes('Отредактировано'), 'shared card');
+    check(dialog.querySelector('.feed-action[data-action="delete"]'), 'shared actions');
+    const first = requests[0].url.searchParams;
+    check(first.get('bucket_start') === String(start) && first.get('bucket_end') === String(end), 'interval');
+    check(first.get('limit') === '30', 'bounded page size');
+    dialog.querySelector('.filter-actions button').click();
+    await wait();
+    const next = requests[1].url.searchParams;
+    check(next.get('before_edit') === '2' && next.get('bucket_start') === String(start), 'paged interval');
+    check(dialog.querySelectorAll('.feed-list article').length === 2, 'second page appended');
+    dialog.querySelectorAll('.tab')[1].click();
+    await wait();
+    check(!dialog.querySelector('.feed-list article') && deferred, 'chat switch clears existing records');
+    dialog.dispatchEvent(new Event('pointerdown'));
+    dialog.click();
+    await wait();
+    check(!document.querySelector('.chart-feed-dialog') && requests[2].signal.aborted, 'overlay closes and aborts');
+    deferred(json({ items: [] }));
+    bar.click();
+    await wait();
+    dialog = document.querySelector('.chart-feed-dialog[open]');
+    dialog.querySelector('header button').click();
+    await wait();
+    check(!document.querySelector('.chart-feed-dialog') && bar.isConnected, 'close keeps current page');
+    check(document.activeElement === bar, 'focus returns to the chart column');
+    bar.click();
+    document.querySelector('.chart-feed-dialog[open]').dispatchEvent(new Event('cancel', { cancelable: true }));
+    check(!document.querySelector('.chart-feed-dialog'), 'native Escape cancel closes dialog');
+    result.textContent = 'PASS: dashboard bucket dialog, shared feed, pagination and chat switching';
+  }
+  run().catch(error => { result.textContent = 'FAIL: ' + error.message; });
+</script>

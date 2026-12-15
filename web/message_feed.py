@@ -1,4 +1,4 @@
-"""Private 12-hour message feed for the standalone SQLite deployment."""
+"""Private message feed for the standalone SQLite deployment."""
 
 import time
 from collections.abc import AsyncIterator
@@ -10,10 +10,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from starlette.responses import JSONResponse
 
 from app.services import portal
+from app.services.feed_policy import RETENTION_SECONDS
 from web import db_api
 from web.security import SESSION_COOKIE
 
-_TTL = 12 * 60 * 60
 _PAGE = 100
 _MAX_ID = 2**63 - 1
 _PRIVATE = {
@@ -84,6 +84,9 @@ def message_feed_router(db_path: Path) -> APIRouter:
         before: Annotated[int | None, Query(gt=0, le=_MAX_ID)] = None,
         before_at: Annotated[int | None, Query(ge=0, le=_MAX_ID)] = None,
         before_edit: Annotated[int, Query(ge=0, le=_MAX_ID)] = 0,
+        bucket_start: Annotated[int | None, Query(ge=0, le=_MAX_ID)] = None,
+        bucket_end: Annotated[int | None, Query(gt=0, le=_MAX_ID)] = None,
+        limit: Annotated[int, Query(ge=1, le=_PAGE)] = _PAGE,
     ):
         conn, org_id = scope
         if not -_MAX_ID <= chat_id < 0:
@@ -95,33 +98,51 @@ def message_feed_router(db_path: Path) -> APIRouter:
         ) as cur:
             if await cur.fetchone() is None:
                 raise HTTPException(404, "чат не найден", headers=_PRIVATE)
+        if (bucket_start is None) != (bucket_end is None) or (
+            bucket_start is not None and bucket_end is not None and bucket_start >= bucket_end
+        ):
+            raise HTTPException(422, "нужен корректный интервал [начало, конец)", headers=_PRIVATE)
+        lower = max(int(time.time()) - RETENTION_SECONDS + 1, bucket_start or 0)
+        upper = bucket_end if bucket_end is not None else _MAX_ID
+        interval = (chat_id, org_id, lower, upper)
+        total = None
+        if bucket_start is not None and before is None and before_at is None:
+            async with conn.execute(
+                """SELECT sum(n) FROM (
+                     SELECT count(*) AS n FROM message_feed
+                     WHERE chat_id = ? AND org_id = ? AND created_at >= ? AND created_at < ?
+                     UNION ALL
+                     SELECT count(*) FROM message_feed_edits
+                     WHERE chat_id = ? AND org_id = ? AND created_at >= ? AND created_at < ?
+                   )""",
+                (*interval, *interval),
+            ) as cur:
+                total = (await cur.fetchone())[0]
         async with conn.execute(
             """SELECT f.edit_id, f.message_id, f.user_id, f.username, f.created_at, f.text,
                       f.reply_to_message_id, f.reply_to_user_id, f.reply_to_username, f.message_url,
-                      f.media IS NOT NULL AS has_media, u.full_name,
+                      f.has_media, u.full_name,
                       r.full_name AS reply_to_full_name
-               FROM message_feed_entries f
+               FROM message_feed_list f
                LEFT JOIN seen_users u ON u.chat_id = f.chat_id AND u.user_id = f.user_id
                LEFT JOIN seen_users r ON r.chat_id = f.chat_id AND r.user_id = f.reply_to_user_id
-               WHERE f.chat_id = ? AND f.org_id = ? AND f.created_at > ?
+               WHERE f.chat_id = ? AND f.org_id = ? AND f.created_at >= ? AND f.created_at < ?
                  AND (? IS NULL OR f.message_id < ?)
                  AND (f.created_at, f.message_id, f.edit_id) < (?, ?, ?)
                ORDER BY f.created_at DESC, f.message_id DESC, f.edit_id DESC LIMIT ?""",
             (
-                chat_id,
-                org_id,
-                int(time.time()) - _TTL,
+                *interval,
                 before if before_at is None else None,
                 before,
                 before_at if before_at is not None else _MAX_ID,
                 before if before is not None else _MAX_ID,
                 before_edit,
-                _PAGE + 1,
+                limit + 1,
             ),
         ) as cur:
             rows = await cur.fetchall()
         items = []
-        for row in rows[:_PAGE]:
+        for row in rows[:limit]:
             item = dict(row)
             item["edited"] = bool(item["edit_id"])
             item["chat_id"] = str(chat_id)
@@ -140,9 +161,10 @@ def message_feed_router(db_path: Path) -> APIRouter:
         return JSONResponse(
             {
                 "items": items,
-                "next_before": items[-1]["message_id"] if len(rows) > _PAGE else None,
-                "next_before_at": items[-1]["created_at"] if len(rows) > _PAGE else None,
-                "next_before_edit": items[-1]["edit_id"] if len(rows) > _PAGE else None,
+                "next_before": items[-1]["message_id"] if len(rows) > limit else None,
+                "next_before_at": items[-1]["created_at"] if len(rows) > limit else None,
+                "next_before_edit": items[-1]["edit_id"] if len(rows) > limit else None,
+                **({"total": total} if total is not None else {}),
             },
             headers=_PRIVATE,
         )
@@ -163,7 +185,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
                JOIN message_feed_groups g ON g.chat_id = c.chat_id
                WHERE f.chat_id = ? AND f.message_id = ? AND f.org_id = ? AND f.created_at > ?
                  AND c.enabled = 1 AND f.media IS NOT NULL AND f.edit_id = ?""",
-            (chat_id, message_id, org_id, int(time.time()) - _TTL, edit_id),
+            (chat_id, message_id, org_id, int(time.time()) - RETENTION_SECONDS, edit_id),
         ) as cur:
             row = await cur.fetchone()
         if row is None:

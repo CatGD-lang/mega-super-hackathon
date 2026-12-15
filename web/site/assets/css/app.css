@@ -1640,6 +1640,50 @@ img, svg {
   fill: #8dbcf9;
 }
 
+.chart-col[aria-haspopup="dialog"] {
+  cursor: pointer;
+}
+
+.chart-feed-dialog {
+  box-sizing: border-box;
+  width: min(840px, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  color: inherit;
+  background: var(--surface);
+  box-shadow: 0 24px 80px rgb(18 32 54 / 28%);
+  overflow: hidden;
+}
+
+.chart-feed-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.chart-feed-dialog::backdrop {
+  background: rgb(18 32 54 / 34%);
+  backdrop-filter: blur(5px);
+}
+
+.chart-feed-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: clamp(12px, 3vw, 24px);
+  border-bottom: 1px solid var(--line);
+}
+
+.chart-feed-header h2 { margin: 0; }
+.chart-feed-content {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: clamp(8px, 2vw, 16px);
+}
+
 .chart-tooltip {
   position: absolute;
   z-index: 1;

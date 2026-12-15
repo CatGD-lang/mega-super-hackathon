@@ -25,7 +25,7 @@
   var POLL_MS = 15000; // автообновление ленты
   var MAX_POLL_MS = 60000; // потолок паузы после ошибок
   var CHATS_TTL_MS = 60000; // как часто перечитывать список чатов
-  var RETENTION_SECONDS = 12 * 60 * 60;
+  var RETENTION_SECONDS = 14 * 86400;
   var ACTION_POLL_MS = 1500; // первый опрос результата действия
   var ACTION_POLL_MAX_MS = 15000; // потолок паузы опроса действия
   var ACTION_POLL_LIMIT = 10; // попыток опроса на одно действие
@@ -264,7 +264,6 @@
     stopPage();
 
     var enabled = positiveInt(me.active_org_id) && capability(me, "message_feed");
-    var actionsEnabled = enabled && capability(me, "message_feed_actions");
     var main = live.startPage(me, {
       eyebrow: function (org) {
         return "Лента сообщений · " + org.name;
@@ -290,6 +289,15 @@
       return null;
     }
 
+    var feed = mountFeed(main, me);
+    stopPage = feed.stop;
+    return feed.ready;
+  };
+
+  // Общая лента: в обзоре ограничена интервалом, без фонового опроса.
+  function mountFeed(container, me, options) {
+    var bucket = options || null;
+    var actionsEnabled = capability(me, "message_feed_actions");
     var orgId = me.active_org_id;
 
     var card = el("section", "card messages-card");
@@ -317,7 +325,7 @@
     headTools.appendChild(refreshedBadge);
     headTools.appendChild(refreshButton);
     head.appendChild(headTools);
-    card.appendChild(head);
+    if (!bucket) card.appendChild(head);
 
     var body = el("div", "card-body");
     var statusSlot = el("div", "feed-status");
@@ -335,7 +343,7 @@
     body.appendChild(listSlot);
     body.appendChild(footBar);
     card.appendChild(body);
-    main.appendChild(card);
+    container.appendChild(card);
 
     // --- Отмена запросов и таймеры ---------------------------------------
     var controller = new AbortController();
@@ -356,6 +364,7 @@
     }
 
     function stop() {
+      if (controller.signal.aborted) return;
       epoch += 1;
       feedEpoch += 1; // поздние ответы прежней ленты уже не нужны
       controller.abort();
@@ -369,7 +378,7 @@
       window.removeEventListener("pagehide", stop);
       document.removeEventListener("session-expired", stop);
       document.removeEventListener("visibilitychange", wake);
-      stopPage = function () {};
+      if (bucket) bucket.onStop();
     }
 
     // Фоновая вкладка не опрашивает API; при возврате к ней лента обновляется сразу.
@@ -383,10 +392,9 @@
       tick();
     }
 
-    stopPage = stop;
     window.addEventListener("pagehide", stop);
     document.addEventListener("session-expired", stop);
-    document.addEventListener("visibilitychange", wake);
+    if (!bucket) document.addEventListener("visibilitychange", wake);
     if (channel) {
       // Смена организации: показанное относится к прежней — перезагружаем.
       channel.onmessage = function (event) {
@@ -827,6 +835,10 @@
 
     function feedPath(chatId, before) {
       var path = "/message-feed/chats/" + encodeURIComponent(String(chatId)) + "/messages";
+      if (bucket) {
+        return path + "?bucket_start=" + bucket.start + "&bucket_end=" + bucket.end +
+          "&limit=30" + (before ? "&" + before.slice(1) : "");
+      }
       return path + (before || "");
     }
 
@@ -901,6 +913,8 @@
       actionAbort = new AbortController();
       actionStates = Object.create(null);
       nextBefore = null;
+      moreButton.disabled = false;
+      if (bucket) bucket.onTotal(null);
       deeper = false;
       lastLoadedAt = null;
       // Ленту чистим сразу: сообщения прошлого чата не должны оставаться.
@@ -925,12 +939,14 @@
         function (data) {
           if (signal.aborted || token !== feedEpoch) return;
           var items = Array.isArray(data && data.items) ? data.items : [];
+          if (bucket) bucket.onTotal(data.total);
           if (first) clearFeed();
           prepend(items, actionDecorator(chatId));
           pruneExpired();
           if (!deeper) nextBefore = nextCursor(data);
           if (!renderedCount) {
-            clearFeed("Сообщений нет", "Бот ещё не видел сообщений в этом чате.");
+            clearFeed("Сообщений нет", bucket ? "Нет сохранённых сообщений за этот период."
+              : "Бот ещё не видел сообщений в этом чате.");
           }
           lastLoadedAt = Math.floor(Date.now() / 1000);
           setRefreshed(lastLoadedAt);
@@ -956,7 +972,8 @@
               "error"
             );
           } else {
-            clearFeed("Лента не загрузилась", detailOf(error) + ". Повторим автоматически.");
+            clearFeed("Лента не загрузилась", detailOf(error) +
+              (bucket ? ". Откройте окно ещё раз, чтобы повторить запрос." : ". Повторим автоматически."));
             setStatus("Не удалось получить сообщения чата: " + detailOf(error) + ".", "error");
           }
           updateMore();
@@ -965,7 +982,7 @@
     }
 
     function loadMore() {
-      if (activeChatId === null || nextBefore === null) return Promise.resolve();
+      if (activeChatId === null || nextBefore === null || moreButton.disabled) return Promise.resolve();
       var signal = chatAbort ? chatAbort.signal : controller.signal;
       var token = feedEpoch;
       moreButton.disabled = true;
@@ -979,9 +996,15 @@
         },
         function (error) {
           if (signal.aborted || token !== feedEpoch) return;
+          if (error && (error.status === 401 || error.status === 403 || error.status === 404)) {
+            nextBefore = null;
+            clearFeed();
+            if (bucket) bucket.onTotal(null);
+          }
           setStatus("Не удалось догрузить историю: " + detailOf(error) + ".", "error");
         }
       ).then(function () {
+        if (signal.aborted || token !== feedEpoch) return;
         moreButton.disabled = false;
         updateMore();
       });
@@ -1005,6 +1028,7 @@
           chatsLoadedAt = Date.now();
           syncTabs();
           if (!chats.length) {
+            if (bucket) bucket.onTotal(0);
             activeChatId = null;
             feedEpoch += 1;
             if (chatAbort) chatAbort.abort();
@@ -1027,12 +1051,14 @@
           if (controller.signal.aborted || token !== epoch) return;
           pollDelay = Math.min(pollDelay * 2, MAX_POLL_MS);
           if (!chats.length) {
-            clearFeed("Чаты не загрузились", detailOf(error) + ". Повторим автоматически.");
+            clearFeed("Чаты не загрузились", detailOf(error) +
+              (bucket ? ". Откройте окно ещё раз, чтобы повторить запрос." : ". Повторим автоматически."));
             activeChatId = null;
             nextBefore = null;
             setRefreshed(null);
           }
-          setStatus("Не удалось получить список чатов: " + detailOf(error) + ". Повторим автоматически.", "error");
+          setStatus("Не удалось получить список чатов: " + detailOf(error) +
+            (bucket ? "." : ". Повторим автоматически."), "error");
           updateMore();
         }
       );
@@ -1080,11 +1106,12 @@
       loadMore();
     });
 
-    return loadChats().then(function () {
-      if (controller.signal.aborted) return;
-      scheduleNext();
-    });
-  };
+    return { stop: stop, ready: loadChats().then(function () {
+      if (!bucket && !controller.signal.aborted) scheduleNext();
+    }) };
+  }
+
+  live.mountMessageFeed = mountFeed;
 
   window.addEventListener("pageshow", function (event) {
     // Возврат из bfcache: прежняя сессия/организация и прерванные запросы устарели.

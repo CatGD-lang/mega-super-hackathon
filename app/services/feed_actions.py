@@ -49,11 +49,12 @@ from aiogram.types import ChatPermissions
 from app.db.database import DEFAULT_DB_PATH, connect
 from app.services import portal
 from app.services.feed_action_status import ACTIONS, RUNNING_STALE_SECONDS, public_status
+from app.services.feed_policy import RETENTION_SECONDS
 
 logger = logging.getLogger(__name__)
 
 #: Срок хранения строки ленты — тот же, что у чтения (``web/message_feed.py``).
-FEED_TTL_SECONDS = 12 * 60 * 60
+FEED_TTL_SECONDS = RETENTION_SECONDS
 #: Мут из ленты — на один час.
 MUTE_SECONDS = 60 * 60
 #: Пауза между опросами пустой очереди.

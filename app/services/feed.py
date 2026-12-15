@@ -25,7 +25,7 @@
 * Байты медиа хранятся в БД, чтобы сайт отдавал их только по авторизации;
   ``media_type`` — либо безопасный MIME из allowlist, либо
   ``application/octet-stream``.
-* Срок хранения — :data:`RETENTION_SECONDS` (12 часов); чистит
+* Срок хранения — :data:`RETENTION_SECONDS`; чистит
   :func:`purge_feed` с того же таймера обслуживания, что снимает истёкшие
   режимы (см. ``App._expire_loop``).
 """
@@ -47,13 +47,12 @@ from typing import Any
 import aiosqlite
 from aiogram.types import Message
 
+from app.services.feed_policy import PURGE_BATCH_SIZE, RETENTION_SECONDS
+
 logger = logging.getLogger(__name__)
 
 #: Типы чатов, сообщения которых попадают в ленту.
 GROUP_TYPES = frozenset({"group", "supergroup"})
-
-#: Срок хранения записи ленты: дольше 12 часов не держим.
-RETENTION_SECONDS = 12 * 3600
 
 #: Предел байтов медиа: больше не качаем и не храним (10 MiB).
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
@@ -258,8 +257,6 @@ SELECT 1
   JOIN portal_orgs o ON o.id = c.org_id
  WHERE g.chat_id = ?
 """
-
-PURGE_SQL = "DELETE FROM message_feed WHERE created_at <= ?"
 
 
 def chat_type_of(chat: Any) -> str:
@@ -717,14 +714,20 @@ class FeedStore:
 
     async def purge(self, *, cutoff: int) -> int:
         """Удалить записи старше ``cutoff``; сколько строк удалено."""
-        cursor = await self.conn.execute(PURGE_SQL, (int(cutoff),))
-        deleted = max(0, int(cursor.rowcount))
-        await cursor.close()
-        async with self.conn.execute(
-            "DELETE FROM message_feed_edits WHERE created_at <= ?", (int(cutoff),)
-        ) as cursor:
-            deleted += max(0, cursor.rowcount)
-        await self.conn.commit()
+        deleted = 0
+        for table in ("message_feed", "message_feed_edits"):
+            while True:
+                async with self.conn.execute(
+                    f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
+                    "WHERE created_at <= ? ORDER BY created_at, rowid LIMIT ?)",
+                    (int(cutoff), PURGE_BATCH_SIZE),
+                ) as cursor:
+                    batch = cursor.rowcount
+                await self.conn.commit()
+                deleted += batch
+                if batch < PURGE_BATCH_SIZE:
+                    break
+                await asyncio.sleep(0)
         return deleted
 
 
@@ -787,6 +790,9 @@ class FeedCaptureService:
         chat = message.chat
         if chat_type_of(chat) not in GROUP_TYPES:
             return False
+        created_at = message_unix(message, self.clock, edited=edited)
+        if created_at <= int(self.clock()) - RETENTION_SECONDS:
+            return False
         media = media_of(message)
         reply = getattr(message, "reply_to_message", None)
         reply_user_id, reply_username = reply_author(message)
@@ -805,7 +811,7 @@ class FeedCaptureService:
                 chat_title=getattr(chat, "title", None),
                 user_id=user_id,
                 username=username,
-                created_at=message_unix(message, self.clock, edited=edited),
+                created_at=created_at,
                 text=text,
                 reply_to_message_id=getattr(reply, "message_id", None),
                 reply_to_user_id=reply_user_id,
@@ -891,7 +897,7 @@ class FeedCaptureService:
 
     # -- обслуживание ------------------------------------------------------
     async def purge(self, *, now: int | None = None) -> int:
-        """Удалить записи старше 12 часов; без таблицы — просто 0."""
+        """Удалить просроченные записи; без таблицы — просто 0."""
         return await purge_feed(self.conn, now=now, clock=self.clock)
 
     async def wait_idle(self) -> None:
