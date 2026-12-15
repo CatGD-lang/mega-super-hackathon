@@ -3,16 +3,20 @@ import json
 import time
 
 import httpx
+import pytest
 
 from app.db.database import connect, init_db
 from app.services import portal
 from app.services.feed_delivery import TOKEN_ENV, TOKEN_HEADER, WEBHOOK_PATH, FeedPublisher
+from web import message_feed
 from web.app import create_app
 from web.security import SESSION_COOKIE
 
 
-async def test_webhook_and_stream_scope(tmp_path, monkeypatch):
-    monkeypatch.setenv(TOKEN_ENV, "test-secret")
+@pytest.mark.parametrize("secret", ["test-secret", ""])
+async def test_webhook_and_stream_scope(tmp_path, monkeypatch, secret):
+    monkeypatch.setenv(TOKEN_ENV, secret)
+    monkeypatch.setattr(message_feed, "_FEED_REFRESH_INTERVAL", 0.05)
     monkeypatch.setenv("SHIELD_CSRF", "1")
     path = tmp_path / "feed.db"
     db = await connect(path)
@@ -45,7 +49,9 @@ async def test_webhook_and_stream_scope(tmp_path, monkeypatch):
             body = dict(chat_id=-1001, org_id=org, message_id=10, edit_id=0)
             assert (await client.post(WEBHOOK_PATH, json=body)).status_code == 403
             headers = {TOKEN_HEADER: "test-secret"}
-            assert (await client.post(WEBHOOK_PATH, headers=headers, json={})).status_code == 422
+            expected = 422 if secret else 403
+            result = await client.post(WEBHOOK_PATH, headers=headers, json={})
+            assert result.status_code == expected
 
             # Exercise the ASGI stream without buffering until EOF (httpx ASGITransport does).
             out = asyncio.Queue()
@@ -65,19 +71,25 @@ async def test_webhook_and_stream_scope(tmp_path, monkeypatch):
                 async with asyncio.timeout(3):
                     assert (await out.get())["status"] == 200
                     assert b"event: ready" in (await out.get())["body"]
-                    for payload in [{**body, "chat_id": -1002}, {**body, "org_id": foreign}, body]:
-                        result = await client.post(WEBHOOK_PATH, headers=headers, json=payload)
-                        assert result.status_code == 204
-                    data = (await out.get())["body"].split(b"data: ", 1)[1]
-                    item = json.loads(data)
-                    assert item["chat_id"] == item["text"] == "-1001"
-                    assert item["message_id"] == 10
+                    if secret:
+                        payloads = [{**body, "chat_id": -1002}, {**body, "org_id": foreign}, body]
+                        for payload in payloads:
+                            result = await client.post(WEBHOOK_PATH, headers=headers, json=payload)
+                            assert result.status_code == 204
+                        data = (await out.get())["body"].split(b"data: ", 1)[1]
+                        item = json.loads(data)
+                        assert item["chat_id"] == item["text"] == "-1001"
+                        assert item["message_id"] == 10
+                    else:
+                        assert b"event: refresh" in (await out.get())["body"]
                     await db.execute(
                         "UPDATE chats SET org_id = ? WHERE chat_id = -1001", (foreign,)
                     )
                     await db.commit()
-                    await client.post(WEBHOOK_PATH, headers=headers, json=body)
-                    assert b"event: access-revoked" in (await out.get())["body"]
+                    if secret:
+                        await client.post(WEBHOOK_PATH, headers=headers, json=body)
+                    while b"event: access-revoked" not in (await out.get())["body"]:
+                        pass  # A refresh already queued before the transfer may arrive first.
             finally:
                 stop.set()
                 await asyncio.wait_for(task, timeout=3)

@@ -1018,10 +1018,17 @@
       var source = new window.EventSource(url.href);
       stream = source;
       function current() { return stream === source && !controller.signal.aborted; }
-      source.addEventListener("ready", function () {
-        // Subscribe before reading the head so writes between the two are not lost.
-        initial.then(function () { if (current()) return loadHead(); });
-      });
+      var refreshing = false;
+      function refreshHead() {
+        if (!current() || refreshing || document.hidden) return;
+        refreshing = true;
+        initial.then(function () { if (current()) return loadHead(); }).finally(function () {
+          refreshing = false;
+        });
+      }
+      // Subscribe before reading the head so writes between the two are not lost.
+      source.addEventListener("ready", refreshHead);
+      source.addEventListener("refresh", refreshHead);
       source.addEventListener("entry", function (event) {
         if (!current()) return;
         var item;
