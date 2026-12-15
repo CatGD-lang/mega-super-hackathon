@@ -370,7 +370,6 @@
     // --- Отмена запросов и таймеры ---------------------------------------
     var controller = new AbortController();
     var timers = new Set();
-    var epoch = 0;
     var stream = null;
     var channel = typeof BroadcastChannel === "function"
       ? new BroadcastChannel("shield:active-org")
@@ -388,7 +387,6 @@
 
     function stop() {
       if (controller.signal.aborted) return;
-      epoch += 1;
       feedEpoch += 1; // поздние ответы прежней ленты уже не нужны
       controller.abort();
       closeStream();
@@ -417,6 +415,7 @@
 
     // --- Состояние ленты --------------------------------------------------
     var chats = [];
+    var chatsRequest = 0;
     var tabsByKey = Object.create(null);
     var activeChatId = null;
     var chatAbort = null; // отменяет запросы покинутого чата
@@ -952,7 +951,7 @@
 
     function syncTabs() {
       var seen = Object.create(null);
-      chats.forEach(function (chat) {
+      chats.forEach(function (chat, index) {
         var key = chatKey(chat.chat_id);
         seen[key] = true;
         var button = tabsByKey[key];
@@ -965,8 +964,9 @@
           button.textContent = title;
           button.title = title;
         }
-        // appendChild заодно возвращает вкладку на её место в новом порядке.
-        tabList.appendChild(button);
+        // Не переставляем неизменившиеся кнопки: иначе фоновый запрос сбивает фокус.
+        var current = tabList.children[index] || null;
+        if (current !== button) tabList.insertBefore(button, current);
       });
       Object.keys(tabsByKey).forEach(function (key) {
         if (seen[key]) return;
@@ -1157,11 +1157,25 @@
       });
     }
 
-    function loadChats() {
-      var token = epoch;
+    function clearActiveChat() {
+      activeChatId = null;
+      feedEpoch += 1;
+      closeStream();
+      if (chatAbort) chatAbort.abort();
+      cancelActions();
+      nextBefore = null;
+      deeper = false;
+      lastLoadedAt = null;
+      feedTitle.textContent = "Лента сообщений";
+      setRefreshed(null);
+      updateMore();
+    }
+
+    function loadChats(quiet) {
+      var token = ++chatsRequest;
       return api.request("/message-feed/chats", { signal: controller.signal, noCache: true }).then(
         function (data) {
-          if (controller.signal.aborted || token !== epoch) return;
+          if (controller.signal.aborted || token !== chatsRequest) return;
           var items = Array.isArray(data && data.items) ? data.items : [];
           chats = items.filter(function (chat) {
             return chat && chat.chat_id !== undefined && chat.chat_id !== null &&
@@ -1175,17 +1189,9 @@
           syncTabs();
           if (!chats.length) {
             if (bucket) bucket.onTotal(0);
-            activeChatId = null;
-            feedEpoch += 1;
-            closeStream();
-            if (chatAbort) chatAbort.abort();
-            nextBefore = null;
-            deeper = false;
-            lastLoadedAt = null;
-            clearFeed("Чатов нет", "Бот ещё не подключён к чатам этой организации.");
-            setRefreshed(null);
+            clearActiveChat();
+            clearFeed("Чатов нет", "Добавьте бота в группу с аккаунта владельца организации.");
             setStatus("");
-            updateMore();
             return;
           }
           var stillThere = activeChatId !== null && chats.some(function (chat) {
@@ -1195,7 +1201,14 @@
           if (!stillThere) return selectChat(chats[0].chat_id);
         },
         function (error) {
-          if (controller.signal.aborted || token !== epoch) return;
+          if (controller.signal.aborted || token !== chatsRequest) return;
+          if (error && (error.status === 401 || error.status === 403)) {
+            chats = [];
+            syncTabs();
+            clearActiveChat();
+          } else if (quiet) {
+            return;
+          }
           if (!chats.length) {
             clearFeed("Чаты не загрузились", detailOf(error) +
               (bucket ? ". Откройте окно ещё раз, чтобы повторить запрос." : ". Нажмите «Обновить»."));
@@ -1229,7 +1242,18 @@
       loadMore();
     });
 
-    return { stop: stop, ready: loadChats() };
+    function watchChats() {
+      if (controller.signal.aborted) return;
+      schedule(function () {
+        // SSE belongs to one chat; the list can change even without an open stream.
+        if (document.hidden || refreshButton.disabled) return watchChats();
+        loadChats(true).finally(watchChats);
+      }, 5000);
+    }
+
+    var ready = loadChats();
+    if (!bucket) ready.finally(watchChats);
+    return { stop: stop, ready: ready };
   }
 
   live.mountMessageFeed = mountFeed;
