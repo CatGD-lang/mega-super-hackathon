@@ -46,6 +46,7 @@ from typing import Any
 
 import aiosqlite
 from aiogram.types import Message
+from emoji import analyze
 
 from app.services.feed_delivery import FeedPublisher
 from app.services.feed_media import media_extension
@@ -158,31 +159,32 @@ SERVICE_EVENT_FIELDS = (
     "ton_wallet_transfer",
 )
 
-#: Поля контента: служебный текст не подменяет ни текст, ни вложение.
-CONTENT_FIELDS = (
-    "photo",
-    "video",
-    "document",
-    "audio",
-    "voice",
-    "video_note",
-    "animation",
-    "sticker",
-    "story",
-    "live_photo",
-    "paid_media",
-    "poll",
-    "dice",
-    "contact",
-    "game",
-    "location",
-    "venue",
-    "invoice",
-    "successful_payment",
-    "refunded_payment",
-    "checklist",
-    "rich_message",
-)
+#: Подписи для контента без текста. Более конкретные поля идут первыми:
+#: Telegram может одновременно прислать animation и document или venue и location.
+CONTENT_LABELS = {
+    "sticker": "Стикер",
+    "poll": "Опрос",
+    "animation": "Анимация",
+    "live_photo": "Живое фото",
+    "paid_media": "Платное медиа",
+    "photo": "Фото",
+    "video_note": "Видеосообщение",
+    "video": "Видео",
+    "voice": "Голосовое сообщение",
+    "audio": "Аудио",
+    "document": "Файл",
+    "story": "История",
+    "dice": "Бросок",
+    "contact": "Контакт",
+    "game": "Игра",
+    "venue": "Место",
+    "location": "Геопозиция",
+    "invoice": "Счёт",
+    "successful_payment": "Платёж",
+    "refunded_payment": "Возврат платежа",
+    "checklist": "Чек-лист",
+    "rich_message": "Форматированное сообщение",
+}
 
 #: Username для служебного текста: только привычный алфавит Telegram.
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
@@ -374,11 +376,8 @@ def _duration(seconds: Any) -> str:
     return f"{seconds} с"
 
 
-def _has_content(message: Message) -> bool:
-    """В сообщении есть обычный текст, подпись или вложение."""
-    if message_text(message) is not None:
-        return True
-    return any(getattr(message, name, None) is not None for name in CONTENT_FIELDS)
+def _content_field(message: Message) -> str | None:
+    return next((name for name in CONTENT_LABELS if getattr(message, name, None)), None)
 
 
 def _is_service_event(message: Message) -> bool:
@@ -401,7 +400,7 @@ def service_text(message: Message) -> str | None:
     * для закрепления берётся только номер сообщения: текст и автор чужой
       цитаты в ленту не попадают.
     """
-    if _has_content(message):
+    if message_text(message) is not None or _content_field(message) is not None:
         return None
 
     pinned = getattr(message, "pinned_message", None)
@@ -563,8 +562,19 @@ def service_text(message: Message) -> str | None:
 
 
 def feed_text(message: Message) -> str | None:
-    """Текст записи ленты: обычный текст/подпись, иначе служебное событие."""
-    return message_text(message) or service_text(message)
+    """Текст/подпись, название типа контента или описание служебного события."""
+    body = message_text(message)
+    if body is not None and body.strip():
+        return body
+    field = _content_field(message)
+    if field is None:
+        return service_text(message)
+    label = CONTENT_LABELS[field]
+    if field == "sticker":
+        first = next(analyze(getattr(message.sticker, "emoji", None) or ""), None)
+        if first is not None:
+            return f"{label} {first.chars}"
+    return label
 
 
 def author_of(message: Message | None) -> tuple[int | None, str | None]:
