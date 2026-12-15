@@ -8,6 +8,7 @@ httpx = pytest.importorskip("httpx")
 from app.db.database import connect, init_db  # noqa: E402
 from app.db.repositories import Repositories  # noqa: E402
 from app.services import portal  # noqa: E402
+from app.services.feed_policy import RETENTION_SECONDS  # noqa: E402
 from web.app import create_app  # noqa: E402
 from web.security import SESSION_COOKIE  # noqa: E402
 
@@ -42,7 +43,7 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             """INSERT INTO message_feed(chat_id,message_id,org_id,created_at,text,media,media_type)
                VALUES (-1001,?,?,?,?,?,?)""",
             [(i, org_a, now, f"message {i}", b"file", "text/html") for i in range(2, 103)]
-            + [(1, org_a, now - 43201, "expired", b"old", "image/png")],
+            + [(1, org_a, now - RETENTION_SECONDS, "expired", b"old", "image/png")],
         )
         await db.execute(
             """UPDATE message_feed SET user_id = 505, reply_to_message_id = 101,
@@ -102,7 +103,7 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
                    VALUES (-1001,102,?,?,?,101,?,'image/png',?)""",
                 [(org_a, now + 1, "edited", b"edit", "1"),
                  (org_b, now + 2, "foreign edit", b"foreign", "2"),
-                 (org_a, now - 43201, "expired edit", b"old", "3")],
+                 (org_a, now - RETENTION_SECONDS, "expired edit", b"old", "3")],
             )
             await db.commit()
             page = (await client.get(msgs)).raise_for_status().json()
@@ -120,6 +121,30 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
                 "before_edit": edit["edit_id"],
             })).raise_for_status().json()
             assert next_page["items"][0] == original
+            interval = {"bucket_start": now, "bucket_end": now + 1, "limit": 2}
+            bucket = (await client.get(msgs, params=interval)).raise_for_status().json()
+            assert bucket["total"] == 101
+            assert [entry["message_id"] for entry in bucket["items"]] == [102, 101]
+            bucket_tail = (await client.get(msgs, params={
+                **interval, "before": bucket["next_before"], "before_at": bucket["next_before_at"],
+                "before_edit": bucket["next_before_edit"],
+            })).raise_for_status().json()
+            assert [entry["message_id"] for entry in bucket_tail["items"]] == [100, 99]
+            assert (await client.get(msgs, params={"bucket_start": now})).status_code == 422
+            invalid = await client.get(msgs, params={**interval, "bucket_end": now})
+            assert invalid.status_code == 422
+            edit_only = (await client.get(msgs, params={
+                "bucket_start": now + 1, "bucket_end": now + 3,
+            })).raise_for_status().json()
+            assert edit_only["total"] == 1 and edit_only["items"] == [edit]
+            past = now - 2 * 86400
+            await db.execute("UPDATE message_feed SET created_at = ? WHERE message_id = 2", (past,))
+            await db.commit()
+            history = (await client.get(msgs, params={
+                "bucket_start": past, "bucket_end": past + 1,
+            })).raise_for_status().json()
+            assert history["total"] == 1
+            assert (await client.get(history["items"][0]["media_url"])).content == b"file"
             await db.execute("UPDATE chats SET enabled = 0 WHERE chat_id = -1001")
             await db.commit()
             assert (await client.get(base)).json()["items"] == []

@@ -53,13 +53,17 @@ def main() -> int:
                         help="адрес статического сервера (по умолчанию http://localhost:8000)")
     parser.add_argument("--site", default=None,
                         help="каталог сайта от корня репозитория, например /web/site/")
+    parser.add_argument("--harness", default="site_shell.html",
+                        help="имя HTML-проверки из tests/browser")
     parser.add_argument("--budget", default="60000",
                         help="бюджет виртуального времени Chrome в мс")
+    parser.add_argument("--window-size", default="1280,900",
+                        help="размер окна Chrome: ширина,высота")
     parser.add_argument("--keep-dom", action="store_true",
                         help="сохранить дамп DOM для разбора")
     args = parser.parse_args()
 
-    url = args.base.rstrip("/") + "/tests/browser/site_shell.html"
+    url = args.base.rstrip("/") + "/tests/browser/" + args.harness
     if args.site:
         url += "?site=" + args.site
 
@@ -69,6 +73,7 @@ def main() -> int:
         "--headless=new",
         "--disable-gpu",
         "--no-first-run",
+        "--window-size=" + args.window_size,
         "--user-data-dir=" + str(profile),
         "--virtual-time-budget=" + args.budget,
         "--dump-dom",

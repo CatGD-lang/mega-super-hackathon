@@ -269,7 +269,7 @@ async def test_feed_captures_but_moderation_skips_verified_admin(
         id=999,
         _me=SimpleNamespace(username="ModBot", active_usernames=None),
     )
-    message = _message(ADMIN_ID, text=FORCED_TEXT)
+    message = _message(ADMIN_ID, text=FORCED_TEXT).model_copy(update={"date": datetime.now(UTC)})
 
     await dispatcher.feed_update(bot, Update(update_id=1, message=message))  # type: ignore[arg-type]
 

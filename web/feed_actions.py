@@ -38,11 +38,12 @@ from starlette.responses import JSONResponse
 
 from app.services import portal
 from app.services.feed_action_status import public_status
+from app.services.feed_policy import RETENTION_SECONDS
 from web import db_api
 from web.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, csrf_verify
 
 #: Срок жизни строки ленты; тот же, что у чтения ленты (``web/message_feed.py``).
-FEED_TTL_SECONDS = 12 * 60 * 60
+FEED_TTL_SECONDS = RETENTION_SECONDS
 MAX_BIGINT = 2**63 - 1
 
 #: Сколько действий один модератор может поставить за окно.

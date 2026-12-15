@@ -68,7 +68,66 @@
     return Math.max(1, Math.ceil(target));
   }
 
-  function chartCard(data) {
+  function openBucket(me, day, trigger) {
+    var dialog = el("dialog", "chart-feed-dialog");
+    dialog.setAttribute("aria-labelledby", "chart-feed-title");
+    var header = el("header", "chart-feed-header");
+    var heading = el("div");
+    var title = el("h2", "", "Сообщения за период");
+    title.id = "chart-feed-title";
+    var count = el("span", "", "");
+    count.setAttribute("aria-live", "polite");
+    title.appendChild(count);
+    var utc = new Intl.DateTimeFormat("ru-RU", {
+      timeZone: "UTC", dateStyle: "short", timeStyle: "medium",
+    });
+    heading.appendChild(title);
+    heading.appendChild(el("p", "card-subtitle", utc.format(day.bucket_start * 1000) + " — " +
+      utc.format(day.bucket_end * 1000) + " UTC (конец не включён)"));
+    heading.appendChild(el("p", "card-subtitle", "Проверок на диаграмме: " + fmt.number(day.total)));
+    header.appendChild(heading);
+    var close = el("button", "btn btn-secondary btn-sm", "Закрыть");
+    close.type = "button";
+    close.autofocus = true;
+    close.addEventListener("click", closeBucket);
+    header.appendChild(close);
+    var content = el("div", "chart-feed-content");
+    dialog.appendChild(header);
+    dialog.appendChild(content);
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    var feed = null;
+    if (me.capabilities && me.capabilities.message_feed === true && live.mountMessageFeed) {
+      feed = live.mountMessageFeed(content, me, {
+        start: day.bucket_start,
+        end: day.bucket_end,
+        onTotal: function (total) {
+          count.textContent = Number.isInteger(total) ? " · Сохранено: " + fmt.number(total) : "";
+        },
+        onStop: function () { if (dialog.open) closeBucket(); },
+      });
+    } else {
+      content.appendChild(ui.empty("Лента недоступна", "Для просмотра сообщений нужны права модерации."));
+    }
+    var pressedBackdrop = false;
+    dialog.addEventListener("pointerdown", function (event) { pressedBackdrop = event.target === dialog; });
+    dialog.addEventListener("click", function (event) {
+      if (event.target === dialog && pressedBackdrop) closeBucket();
+    });
+    dialog.addEventListener("cancel", function (event) {
+      event.preventDefault();
+      closeBucket();
+    });
+
+    function closeBucket() {
+      dialog.close();
+      if (feed) feed.stop();
+      dialog.remove();
+      if (trigger.isConnected) trigger.focus({ preventScroll: true });
+    }
+  }
+
+  function chartCard(data, me) {
     var daily = (data.daily || []).slice(-MAX_CHART_DAYS);
     var first = daily.findIndex(function (day) { return day.total > 0; });
     if (first < 0) daily = [];
@@ -139,7 +198,15 @@
           hitbox.setAttribute("aria-hidden", "true");
           wrap.appendChild(hitbox);
           col.tabIndex = 0;
-          col.setAttribute("role", "img");
+          var hasBucket = Number.isInteger(day.bucket_start) && Number.isInteger(day.bucket_end);
+          col.setAttribute("role", hasBucket ? "button" : "img");
+          if (hasBucket) {
+            col.setAttribute("aria-haspopup", "dialog");
+            col.addEventListener("click", function () {
+              hideTooltip(col);
+              openBucket(me, day, col);
+            });
+          }
           function showTooltip() {
             if (activeCol && activeCol !== col) hideTooltip();
             activeCol = col;
@@ -162,6 +229,10 @@
           col.addEventListener("blur", function () { hideTooltip(col); });
           col.addEventListener("keydown", function (event) {
             if (event.key === "Escape") hideTooltip(col);
+            if (hasBucket && (event.key === "Enter" || event.key === " ")) {
+              event.preventDefault();
+              if (!event.repeat) col.click();
+            }
           });
         }
         col.appendChild(wrap);
@@ -185,7 +256,7 @@
     var card = ui.card({
       title: "Поток сообщений по дням",
       subtitle: daily.length > 1 ? daily[0].date + " — " + daily[daily.length - 1].date
-        : daily.length ? daily[0].date : "До 15 последних дней",
+        : daily.length ? daily[0].date : "За последние 14 суток",
       body: body,
     });
     card.classList.add("chart-card");
@@ -299,7 +370,7 @@
         main.appendChild(noChatsNote(me));
       }
       var grid = el("div", "dashboard-main-grid");
-      grid.appendChild(chartCard(data));
+      grid.appendChild(chartCard(data, me));
       grid.appendChild(verdictCard(data));
       main.appendChild(grid);
 

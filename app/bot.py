@@ -29,6 +29,7 @@ from app.services.actions import ActionExecutor
 from app.services.cooldown import Cooldown
 from app.services.feed import FeedCaptureService, purge_feed
 from app.services.feed_actions import FeedActionConsumer
+from app.services.feed_policy import PURGE_INTERVAL_SECONDS
 from app.services.lockdown import LockdownService
 from app.services.moderation import ModerationService
 from app.services.telegram_executor import TelegramActionExecutor
@@ -83,7 +84,25 @@ class App:
             logger.exception("цикл ручных действий ленты остановился")
 
     async def _expire_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        next_feed_purge = loop.time()
         while True:
+            if loop.time() >= next_feed_purge:
+                try:
+                    if self.feed is not None:
+                        # Не коммитим транзакции обработчиков и загрузчиков медиа.
+                        conn = await connect(self.settings.database_path)
+                        try:
+                            await purge_feed(conn)
+                        finally:
+                            await conn.close()
+                    else:
+                        await purge_feed(self.conn)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("не удалось почистить ленту сообщений")
+                next_feed_purge = loop.time() + PURGE_INTERVAL_SECONDS
             await asyncio.sleep(LOCKDOWN_CHECK_SECONDS)
             try:
                 expired = await LockdownService(self.bot, self.conn).expire_due()
@@ -96,19 +115,6 @@ class App:
                 raise
             except Exception:
                 logger.exception("не удалось проверить истёкшие режимы чатов")
-            # Лента демо-сайта хранит сообщения не дольше 12 часов: срок проверяет
-            # тот же таймер, отдельной задачи под чистку не заводим. Чистит
-            # сервис захвата, если он собран, — тогда «схемы нет» не пишется в
-            # лог от двух разных вызывающих.
-            try:
-                if self.feed is not None:
-                    await self.feed.purge()
-                else:
-                    await purge_feed(self.conn)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("не удалось почистить ленту сообщений")
 
     async def close(self) -> None:
         if self._feed_actions_task is not None:

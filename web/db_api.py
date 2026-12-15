@@ -417,7 +417,7 @@ async def dashboard_stats(
     daily_buckets: dict[int, dict[str, int]] = {}
     for row in event_rows:
         created_at = int(row["created_at"])
-        if created_at < start:
+        if not start <= created_at <= timestamp:
             continue
         verdict = str(row["verdict"])
         verdicts[verdict] += 1
@@ -441,6 +441,8 @@ async def dashboard_stats(
             {
                 "day": day,
                 "date": date,
+                "bucket_start": max(start, day * 86400),
+                "bucket_end": min(timestamp + 1, (day + 1) * 86400),
                 "total": int(bucket.get("total", 0)),
                 "blocks": int(bucket.get("blocks", 0)),
                 "reviews": int(bucket.get("reviews", 0)),

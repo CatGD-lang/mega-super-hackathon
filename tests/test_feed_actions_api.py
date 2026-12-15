@@ -13,6 +13,7 @@ httpx = pytest.importorskip("httpx")
 from app.db.database import connect, init_db  # noqa: E402
 from app.services import portal  # noqa: E402
 from app.services.feed_action_status import RUNNING_STALE_SECONDS  # noqa: E402
+from app.services.feed_policy import RETENTION_SECONDS  # noqa: E402
 from web.app import create_app  # noqa: E402
 from web.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE  # noqa: E402
 
@@ -43,7 +44,7 @@ async def seed(tmp_path):
            VALUES (?, ?, ?, 555, ?, ?)""",
         [
             (-1001, 10, org_a, now, "fresh"),
-            (-1001, 11, org_a, now - 43201, "expired"),
+            (-1001, 11, org_a, now - RETENTION_SECONDS, "expired"),
         ],
     )
     await db.commit()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -48,7 +49,7 @@ from app.utils.settings import Settings
 FAKE_TOKEN = "123456789:" + "A" * 35
 CHAT_ID = -1001234567890
 OWNER_ID = 500
-NOW = 1_700_000_000
+NOW = int(time.time())
 
 
 @pytest_asyncio.fixture
@@ -516,6 +517,7 @@ async def test_old_schema_without_reply_author_columns_does_not_raise(
     """Миграция ещё не применена: колонок автора ответа нет — молчим, не падаем."""
     await bind_chat(db)
     await db.execute("DROP VIEW message_feed_entries")
+    await db.execute("DROP VIEW message_feed_list")
     await db.execute("ALTER TABLE message_feed DROP COLUMN reply_to_user_id")
     await db.execute("ALTER TABLE message_feed DROP COLUMN reply_to_username")
     await db.commit()
@@ -665,7 +667,7 @@ async def test_close_cancels_pending_downloads(feed_db: aiosqlite.Connection) ->
 # --- срок хранения ----------------------------------------------------------
 
 
-async def test_purge_removes_rows_older_than_12_hours(
+async def test_purge_removes_rows_older_than_14_days(
     feed_db: aiosqlite.Connection,
 ) -> None:
     await bind_chat(feed_db)
@@ -692,6 +694,14 @@ async def test_purge_keeps_rows_inside_window(feed_db: aiosqlite.Connection) -> 
     await feed_db.execute("UPDATE message_feed SET created_at = ?", (NOW - RETENTION_SECONDS + 1,))
     await feed_db.commit()
     assert await service.purge(now=NOW) == 0
+
+
+async def test_capture_rejects_expired_update(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    service = FeedCaptureService(feed_db, clock=lambda: NOW)
+    cutoff = datetime.fromtimestamp(NOW - RETENTION_SECONDS, UTC)
+    assert not await service.capture(make_message(date=cutoff))
+    assert not await fetch_rows(feed_db)
 
 
 # --- отметка группы ---------------------------------------------------------
@@ -890,4 +900,4 @@ async def test_build_app_wires_feed_service(tmp_path, monkeypatch) -> None:
 
 def test_default_limits_are_bounded() -> None:
     assert MAX_MEDIA_BYTES == 10 * 1024 * 1024
-    assert RETENTION_SECONDS == 12 * 3600
+    assert RETENTION_SECONDS == 14 * 86400
