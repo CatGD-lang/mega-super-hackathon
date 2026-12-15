@@ -16,11 +16,16 @@ from aiogram.enums import ChatMemberStatus
 from aiogram.types import (
     Chat,
     ChatMemberUpdated,
+    Contact,
+    Dice,
     Document,
     Message,
     MessageAutoDeleteTimerChanged,
     PaidMessagesWaived,
     PhotoSize,
+    Poll,
+    PollOption,
+    Sticker,
     Update,
     User,
 )
@@ -285,6 +290,43 @@ def test_media_of_prefers_largest_photo_and_maps_safe_types() -> None:
 
 def test_message_without_media_is_not_a_media_ref() -> None:
     assert media_of(make_message()) is None
+
+
+def make_sticker(emoji: str | None) -> Sticker:
+    return Sticker(
+        file_id="s", file_unique_id="u", type="regular", width=64, height=64,
+        is_animated=False, is_video=False, emoji=emoji,
+    )
+
+
+@pytest.mark.parametrize(
+    ("emoji", "label"),
+    [
+        ("💜", "Стикер 💜"),
+        ("💜😺", "Стикер 💜"),
+        ("❤️‍🔥 💜", "Стикер ❤️‍🔥"),
+        ("👍🏽😺", "Стикер 👍🏽"),
+        ("🇺🇦🇵🇱", "Стикер 🇺🇦"),
+        (None, "Стикер"),
+        ("не эмодзи", "Стикер"),
+    ],
+)
+def test_feed_text_uses_first_complete_sticker_emoji(emoji: str | None, label: str) -> None:
+    message = make_message(text=None).model_copy(update={"sticker": make_sticker(emoji)})
+    assert feed_text(message) == label
+
+
+def test_feed_text_labels_non_text_content_without_replacing_caption() -> None:
+    doc = Document(file_id="d", file_unique_id="u")
+    photo = PhotoSize(file_id="p", file_unique_id="u", width=10, height=10)
+    assert feed_text(make_message(text=None, document=doc)) == "Файл"
+    assert feed_text(make_message(text=None, photo=[photo])) == "Фото"
+    assert feed_text(make_message(text=None, photo=[photo], caption="Подпись")) == "Подпись"
+    assert feed_text(make_message(text=None, document=doc, caption=" ")) == "Файл"
+    plain = make_message(text=None)
+    assert feed_text(plain.model_copy(update={"dice": Dice(emoji="🎲", value=4)})) == "Бросок"
+    contact = Contact(phone_number="123456789", first_name="Alice")
+    assert feed_text(plain.model_copy(update={"contact": contact})) == "Контакт"
 
 
 # --- служебные события -------------------------------------------------------
@@ -946,6 +988,31 @@ async def test_dispatcher_captures_before_handlers(feed_db: aiosqlite.Connection
     ) as cur:
         assert [tuple(row) for row in await cur.fetchall()] == [
             ("новый текст", NOW + 5), ("ещё одна правка", NOW + 5),
+        ]
+
+
+async def test_dispatcher_captures_sticker_and_poll_labels(feed_db: aiosqlite.Connection) -> None:
+    await bind_chat(feed_db)
+    dispatcher = create_dispatcher(feed_db, settings_with_chats())
+    poll = Poll(
+        id="poll", question="Какой вариант?",
+        options=[PollOption(persistent_id="1", text="Первый", voter_count=0)],
+        total_voter_count=0, is_closed=False, is_anonymous=True, type="regular",
+        allows_multiple_answers=False, allows_revoting=False, members_only=False,
+    )
+    sticker_message = make_message(text=None).model_copy(update={"sticker": make_sticker("💜😺")})
+    poll_message = make_message(message_id=2, text=None).model_copy(update={"poll": poll})
+    poll_edit = poll_message.model_copy(update={"edit_date": NOW + 1})
+    async with Bot(token=FAKE_TOKEN) as bot:
+        await dispatcher.feed_update(bot, Update(update_id=1, message=sticker_message))
+        await dispatcher.feed_update(bot, Update(update_id=2, message=poll_message))
+        await dispatcher.feed_update(bot, Update(update_id=3, edited_message=poll_edit))
+
+    async with feed_db.execute(
+        "SELECT message_id, text FROM message_feed_list ORDER BY message_id, edit_id"
+    ) as cur:
+        assert [tuple(row) for row in await cur.fetchall()] == [
+            (1, "Стикер 💜"), (2, "Опрос"), (2, "Опрос"),
         ]
 
 
