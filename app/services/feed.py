@@ -220,13 +220,10 @@ RETURNING org_id, id
 """
 
 # Отметка «в этом чате бывают группы» без истории сообщений. Нужна и пустым
-# группам: доказательство типа чата не должно зависеть от первого сообщения.
+# группам: доказательство типа чата не зависит от того, создана ли организация.
 MARK_GROUP_SQL = """
 INSERT OR IGNORE INTO message_feed_groups(chat_id)
-SELECT c.chat_id
-  FROM chats c
-  JOIN portal_orgs o ON o.id = c.org_id
- WHERE c.chat_id = ?
+SELECT chat_id FROM chats WHERE chat_id = ?
 """
 
 # Вложение медиа: только та же организация, что зафиксирована при вставке, и
@@ -252,16 +249,6 @@ UPDATE message_feed_edits
          WHERE c.chat_id = ? AND c.org_id = ? AND c.enabled = 1
        )
 """
-
-# Проверка отметки после INSERT OR IGNORE: повторная запись ничего не вставляет.
-MARKED_GROUP_SQL = """
-SELECT 1
-  FROM message_feed_groups g
-  JOIN chats c ON c.chat_id = g.chat_id
-  JOIN portal_orgs o ON o.id = c.org_id
- WHERE g.chat_id = ?
-"""
-
 
 def chat_type_of(chat: Any) -> str:
     """Тип чата строкой: ``ChatType`` из aiogram и обычная строка дают одно."""
@@ -663,7 +650,6 @@ class FeedStore:
         организации, схемы ленты нет или сообщение уже записано.
         """
         try:
-            await self.conn.execute(MARK_GROUP_SQL, (int(chat_id),))
             async with self.conn.execute(
                 INSERT_EDIT_SQL if revision_key is not None else INSERT_METADATA_SQL,
                 (
@@ -685,6 +671,9 @@ class FeedStore:
                 ),
             ) as cursor:
                 row = await cursor.fetchone()
+            if row is not None:
+                async with self.conn.execute(MARK_GROUP_SQL, (int(chat_id),)):
+                    pass
         except BaseException:
             await _rollback_quietly(self.conn)
             raise
@@ -692,14 +681,16 @@ class FeedStore:
         return (int(row[0]), int(row[1]) if revision_key is not None else 0) if row else None
 
     async def mark_group(self, chat_id: int) -> bool:
-        """Отметить чат как группу, если он привязан к действующей организации.
+        """Отметить существующий чат как группу по событию Telegram.
 
         Повторный вызов — не ошибка: ``True`` означает «отметка есть», а не
         «строка вставлена сейчас».
         """
         cursor = await self.conn.execute(MARK_GROUP_SQL, (int(chat_id),))
         await cursor.close()
-        async with self.conn.execute(MARKED_GROUP_SQL, (int(chat_id),)) as reader:
+        async with self.conn.execute(
+            "SELECT 1 FROM message_feed_groups WHERE chat_id = ?", (int(chat_id),)
+        ) as reader:
             row = await reader.fetchone()
         await self.conn.commit()
         return bool(row)
@@ -965,7 +956,7 @@ class FeedCaptureService:
 async def mark_feed_group(conn: aiosqlite.Connection, chat_id: int) -> bool:
     """Отметить чат как группу для сайта; ошибки БД не выходят наружу.
 
-    Вызывается после привязки чата к организации (событие членства), чтобы в
+    Вызывается при событии членства, чтобы после привязки к организации в
     ленте появились и пустые группы. Схему PG не трогает: там нет ``conn``.
     """
     try:

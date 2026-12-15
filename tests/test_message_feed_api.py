@@ -1,16 +1,73 @@
 import time
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
+from aiogram import Bot
+from aiogram.types import Chat, ChatMemberLeft, ChatMemberMember, ChatMemberUpdated, Update, User
 
 pytest.importorskip("fastapi")
 httpx = pytest.importorskip("httpx")
 
+from app.bot import create_dispatcher  # noqa: E402
 from app.db.database import connect, init_db  # noqa: E402
 from app.db.repositories import Repositories  # noqa: E402
 from app.services import portal  # noqa: E402
 from app.services.feed_policy import RETENTION_SECONDS  # noqa: E402
+from app.utils.settings import Settings  # noqa: E402
 from web.app import create_app  # noqa: E402
 from web.security import SESSION_COOKIE  # noqa: E402
+
+
+@pytest.mark.parametrize("create_org_late", [False, True])
+async def test_feed_shows_both_groups_and_keeps_second_after_removal(
+    db, tmp_path, monkeypatch, create_org_late,
+):
+    token = "123456789:" + "A" * 35
+    dispatcher = create_dispatcher(db, Settings(bot_token=token, allowed_chat_ids=()))
+    monkeypatch.setattr(Bot, "send_message", AsyncMock())
+    async with Bot(token).context() as bot:
+        bot_user = User(id=bot.id, first_name="Bot", is_bot=True)
+        left, member = ChatMemberLeft(user=bot_user), ChatMemberMember(user=bot_user)
+
+        async def membership(update_id, chat_id, title, *, actor=101, joined=True, kind="group"):
+            event = ChatMemberUpdated(
+                chat=Chat(id=chat_id, type=kind, title=title),
+                from_user=User(id=actor, first_name="Owner", is_bot=False),
+                date=datetime.now(UTC),
+                old_chat_member=left if joined else member,
+                new_chat_member=member if joined else left,
+            )
+            await dispatcher.feed_update(bot, Update(update_id=update_id, my_chat_member=event))
+
+        if create_org_late:
+            await membership(1, -22, "Второй чат")
+        org_id = (await portal.create_org(db, 101))["id"]
+        await membership(2, -1001, "Первый чат", kind="supergroup")
+        if not create_org_late:
+            await membership(3, -22, "Второй чат")
+        await portal.create_org(db, 202)
+        await membership(4, -33, "Чужой чат", actor=202)
+        await membership(5, -44, "Чат без организации", actor=303)
+        await membership(6, -1005, "Канал", kind="channel")
+
+        session = await portal.create_session(db, 101, active_org_id=org_id)
+        app = create_app(tmp_path / "test.db", backend="sqlite", serve_site=False)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            client.cookies.set(SESSION_COOKIE, session)
+            base = "/api/message-feed/chats"
+            second = {"chat_id": "-22", "title": "Второй чат"}
+            first = {"chat_id": "-1001", "title": "Первый чат"}
+            assert (await client.get(base)).raise_for_status().json()["items"] == [second, first]
+
+            await membership(7, -1001, "Первый чат", joined=False, kind="supergroup")
+            assert (await client.get(base)).raise_for_status().json()["items"] == [second]
+            assert (await client.get(f"{base}/-1001/messages")).status_code == 404
+            assert (await client.get("/api/messages/stream?chat_id=-1001")).status_code == 404
+            second_feed = (await client.get(f"{base}/-22/messages")).raise_for_status().json()
+            assert second_feed["items"] == []
 
 
 async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):

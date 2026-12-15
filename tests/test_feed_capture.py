@@ -907,6 +907,29 @@ async def test_membership_without_sqlite_conn_does_not_touch_marker(
         assert (await cur.fetchone())[0] == 0
 
 
+async def test_bot_promotion_repairs_legacy_group_marker_without_changing_owner(feed_db) -> None:
+    from app.db.sqlite_store import SqlitePortalStore
+
+    org_id = await bind_chat(feed_db)
+    repos = Repositories.from_connection(feed_db)
+    await repos.chats.update(CHAT_ID, enabled=False)
+    event = member_update()
+    bot_user = event.new_chat_member.user
+    update = SimpleNamespace(
+        chat=event.chat,
+        from_user=human(OWNER_ID + 1),
+        old_chat_member=member(ChatMemberStatus.MEMBER, bot_user),
+        new_chat_member=member(ChatMemberStatus.ADMINISTRATOR, bot_user),
+    )
+    await on_bot_membership(update, SilentBot(), repos, SqlitePortalStore(feed_db))
+
+    async with feed_db.execute("SELECT chat_id FROM message_feed_groups") as cur:
+        assert [int(row[0]) for row in await cur.fetchall()] == [CHAT_ID]
+    chat = await repos.chats.get(CHAT_ID)
+    assert chat is not None and chat.org_id == org_id and chat.added_by is None
+    assert not chat.enabled  # A Telegram promotion does not override moderation settings.
+
+
 # --- middleware и сборка ----------------------------------------------------
 
 
