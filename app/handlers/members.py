@@ -17,6 +17,7 @@ from aiogram.types import ChatMemberUpdated
 
 from app.db.repositories import Repositories
 from app.services.chat_roles import ChatRoleIndex
+from app.services.rating import on_join
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,8 @@ async def on_member_update(event: ChatMemberUpdated, bot: Bot, repos: Repositori
         )
     except Exception:
         logger.exception("seen_users: не удалось записать %s в чате %s", user.id, event.chat.id)
+    if joined and isinstance(repos, Repositories):
+        await on_join(repos.seen_users.conn, bot, event.chat.id, user)
     # Роль в чате меняется этим же событием: повышение сразу даёт иммунитет
     # от модерации, понижение — сразу его снимает. Без этого пришлось бы
     # ждать TTL индекса ролей.

@@ -185,18 +185,43 @@ class FeedActionConsumer:
             claim_token=token,
         )
 
-    async def _finish(self, claimed: ClaimedAction, status: str, code: str | None) -> None:
+    async def _finish(
+        self,
+        claimed: ClaimedAction,
+        status: str,
+        code: str | None,
+        *,
+        user_id: int | None = None,
+        until: int | None = None,
+    ) -> None:
         """Записать терминальный статус ровно для своего захвата."""
         conn = await self._connection()
         timestamp = int(self.clock())
-        await conn.execute(
-            """UPDATE feed_actions
-               SET status = ?, error_code = ?, finished_at = ?, updated_at = ?,
-                   claim_token = NULL
-               WHERE id = ? AND claim_token = ? AND status = 'running'""",
-            (status, code, timestamp, timestamp, claimed.id, claimed.claim_token),
-        )
-        await conn.commit()
+        try:
+            async with conn.execute(
+                """UPDATE feed_actions
+                   SET status = ?, error_code = ?, finished_at = ?, updated_at = ?,
+                       claim_token = NULL
+                   WHERE id = ? AND claim_token = ? AND status = 'running'""",
+                (status, code, timestamp, timestamp, claimed.id, claimed.claim_token),
+            ) as cur:
+                changed = cur.rowcount == 1
+            if (
+                changed and status == "succeeded"
+                and user_id is not None and claimed.action in TARGET_ACTIONS
+            ):
+                created_at = until - MUTE_SECONDS if until is not None else timestamp
+                await conn.execute(
+                    """INSERT INTO punishments(chat_id, user_id, kind, until, source,
+                                               moderator_id, reason, created_at)
+                       VALUES (?, ?, ?, ?, 'manual', ?, 'web feed', ?)""",
+                    (claimed.chat_id, user_id, claimed.action, until,
+                     claimed.actor_telegram_id, created_at),
+                )
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
 
     # --- Проверки ----------------------------------------------------------
 
@@ -315,7 +340,9 @@ class FeedActionConsumer:
             return "failed:target_missing"
         return None
 
-    async def _call(self, claimed: ClaimedAction, user_id: int | None) -> str | None:
+    async def _call(
+        self, claimed: ClaimedAction, user_id: int | None, *, until: int | None
+    ) -> str | None:
         """Один вызов Bot API; вернуть ``(status, code)``-строку ошибки или ``None``."""
         try:
             if claimed.action == "delete":
@@ -334,7 +361,7 @@ class FeedActionConsumer:
                     claimed.chat_id,
                     user_id,
                     permissions=_MUTE_PERMISSIONS,
-                    until_date=int(self.clock()) + MUTE_SECONDS,
+                    until_date=until,
                 )
             elif claimed.action == "ban":
                 assert user_id is not None
@@ -410,9 +437,10 @@ class FeedActionConsumer:
             status, _, code = error.partition(":")
             await self._finish(claimed, status, code or None)
             return
-        error = await self._call(claimed, user_id)
+        until = int(self.clock()) + MUTE_SECONDS if claimed.action == "mute" else None
+        error = await self._call(claimed, user_id, until=until)
         if error is None:
-            await self._finish(claimed, "succeeded", None)
+            await self._finish(claimed, "succeeded", None, user_id=user_id, until=until)
             await self._announce(claimed, user_id)
             return
         status, _, code = error.partition(":")

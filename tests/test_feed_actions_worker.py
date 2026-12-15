@@ -27,6 +27,7 @@ from app.services.feed_actions import (  # noqa: E402
     FEED_TTL_SECONDS,
     FeedActionConsumer,
 )
+from app.services.rating import Rating, RatingService  # noqa: E402
 
 ACTOR = 101
 TARGET = 555
@@ -288,6 +289,26 @@ async def test_kick_uses_single_unban(seeds):
         assert not [c for c in bot.calls if c[0] == "ban_chat_member"]
         assert bot.calls[-1] == (
             "send_message", CHAT, f"Модерация: Участник (ID {TARGET}) исключён из чата."
+        )
+    finally:
+        await worker.close()
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_only_confirmed_feed_ban_counts_for_rating(seeds, confirmed):
+    bot = FakeBot()
+    bot.member(BOT_ID, "administrator", can_restrict_members=True)
+    bot.member(TARGET, "member")
+    if not confirmed:
+        bot.action_error = TelegramNetworkError("BanChatMember", "timeout")
+    worker = consumer(seeds, bot)
+    action_id = await seeds.enqueue("ban")
+    try:
+        assert await worker.run_once()
+        assert (await seeds.row(action_id))["status"] == ("succeeded" if confirmed else "unknown")
+        assert not await worker.run_once()
+        assert await RatingService(seeds.db).get(CHAT, TARGET) == (
+            Rating(24, 24) if confirmed else Rating(0, 0)
         )
     finally:
         await worker.close()

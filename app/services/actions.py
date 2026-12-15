@@ -52,20 +52,23 @@ class ModerationAction:
 class ActionExecutor(Protocol):
     """Контракт исполнителя действий (реализуется в Telegram-слое)."""
 
-    async def execute(self, action: ModerationAction) -> None:
-        """Применить действие. Ошибки обрабатывает вызывающая сторона."""
+    async def execute(self, action: ModerationAction) -> bool | None:
+        """Применить действие. False — исполнитель не подтвердил его применение."""
         ...
 
 
 async def apply_actions(
     executor: ActionExecutor | None,
     actions: tuple[ModerationAction, ...] | list[ModerationAction],
-) -> None:
-    """Применить действия по порядку. ``None`` — режим «только планировать»."""
+) -> tuple[ModerationAction, ...]:
+    """Применить действия по порядку и вернуть выполненные."""
     if executor is None:
-        return
+        return ()
+    applied = []
     for action in actions:
-        await executor.execute(action)
+        if await executor.execute(action) is not False:
+            applied.append(action)
+    return tuple(applied)
 
 
 def action_label(actions: tuple[ModerationAction, ...]) -> str:
