@@ -24,6 +24,14 @@
     return id;
   };
   window.clearTimeout = id => id < 0 ? timers.delete(id) : realClearTimeout(id);
+  const streams = [];
+  window.EventSource = class extends EventTarget {
+    static CLOSED = 2;
+    constructor(url) { super(); this.url = new URL(url); streams.push(this); }
+    close() { this.readyState = 2; }
+    send(type, value = {}) { this.dispatchEvent(new MessageEvent(type, {data: JSON.stringify(value)})); }
+  };
+  const stream = () => streams.at(-1);
 
   let releaseOne = null;
   let releaseTwo = null;
@@ -142,14 +150,10 @@
   const more = () => document.querySelector('.filter-actions .btn');
   const status = () => document.querySelector('.feed-status');
   const wait = () => new Promise(resolve => realSetTimeout(resolve, 0));
-  const tick = async () => {
-    for (const [id, t] of [...timers]) { timers.delete(id); t.fn(); }
-    await wait();
-  };
   // setTimeout=0 перезапускается в цикле, пока не останется макрозадач fetch.
   const flush = async () => { for (let i = 0; i < 25; i += 1) await wait(); };
   // Прокручивает опрос действия: на каждом шаге срабатывает самый близкий
-  // по задержке таймер (опрос 1500мс идёт раньше автообновления 15000мс).
+  // по задержке таймер (опрос 1500мс идёт раньше локального отсчёта 15000мс).
   const runPolls = async (until, steps = 20) => {
     for (let i = 0; i < steps; i += 1) {
       await flush();
@@ -226,7 +230,7 @@
     await flush();
     const leaveId = [...Object.keys(statusPlan)].pop();
     const beforeLeave = statusCalls.length;
-    check(timers.size >= 2, 'action poll is scheduled with autorefresh');
+    check(timers.size >= 2, 'action poll is scheduled with local countdown');
     tabs()[1].click();
     await wait();
     check(timers.size === 1, 'chat switch cancels action polling');
@@ -280,7 +284,7 @@
       'unpin success makes pin available again');
 
     userPunishments = { mute: { id: '101', until: now + 10800 }, ban: { id: '102', until: null } };
-    await tick();
+    stream().send('entry', oneFeed().items[1]);
     check(/Размут \(осталось 3 ч\)/.test(actionBtn('20', 'unmute').textContent), 'mute countdown');
     check(/Разбан \(бессрочно\)/.test(actionBtn('20', 'unban').textContent), 'permanent ban');
     actionBtn('20', 'unmute').click();
@@ -310,7 +314,7 @@
 
     // Статус сохраняется, когда строка пересобирается из-за нового медиа.
     uploaded = true;
-    await tick();
+    stream().send('entry', oneFeed().items[2]);
     check(ids().join(',') === '30,20,10', 'media refresh keeps the row');
     check(list()[2].querySelector('a.feed-link'), 'media appears after refresh');
     check(/[Нн]еизвестен|[Пп]роверьте/i.test(actionNote('10')), 'action status survives media re-render');
@@ -397,21 +401,28 @@
     const realNow = Date.now;
     Date.now = () => (now + 90) * 1000;
     try {
-      await tick();
+      const before = calls.length;
+      stream().send('entry', oneFeed().items.at(-1));
       check(ids().join(',') === '30,20,10', 'expired paged message removed');
       check(list()[2].querySelector('a.feed-link'), 'attachment appears after upload');
+      check(calls.length === before, 'event renders without fetching the list');
     } finally {
       Date.now = realNow;
     }
 
     // Смена чата: чужие сообщения не остаются, поздний ответ игнорируется.
     deferTwo = true;
+    const oldStream = stream();
     tabs()[1].click();
+    const leftStream = stream();
+    check(oldStream.readyState === EventSource.CLOSED && leftStream.url.pathname === '/api/messages/stream' &&
+      leftStream.url.searchParams.get('chat_id') === '@two', 'switch connects only to selected chat');
     check(ids().length === 0, 'feed cleared immediately on chat switch');
     tabs()[0].click();
     await wait();
     check(ids().join(',') === '30,20,10', 'previous chat reloaded');
     releaseTwo();
+    leftStream.send('entry', twoFeed().items[0]);
     await wait();
     check(ids().join(',') === '30,20,10', 'late response from left chat is ignored');
     deferTwo = false;
@@ -429,8 +440,9 @@
     tabs()[0].click();
     const pending = calls.filter(call => call.url === '/api/message-feed/chats/%40one/messages').pop();
     check(!pending.init.signal.aborted, 'pending request is alive while page is open');
-    check(timers.size === 1, 'autorefresh is scheduled once');
+    check(timers.size === 0, 'feed does not schedule network polling');
     window.dispatchEvent(new Event('pagehide'));
+    check(stream().readyState === EventSource.CLOSED, 'pagehide closes the connection');
     check(pending.init.signal.aborted, 'request aborted on pagehide');
     check(timers.size === 0, 'timers cleared on pagehide');
     releaseOne();
@@ -438,26 +450,21 @@
     check(ids().length === 0, 'response after pagehide is ignored');
     deferOne = false;
 
-    // Смена организации: прежние таймеры снимаются, состояние строится заново.
+    // Смена организации закрывает предыдущее соединение.
     await render(enabled);
-    check(timers.size === 1, 'autorefresh is scheduled once per page');
+    const orgStream = stream();
     const otherOrg = { ...me, active_org_id: 8, orgs: [{ id: 8, name: 'Other' }], capabilities: { message_feed: true } };
     await render(otherOrg);
-    check(timers.size === 1, 'previous timers replaced on org change');
+    check(timers.size === 0 && orgStream.readyState === EventSource.CLOSED, 'old org stream closes');
     check(ids().join(',') === '30,20,10', 'feed rebuilt for the new org');
 
-    // Скрытая вкладка не опрашивает API: тик только переносит следующий опрос.
-    const beforeHidden = calls.length;
-    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
-    await tick();
-    check(calls.length === beforeHidden, 'hidden tab does not poll the API');
-    check(timers.size === 1, 'hidden tab reschedules instead of polling');
-    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
-    await tick();
-    check(calls.length > beforeHidden, 'visible tab polls again');
+    const beforeReady = calls.length;
+    stream().send('ready');
+    await flush();
+    check(calls.length === beforeReady + 1, 'ready after reconnect catches up once');
 
     edited = true;
-    await tick();
+    stream().send('entry', oneFeed().items[0]);
     check(ids().join(',') === '30,30,20,10', 'edit is a separate row above its original');
     const revision = list()[0];
     check(revision.querySelector('.feed-text').textContent === 'новая версия' &&
@@ -465,8 +472,13 @@
       revision.querySelector('.feed-edited').previousElementSibling.textContent === 'ответ на @petr (#11)',
       'edit badge is next to the retained reply');
     check(!list()[1].querySelector('.feed-edited'), 'original remains unchanged');
-    await tick();
-    check(ids().join(',') === '30,30,20,10', 'refresh does not duplicate the edit');
+    stream().send('entry', oneFeed().items[0]);
+    stream().send('entry', {...twoFeed().items[0], message_id: 999});
+    check(ids().join(',') === '30,30,20,10', 'duplicate and foreign events are ignored');
+    const incoming = {...oneFeed().items[1], message_id: 31, created_at: now, text: 'SSE'};
+    stream().send('entry', incoming);
+    stream().send('entry', incoming);
+    check(ids().join(',') === '31,30,30,20,10', 'new message is inserted at the top only once');
 
     result.textContent = 'PASS message feed';
   })().catch(error => { result.textContent = 'FAIL ' + error.message; });
