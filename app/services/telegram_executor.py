@@ -145,7 +145,7 @@ class TelegramActionExecutor:
 
     async def _execute(self, action: ModerationAction) -> bool | None:
         if action.kind is ActionKind.DELETE:
-            await self._delete(action)
+            return await self._delete(action)
         elif action.kind is ActionKind.WARN:
             # Предупреждение — это текст в уведомлении, отдельного метода нет.
             logger.debug("предупреждение в чате %s учтено", action.chat_id)
@@ -160,10 +160,10 @@ class TelegramActionExecutor:
         elif action.kind is ActionKind.SEND_HELP:
             await self._send_help(action)
 
-    async def _delete(self, action: ModerationAction) -> None:
+    async def _delete(self, action: ModerationAction) -> bool:
         if action.message_id is None:
-            return
-        await self.bot.delete_message(action.chat_id, action.message_id)
+            return False
+        return await self.bot.delete_message(action.chat_id, action.message_id) is True
 
     async def _mute(self, action: ModerationAction) -> bool:
         if action.user_id is None:

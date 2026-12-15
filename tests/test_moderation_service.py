@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import aiosqlite
+import pytest
 
 from app.analysis.base import Verdict, VerdictAction
 from app.analysis.manager import create_manager
@@ -13,6 +14,7 @@ from app.services.cooldown import Cooldown
 from app.services.dedup import DedupCache
 from app.services.moderation import ModerationRequest, ModerationService
 from app.services.strikes import Punishment
+from web import db_api
 
 RULESET = load_ruleset()
 MANAGER = create_manager(RULESET)
@@ -32,7 +34,7 @@ class RecordingExecutor:
     def __init__(self) -> None:
         self.actions: list[ModerationAction] = []
 
-    async def execute(self, action: ModerationAction) -> None:
+    async def execute(self, action: ModerationAction) -> bool | None:
         self.actions.append(action)
 
 
@@ -132,6 +134,28 @@ async def test_auto_mode_deletes_review_without_strike(db: aiosqlite.Connection)
         ActionKind.NOTIFY_ADMINS,
     ]
     assert await repos.warnings.count_active(CHAT_ID, USER_ID) == 0
+
+
+@pytest.mark.parametrize("confirmed", [True, False, None])
+async def test_quarantine_reports_only_confirmed_auto_deletion(db, confirmed) -> None:
+    class Executor(RecordingExecutor):
+        async def execute(self, action: ModerationAction) -> bool | None:
+            self.actions.append(action)
+            return confirmed if action.kind is ActionKind.DELETE else True
+
+    executor = Executor()
+    service, repos = build_service(db, executor=executor)
+    await repos.chats.get_or_create(CHAT_ID)
+    await repos.chats.update(CHAT_ID, mode="auto")
+    await service.handle(make_request(CLEAN_TEXT, message_id=463))
+    await service.handle(make_request(REVIEW_TEXT, message_id=464))
+
+    (item,) = (await db_api.list_quarantine(db))["items"]
+    assert item["message_id"] == 464
+    assert item["action"] == "delete+notify_admins"
+    assert ("auto_delete_confirmed_at" in item) is (confirmed is True)
+    assert [a.message_id for a in executor.actions if a.kind is ActionKind.DELETE] == [464]
+    assert "auto_delete_confirmed_at" not in (await db_api.list_events(db))["items"][0]
 
 
 async def test_block_escalates_through_strikes(db: aiosqlite.Connection) -> None:

@@ -15,12 +15,13 @@
     return Number.isSafeInteger(value) && value > 0;
   }
 
-  function telegramMessageLink(item) {
+  function telegramMessageLink(item, deletionUnconfirmed) {
     // У обычных групп нет ссылки t.me/c; ID супергруппы смещён на 10^12.
     if (!Number.isSafeInteger(item.chat_id) || item.chat_id >= -1000000000000 ||
         !positiveInt(item.message_id)) return null;
     var chatId = -item.chat_id - 1000000000000;
-    var link = el("a", "btn btn-secondary btn-sm", "Открыть в Telegram");
+    var link = el("a", "btn btn-secondary btn-sm",
+      deletionUnconfirmed ? "Ссылка на оригинал в Telegram" : "Открыть в Telegram");
     link.href = "https://t.me/c/" + chatId + "/" + item.message_id;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
@@ -35,7 +36,7 @@
       }));
   }
 
-  function actionControls(item, scope) {
+  function actionControls(item, scope, link) {
     var controls = el("div", "ticket-tags");
     var button = el("button", "btn btn-danger btn-sm", "Удалить сообщение");
     var status = el("span");
@@ -59,8 +60,10 @@
           if (!data || data.action_id !== actionId) {
             show("Не удалось подтвердить результат удаления", "amber");
           } else if (data.status === "succeeded" && data.outcome === "deleted") {
+            if (link) link.remove();
             show("Сообщение удалено", "green");
           } else if (data.status === "succeeded" && data.outcome === "already_absent") {
+            if (link) link.remove();
             show("Сообщения уже не было в чате", "slate");
           } else if (data.status === "failed") {
             show("Не удалось удалить сообщение", "red");
@@ -152,15 +155,22 @@
     if (item.category) {
       tags.appendChild(ui.badge(live.categoryLabel(item.category), "amber"));
     }
-    var canDelete = scope && positiveInt(item.id) && positiveInt(item.created_at) && !isSensitive(item);
+    var deleted = positiveInt(item.auto_delete_confirmed_at);
+    var deletionUnconfirmed = !deleted && typeof item.action === "string" &&
+      item.action.split("+").indexOf("delete") !== -1;
+    var canDelete = scope && positiveInt(item.id) && positiveInt(item.created_at) &&
+      positiveInt(item.message_id) && !deleted && !isSensitive(item);
     if (!canDelete) tags.appendChild(ui.badge("Ожидает решения", "slate"));
     if (item.rule_id) {
       tags.appendChild(el("span", "ticket-ai", "rule: " + item.rule_id));
     }
-    var open = telegramMessageLink(item);
+    if (positiveInt(item.message_id)) tags.appendChild(ui.badge("Сообщение №" + item.message_id, "slate"));
+    if (deleted) tags.appendChild(ui.badge("Бот удалил сообщение", "green"));
+    if (deletionUnconfirmed) tags.appendChild(ui.badge("Автоудаление не подтверждено", "amber"));
+    var open = deleted ? null : telegramMessageLink(item, deletionUnconfirmed);
     if (open) tags.appendChild(open);
     main.appendChild(tags);
-    if (canDelete) main.appendChild(actionControls(item, scope));
+    if (canDelete) main.appendChild(actionControls(item, scope, open));
 
     row.appendChild(main);
     return row;

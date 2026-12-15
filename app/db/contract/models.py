@@ -131,6 +131,7 @@ class Event:
     def from_row(cls, row: Mapping[str, Any]) -> Event:
         data = dict(row)
         data.pop("org_id", None)
+        data.pop("auto_delete_confirmed_at", None)  # SQLite quarantine read-model metadata.
         raw = data.pop("findings_json")
         data["findings"] = json.loads(raw) if isinstance(raw, str) else list(raw or [])
         return cls(**data)

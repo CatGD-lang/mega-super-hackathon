@@ -10,12 +10,16 @@
   const me = { authenticated: true, active_org_id: 7, orgs: [{ id: 7, name: "Test" }],
     permissions: ["quarantine", "moderate"] };
   const markup = '<img src=x onerror="window.injected=true">';
-  const items = [1, 2, 3, 4, 5, 6, 7].map(id => ({ id, created_at: 1700000000 + id, text: markup }));
+  const items = Array.from({length: 9}, (_, index) => ({ id: index + 1,
+    created_at: 1700000001 + index, text: markup, chat_id: -123456789, message_id: 432 + index }));
   Object.assign(items[0], { chat_id: -1001234567890, message_id: 432, rule_id: 'user_report' });
   Object.assign(items[1], { chat_id: -123456789, message_id: 433 });
-  Object.assign(items[2], { chat_id: -1001234567890, message_id: null });
   items[5].category = 'SELF_HARM';
   items[6].created_at = 0;
+  Object.assign(items[7], { chat_id: -1005662825678, message_id: 464,
+    action: 'delete+notify_admins', auto_delete_confirmed_at: 1700000010 });
+  Object.assign(items[8], { chat_id: -1005662825678, message_id: 466, action: 'delete+notify_admins' });
+  items[8].created_at = 0;
   const calls = [];
   const attempts = {};
   const realSetTimeout = window.setTimeout;
@@ -76,9 +80,13 @@
     await ShieldLive.pages.quarantine(me);
     check(buttons().length === 0, 'missing capability');
     const links = [...document.querySelectorAll('.ticket-item a')];
-    check(links.length === 1 && links[0].textContent === 'Открыть в Telegram' &&
+    check(links.length === 2 && links[0].textContent === 'Открыть в Telegram' &&
       links[0].href === 'https://t.me/c/1234567890/432' && links[0].target === '_blank' &&
       links[0].rel === 'noopener noreferrer', 'report links to the original message in read-only mode');
+    check(text(8).includes('Сообщение №464') && text(8).includes('Бот удалил сообщение'),
+      'confirmed auto-deletion keeps the exact ID and has no link');
+    check(text(9).includes('Автоудаление не подтверждено') &&
+      links[1].href === 'https://t.me/c/5662825678/466', 'legacy event never links to a neighbor');
     await ShieldLive.pages.quarantine({...me, capabilities: {delete_message: 'true'}});
     check(buttons().length === 0, 'capability must be boolean');
     await ShieldLive.pages.quarantine({...me, permissions: ['quarantine'], capabilities: {delete_message: true}});
@@ -107,6 +115,7 @@
     check(text(1).includes('Принято в очередь'), 'running is not success');
     await tick();
     check(text(1).includes('Сообщение удалено') && timers.size === 0, 'deleted, no terminal polling');
+    check(!document.querySelector('.ticket-item a[href$="/432"]'), 'remove link after confirmed deletion');
     check(text(1).includes(markup) && !window.injected && !document.querySelector('.ticket-item img'), 'safe text rendering');
     const pending = calls.find(call => call.url === '/api/orgs/7/actions/4');
     check(pending.init.cache === 'no-store' && !pending.init.signal.aborted, 'fresh GET with active signal');

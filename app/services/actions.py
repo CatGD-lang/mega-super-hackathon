@@ -60,13 +60,18 @@ class ActionExecutor(Protocol):
 async def apply_actions(
     executor: ActionExecutor | None,
     actions: tuple[ModerationAction, ...] | list[ModerationAction],
+    *,
+    require_delete_confirmation: bool = False,
 ) -> tuple[ModerationAction, ...]:
     """Применить действия по порядку и вернуть выполненные."""
     if executor is None:
         return ()
     applied = []
     for action in actions:
-        if await executor.execute(action) is not False:
+        result = await executor.execute(action)
+        if require_delete_confirmation and action.kind is ActionKind.DELETE and result is not True:
+            continue
+        if result is not False:
             applied.append(action)
     return tuple(applied)
 
