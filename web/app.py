@@ -43,8 +43,8 @@ from app.db.factory import create_store, resolve_backend
 from app.services import branding, portal
 from web import db_api
 from web.feed_actions import feed_actions_router
-from web.graph_view import graph_view
 from web.message_feed import message_feed_router
+from web.moderation_view import events_view, graph_view, rules_view
 from web.runtime import LegacyProbe
 from web.runtime import install as install_runtime
 from web.security import clear_session_cookie, set_session_cookie
@@ -632,7 +632,7 @@ def create_app(
     ) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
             org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["events"])
-            return await db_api.list_events(
+            data = await db_api.list_events(
                 conn,
                 chat_id=chat_id,
                 verdict=verdict,
@@ -642,6 +642,7 @@ def create_app(
                 after=after,
                 org_id=org_id if scoped else None,
             )
+            return events_view(data)
 
         return await _fetch(call)
 
@@ -654,13 +655,14 @@ def create_app(
     ):
         async def call(conn: Any) -> dict[str, Any]:
             org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["quarantine"])
-            return await db_api.list_quarantine(
+            data = await db_api.list_quarantine(
                 conn,
                 limit=limit,
                 offset=offset,
                 after=after,
                 org_id=org_id if scoped else None,
             )
+            return events_view(data)
 
         return await _fetch(call)
 
@@ -678,7 +680,8 @@ def create_app(
     async def rules(request: Request, chat_id: int | None = None) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
             org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["rules"])
-            return await db_api.list_rules(conn, chat_id=chat_id, org_id=org_id if scoped else None)
+            data = await db_api.list_rules(conn, chat_id=chat_id, org_id=org_id if scoped else None)
+            return rules_view(data)
 
         return await _fetch(call)
 

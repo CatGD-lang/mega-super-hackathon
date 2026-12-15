@@ -32,24 +32,27 @@
     ILLEGAL_GOODS: "Запрещённые товары",
     SCAM: "Фишинг и мошенничество",
     SELF_HARM: "Самоповреждение",
-    PRIVACY: "Приватность / доксинг",
+    PRIVACY: "Разглашение личных данных",
     SPAM: "Спам и реклама",
     SUSPICIOUS: "Подозрительное",
+    MANUAL: "Ручная модерация",
+    LOCKDOWN: "Защита чата",
+    STAFF: "Команда чата",
   };
 
   var MODE_LABELS = { off: "Выключен", review: "Ручной", auto: "Авто" };
 
   function roleLabel(key) {
-    return ROLE_LABELS[key] || key || "Участник";
+    return ROLE_LABELS[key] || (key ? "Пользовательская роль" : "Участник");
   }
 
   function categoryLabel(code) {
     if (!code) return "—";
-    return CATEGORY_LABELS[String(code).toUpperCase()] || String(code);
+    return CATEGORY_LABELS[String(code).toUpperCase()] || "Другая категория";
   }
 
   function modeLabel(mode) {
-    return MODE_LABELS[mode] || mode || "—";
+    return MODE_LABELS[mode] || "—";
   }
 
   function trunc(text, limit) {

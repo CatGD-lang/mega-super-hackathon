@@ -86,6 +86,32 @@
 
   var state = { me: null, org: null, roles: [], members: [] };
 
+  var PRESET_LABELS = {
+    owner: "Владелец", admin: "Администратор", analyst: "Аналитик", viewer: "Наблюдатель",
+  };
+  var PERMISSION_LABELS = {
+    dashboard: "Просмотр обзора",
+    journal: "Просмотр журнала",
+    quarantine: "Просмотр карантина",
+    moderate: "Выполнение действий модерации",
+    rules: "Просмотр правил",
+    users: "Просмотр пользователей",
+    graph: "Просмотр графа связей",
+    chats: "Просмотр чатов",
+    settings: "Изменение настроек организации",
+    members: "Просмотр участников организации",
+    codes: "Создание кодов входа",
+  };
+
+  function roleName(key) {
+    var role = state.roles.find(function (item) { return item.key === key; });
+    return (role && role.name) || PRESET_LABELS[key] || "Пользовательская роль";
+  }
+
+  function permissionName(key) {
+    return PERMISSION_LABELS[key] || "Другое право доступа";
+  }
+
   function activeOrg() {
     if (!state.me || state.me.active_org_id === null) return null;
     var id = state.me.active_org_id;
@@ -238,7 +264,8 @@
     (state.me.orgs || []).forEach(function (org) {
       var button = el("button", "org-chip", org.name);
       button.type = "button";
-      button.title = "Чатов: " + org.chats_total + " · роль: " + org.role_key;
+      button.title = "Чатов: " + org.chats_total + " · роль: " +
+        (PRESET_LABELS[org.role_key] || "Пользовательская роль");
       if (org.id === state.me.active_org_id) button.classList.add("is-active");
       button.addEventListener("click", function () {
         status("");
@@ -263,20 +290,22 @@
 
   function refreshOrg() {
     state.org = activeOrg();
+    state.roles = [];
     if (!state.org) {
       $("#org-panel").hidden = true;
       return Promise.resolve();
     }
     $("#org-panel").hidden = false;
     $("#org-name").textContent = state.org.name;
-    $("#org-role").textContent = state.org.role_key;
+    $("#org-role").textContent = roleName(state.org.role_key);
     var rename = $("#rename-org");
     rename.hidden = !can("settings");
     $("#org-rename-name").value = state.org.name;
     return Promise.all([
       request("GET", "/dashboard?days=14").then(renderSummary),
-      loadRoles(),
-      can("members") ? loadMembers() : Promise.resolve(),
+      loadRoles().then(function () {
+        return can("members") ? loadMembers() : undefined;
+      }),
     ]);
   }
 
@@ -294,6 +323,7 @@
   function loadRoles() {
     return request("GET", "/orgs/" + state.org.id + "/roles").then(function (data) {
       state.roles = data.items || [];
+      $("#org-role").textContent = roleName(state.org.role_key);
       renderRoles(data.permissions || []);
     }).catch(function (error) {
       status(error.message, "error");
@@ -307,8 +337,8 @@
       var row = el("div", "role-row");
       var info = el("div", "role-info");
       info.appendChild(el("strong", "", role.name));
-      info.appendChild(el("span", "role-key", role.key + (role.preset ? " · пресет" : "")));
-      info.appendChild(el("span", "role-perms", (role.perms || []).join(", ")));
+      if (role.preset) info.appendChild(el("span", "role-key", "Готовая роль"));
+      info.appendChild(el("span", "role-perms", (role.perms || []).map(permissionName).join(", ") || "Нет прав доступа"));
       row.appendChild(info);
       if (can("codes")) {
         var button = el("button", "btn btn-ghost btn-sm", "Код входа");
@@ -330,7 +360,7 @@
         input.type = "checkbox";
         input.value = permission;
         label.appendChild(input);
-        label.appendChild(document.createTextNode(" " + permission));
+        label.appendChild(document.createTextNode(" " + permissionName(permission)));
         box.appendChild(label);
       });
     }
@@ -343,7 +373,7 @@
       role_key: roleKey,
     }).then(function (data) {
       status(
-        "Код для роли «" + roleKey + "»: " + data.code +
+        "Код для роли «" + roleName(roleKey) + "»: " + data.code +
           " (действует 7 дней, одноразовый). Введите его на сайте после входа.",
         "success"
       );
@@ -368,7 +398,7 @@
         var identity = el("span", "member-identity", accountName(member) + " · ");
         identity.appendChild(el("code", "", "ID " + member.telegram_id));
         row.appendChild(identity);
-        row.appendChild(el("span", "", member.role_key));
+        row.appendChild(el("span", "", roleName(member.role_key)));
         list.appendChild(row);
       });
       $("#members-panel").hidden = false;

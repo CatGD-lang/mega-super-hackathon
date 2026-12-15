@@ -25,7 +25,7 @@
       live.statCard("Проверено сообщений", kpis.events_total || 0, "За " + (data.days || 14) + " дней", "blue", "mail")
     );
     grid.appendChild(
-      live.statCard("Fast allow", kpis.allow_total || 0, "Без срабатываний правил", "green", "check")
+      live.statCard("Разрешено", kpis.allow_total || 0, "По итогам проверки", "green", "check")
     );
     grid.appendChild(
       live.statCard("В карантине", kpis.review_total || 0, "Ожидают решения", "amber", "clock")
@@ -312,7 +312,7 @@
       categories.slice(0, 8).forEach(function (item, index) {
         var row = el("div", "bar-row");
         var labelRow = el("div", "bar-label-row");
-        labelRow.appendChild(el("span", "bar-label", item.label || live.categoryLabel(item.code)));
+        labelRow.appendChild(el("span", "bar-label", live.categoryLabel(item.code)));
         labelRow.appendChild(el("span", "bar-value", fmt.number(item.count)));
         row.appendChild(labelRow);
         var track = el("div", "bar-track");

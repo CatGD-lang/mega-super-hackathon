@@ -9,6 +9,14 @@
   var el = live.el;
   var ui = live.ui;
   var fmt = live.fmt;
+  var CHECK_LABELS = {
+    keywords: "Ключевые слова",
+    links: "Ссылки",
+    forwarded: "Пересланные сообщения",
+    mentions: "Упоминания",
+    profile: "Профили участников",
+    classifier: "Содержание сообщений",
+  };
 
   function rulesCard(data) {
     var body;
@@ -22,7 +30,7 @@
         rules.map(function (rule) {
           var meta = rule.catalog || {};
           return [
-            meta.title ? meta.title + " · " + rule.rule_id : rule.rule_id,
+            rule.title || meta.title || "Правило без описания",
             fmt.number(rule.hits),
             meta.category ? live.categoryLabel(meta.category) : "—",
             meta.score === undefined || meta.score === null ? "—" : String(meta.score),
@@ -45,16 +53,16 @@
       body = el("div", "card-body");
       body.appendChild(
         ui.empty(
-          "Детекторы не настроены",
-          "Настройки порогов и детекторов меняются в боте. Здесь показаны текущие значения."
+          "Проверки не настроены",
+          "Настройки проверок можно изменить в боте."
         )
       );
     } else {
       body = ui.table(
-        ["Детектор", "Включён", "Вес", "Порог"],
+        ["Проверка", "Включена", "Вклад в оценку", "Порог срабатывания"],
         filters.map(function (filter) {
           return [
-            filter.detector,
+            CHECK_LABELS[filter.detector] || "Другая проверка",
             ui.badge(filter.enabled ? "Да" : "Нет", filter.enabled ? "green" : "slate"),
             filter.weight === undefined || filter.weight === null ? "—" : String(filter.weight),
             filter.threshold === undefined || filter.threshold === null ? "—" : String(filter.threshold),
@@ -62,7 +70,7 @@
         })
       );
     }
-    return ui.card({ title: "Детекторы чата", subtitle: "Только чтение", body: body, flush: true });
+    return ui.card({ title: "Проверки в чате", subtitle: "Только чтение", body: body, flush: true });
   }
 
   live.pages.rules = function (me) {
@@ -72,7 +80,7 @@
         return "Политика · " + org.name;
       },
       title: "Правила и страйки",
-      subtitle: "Пороги, детекторы и срабатывания правил организации.",
+      subtitle: "Что бот проверяет в чатах и какие правила срабатывают чаще всего.",
     });
     if (!main) return null;
 
