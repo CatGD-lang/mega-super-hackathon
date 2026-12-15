@@ -62,6 +62,8 @@
   function actionDoneText(action) {
     if (action === "mute") return "Мут выдан на 1 час";
     if (action === "ban") return "Бан выдан";
+    if (action === "unmute") return "Мут снят";
+    if (action === "unban") return "Бан снят";
     if (action === "kick") return "Участник исключён";
     if (action === "pin") return "Сообщение закреплено";
     if (action === "unpin") return "Сообщение откреплено";
@@ -422,6 +424,7 @@
     // Действия строки живут отдельно от узла: при обновлении медиа строка
     // пересобирается, а статус принятого действия должен сохраниться.
     var actionStates = Object.create(null); // message_id -> состояние
+    var punishmentsByUser = Object.create(null);
     var actionAbort = null; // отменяет POST/опрос покинутого чата
     var actionTimers = new Set();
 
@@ -482,9 +485,54 @@
         }
       }
       Array.prototype.forEach.call(box.querySelectorAll("button"), function (button) {
+        var kind = button.dataset.punishmentKind;
+        if (kind) {
+          var active = activePunishment(box.dataset.targetUser, kind);
+          var label = kind === "mute" ? "Мут 1 ч" : "Бан";
+          button.dataset.action = active ? "un" + kind : kind;
+          if (active) {
+            label = (kind === "mute" ? "Размут" : "Разбан") + remainingLabel(active.until);
+          }
+          if (button.textContent !== label) button.textContent = label;
+        }
         button.disabled = actionDisabled(state, button.dataset.action);
       });
     }
+
+    function activePunishment(userId, kind) {
+      var active = (punishmentsByUser[userId] || {})[kind];
+      return active && (active.until === null || active.until * 1000 > Date.now()) ? active : null;
+    }
+
+    function remainingLabel(until) {
+      if (until === null) return " (бессрочно)";
+      var minutes = Math.max(1, Math.ceil((until * 1000 - Date.now()) / 60000));
+      var hours = Math.floor(minutes / 60);
+      var rest = minutes % 60;
+      return " (осталось " + (hours ? hours + " ч" : "") +
+        (rest ? (hours ? " " : "") + rest + " мин" : "") + ")";
+    }
+
+    function refreshPunishmentButtons() {
+      listSlot.querySelectorAll("[data-target-user]").forEach(function (box) {
+        paintActionPanel(box, actionStates[box.dataset.actionsFor]);
+      });
+    }
+
+    function rememberPunishments(items) {
+      if (!actionsEnabled) return;
+      items.forEach(function (item) {
+        var userId = item && userIdOf(item);
+        if (userId && item.punishments) punishmentsByUser[userId] = item.punishments;
+      });
+    }
+
+    function updateCountdowns() {
+      refreshPunishmentButtons();
+      schedule(updateCountdowns, 15000);
+    }
+
+    if (actionsEnabled && bucket) schedule(updateCountdowns, 15000);
 
     function setActionState(key, patch) {
       var state = actionStates[key];
@@ -536,6 +584,8 @@
       var who = live.personLabel(item.full_name, item.username, userId);
       if (action === "mute") return "Заглушить " + who + " на 1 час?";
       if (action === "ban") return "Забанить " + who + "?";
+      if (action === "unmute") return "Снять мут с «" + who + "»?";
+      if (action === "unban") return "Снять бан с «" + who + "»?";
       if (action === "kick") return "Исключить " + who + " из чата?";
       return "Выполнить действие " + action + "?";
     }
@@ -570,6 +620,10 @@
           }
           var status = data.status;
           if (status === "succeeded") {
+            if (current.userId && data.punishments) {
+              punishmentsByUser[current.userId] = data.punishments;
+              refreshPunishmentButtons();
+            }
             finishAction(key, "succeeded", actionDoneText(current.action), "green");
             return;
           }
@@ -617,7 +671,7 @@
       );
     }
 
-    function runAction(action, item, userId, chatId, key, signal) {
+    function runAction(action, item, userId, chatId, key, signal, punishmentId) {
       var state = actionStates[key];
       if (actionDisabled(state, action)) return;
       if (controller.signal.aborted || signal.aborted) return;
@@ -628,6 +682,7 @@
 
       setActionState(key, {
         action: action,
+        userId: userId,
         status: "sending",
         text: "Отправляем запрос…",
         tone: "slate",
@@ -641,7 +696,7 @@
 
       api.request(actionPath(chatId, item.message_id), {
         method: "POST",
-        body: { action: action },
+        body: punishmentId ? { action: action, punishment_id: punishmentId } : { action: action },
         csrf: true,
         signal: signal,
       }).then(
@@ -670,7 +725,8 @@
           } else if (code === 404) {
             finishAction(key, "failed", "Сообщение или чат не найдены", "red");
           } else if (code === 409) {
-            finishAction(key, "failed", "Действие уже выполняется", "red");
+            finishAction(key, "failed", info.detail || "Действие уже выполняется", "red");
+            if (punishmentId) loadHead();
           } else if (code === 400 || code === 422) {
             finishAction(key, "failed", "Запрос действия отклонён", "red");
           } else {
@@ -690,26 +746,35 @@
 
       var wrap = el("div", "feed-foot feed-actions");
       wrap.setAttribute("data-actions-for", key);
+      if (userId) wrap.dataset.targetUser = userId;
       var bar = el("div", "ticket-tags");
       var status = el("span", "feed-action-status");
       status.setAttribute("role", "status");
       bar.appendChild(status);
       wrap.appendChild(bar);
 
-      function addButton(action, label, kind) {
+      function addButton(action, label, kind, punishmentKind) {
         var button = el("button", "btn btn-sm " + (kind || "btn-ghost") + " feed-action", label);
         button.type = "button";
         button.setAttribute("data-action", action);
+        if (punishmentKind) button.dataset.punishmentKind = punishmentKind;
         button.addEventListener("click", function () {
-          runAction(action, item, userId, chatId, key, signal);
+          var selected = button.dataset.action;
+          var releasing = selected === "unmute" || selected === "unban";
+          var active = releasing && activePunishment(userId, punishmentKind);
+          if (releasing && !active) {
+            refreshPunishmentButtons();
+            return;
+          }
+          runAction(selected, item, userId, chatId, key, signal, active && active.id);
         });
         bar.insertBefore(button, status);
       }
 
       // Действия с участником — только когда известен user_id.
       if (userId) {
-        addButton("mute", "Мут 1 ч", "btn-ghost");
-        addButton("ban", "Бан", "btn-danger-outline");
+        addButton("mute", "Мут 1 ч", "btn-ghost", "mute");
+        addButton("ban", "Бан", "btn-danger-outline", "ban");
         addButton("kick", "Кик", "btn-ghost");
       }
       addButton("pin", "Закрепить", "btn-ghost");
@@ -912,6 +977,7 @@
       cancelActions();
       actionAbort = new AbortController();
       actionStates = Object.create(null);
+      punishmentsByUser = Object.create(null);
       nextBefore = null;
       moreButton.disabled = false;
       if (bucket) bucket.onTotal(null);
@@ -941,7 +1007,9 @@
           var items = Array.isArray(data && data.items) ? data.items : [];
           if (bucket) bucket.onTotal(data.total);
           if (first) clearFeed();
+          rememberPunishments(items);
           prepend(items, actionDecorator(chatId));
+          refreshPunishmentButtons();
           pruneExpired();
           if (!deeper) nextBefore = nextCursor(data);
           if (!renderedCount) {
@@ -958,6 +1026,7 @@
           if (signal.aborted || token !== feedEpoch) return;
           pollDelay = Math.min(pollDelay * 2, MAX_POLL_MS);
           pruneExpired();
+          refreshPunishmentButtons();
           if (error && (error.status === 401 || error.status === 403 || error.status === 404)) {
             nextBefore = null;
             deeper = false;
@@ -989,7 +1058,10 @@
       return api.request(feedPath(activeChatId, nextBefore), { signal: signal, noCache: true }).then(
         function (data) {
           if (signal.aborted || token !== feedEpoch) return;
-          appendOlder(Array.isArray(data && data.items) ? data.items : [], actionDecorator(activeChatId));
+          var items = Array.isArray(data && data.items) ? data.items : [];
+          rememberPunishments(items);
+          appendOlder(items, actionDecorator(activeChatId));
+          refreshPunishmentButtons();
           deeper = true;
           nextBefore = nextCursor(data);
           setStatus("");

@@ -50,6 +50,7 @@ from app.db.database import DEFAULT_DB_PATH, connect
 from app.services import portal
 from app.services.feed_action_status import ACTIONS, RUNNING_STALE_SECONDS, public_status
 from app.services.feed_policy import RETENTION_SECONDS
+from app.services.feed_punishments import RELEASE_KINDS, active_punishments
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +62,8 @@ MUTE_SECONDS = 60 * 60
 POLL_SECONDS = 2.0
 
 #: Действия, которым нужен автор сообщения.
-TARGET_ACTIONS = frozenset({"mute", "ban", "kick"})
+ISSUE_ACTIONS = frozenset({"mute", "ban", "kick"})
+TARGET_ACTIONS = ISSUE_ACTIONS | RELEASE_KINDS.keys()
 #: Действия, которым нужно право удалять сообщения.
 DELETE_ACTIONS = frozenset({"delete"})
 #: Действия, которым нужно право закреплять сообщения.
@@ -70,6 +72,8 @@ PIN_ACTIONS = frozenset({"pin", "unpin"})
 _ACTION_NOTICES = {
     "mute": "Участник (ID {user_id}) не может отправлять сообщения в течение 1 часа.",
     "ban": "Участник (ID {user_id}) заблокирован в чате.",
+    "unmute": "Мут участника (ID {user_id}) снят.",
+    "unban": "Бан участника (ID {user_id}) снят.",
     "kick": "Участник (ID {user_id}) исключён из чата.",
     "pin": "Сообщение №{message_id} закреплено.",
     "unpin": "Сообщение №{message_id} откреплено.",
@@ -104,6 +108,7 @@ class ClaimedAction:
     target_user_id: int | None
     session_digest: str | None
     claim_token: str
+    punishment_id: int | None = None
 
 
 class FeedActionConsumer:
@@ -147,7 +152,7 @@ class FeedActionConsumer:
         try:
             async with conn.execute(
                 """SELECT id, chat_id, message_id, org_id, actor_telegram_id,
-                          action, target_user_id, session_digest
+                          action, target_user_id, session_digest, punishment_id
                    FROM feed_actions
                    WHERE status = 'queued'
                    ORDER BY created_at, id
@@ -184,6 +189,7 @@ class FeedActionConsumer:
                 None if row["session_digest"] is None else str(row["session_digest"])
             ),
             claim_token=token,
+            punishment_id=row["punishment_id"],
         )
 
     async def _finish(
@@ -207,22 +213,36 @@ class FeedActionConsumer:
                 (status, code, timestamp, timestamp, claimed.id, claimed.claim_token),
             ) as cur:
                 changed = cur.rowcount == 1
-            if (
-                changed and status == "succeeded"
-                and user_id is not None and claimed.action in TARGET_ACTIONS
-            ):
-                created_at = until - MUTE_SECONDS if until is not None else timestamp
-                await conn.execute(
-                    """INSERT INTO punishments(chat_id, user_id, kind, until, source,
-                                               moderator_id, reason, created_at)
-                       VALUES (?, ?, ?, ?, 'manual', ?, 'web feed', ?)""",
-                    (claimed.chat_id, user_id, claimed.action, until,
-                     claimed.actor_telegram_id, created_at),
-                )
+            if changed and status == "succeeded" and user_id is not None:
+                await self._record_success(conn, claimed, user_id, timestamp, until)
             await conn.commit()
         except BaseException:
             await conn.rollback()
             raise
+
+    async def _record_success(
+        self, conn: aiosqlite.Connection, claimed: ClaimedAction, user_id: int,
+        timestamp: int, until: int | None,
+    ) -> None:
+        if claimed.action in ISSUE_ACTIONS:
+            created_at = until - MUTE_SECONDS if until is not None else timestamp
+            await conn.execute(
+                """INSERT INTO punishments(chat_id, user_id, kind, until, source,
+                                           moderator_id, reason, created_at)
+                   VALUES (?, ?, ?, ?, 'manual', ?, 'web feed', ?)""",
+                (claimed.chat_id, user_id, claimed.action, until,
+                 claimed.actor_telegram_id, created_at),
+            )
+        elif claimed.action in RELEASE_KINDS:
+            # Telegram lifts the restriction for the user, not just one historical record.
+            # Do not mark a newly issued punishment as revoked.
+            await conn.execute(
+                """UPDATE punishments SET revoked_at = ?
+                   WHERE chat_id = ? AND user_id = ? AND kind = ? AND id <= ?
+                     AND revoked_at IS NULL AND (until IS NULL OR until > ?)""",
+                (timestamp, claimed.chat_id, user_id, RELEASE_KINDS[claimed.action],
+                 claimed.punishment_id, timestamp),
+            )
 
     # --- Проверки ----------------------------------------------------------
 
@@ -337,6 +357,11 @@ class FeedActionConsumer:
         status = str(getattr(raw_status, "value", raw_status))
         if status in _ADMIN_STATUSES:
             return "failed:target_is_admin"
+        if claimed.action == "unban":
+            return None if status == "kicked" else "failed:punishment_changed"
+        if claimed.action == "unmute":
+            muted = status == "restricted" and getattr(member, "can_send_messages", None) is False
+            return None if muted else "failed:punishment_changed"
         if status in {"left", "kicked"}:
             return "failed:target_missing"
         return None
@@ -367,6 +392,20 @@ class FeedActionConsumer:
             elif claimed.action == "ban":
                 assert user_id is not None
                 result = await self.bot.ban_chat_member(claimed.chat_id, user_id)
+            elif claimed.action == "unmute":
+                assert user_id is not None
+                chat = await self.bot.get_chat(claimed.chat_id)
+                if chat.permissions is None:
+                    return "failed:rejected"
+                result = await self.bot.restrict_chat_member(
+                    claimed.chat_id, user_id, permissions=chat.permissions,
+                    use_independent_chat_permissions=True,
+                )
+            elif claimed.action == "unban":
+                assert user_id is not None
+                result = await self.bot.unban_chat_member(
+                    claimed.chat_id, user_id, only_if_banned=True
+                )
             elif claimed.action == "kick":
                 assert user_id is not None
                 # Официальный кик: снять текущего участника и разрешить вернуться.
@@ -411,6 +450,15 @@ class FeedActionConsumer:
         error = await self._bot_rights(claimed)
         if error is not None:
             return None, error
+        if claimed.action in RELEASE_KINDS:
+            if user_id is None or user_id != claimed.target_user_id:
+                return None, "failed:punishment_changed"
+            active = await active_punishments(
+                await self._connection(), claimed.chat_id, {user_id}, now=int(self.clock()),
+            )
+            current = active.get(user_id, {}).get(RELEASE_KINDS[claimed.action])
+            if current is None or current["id"] != str(claimed.punishment_id):
+                return None, "failed:punishment_changed"
         return user_id, None
 
     async def _announce(self, claimed: ClaimedAction, user_id: int | None) -> None:

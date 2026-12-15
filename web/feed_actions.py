@@ -6,9 +6,8 @@
 
 Правила среза:
 
-* путь — единственный источник ``chat_id``/``message_id``; тело содержит ровно
-  одно поле ``action`` из фиксированного набора, свободного текста и
-  ``user_id`` нет;
+* путь — единственный источник ``chat_id``/``message_id``; тело содержит
+   ``action`` и, для снятия наказания, ID ожидаемой записи. ``user_id`` нет;
 * право — ``PERM_MODERATE`` в активной организации сессии; нет сессии — 401,
   нет права/членства — 403, чужой чат/сообщение/действие — 404;
 * сообщение должно принадлежать активной организации, чат — быть включённым и
@@ -33,12 +32,13 @@ from typing import Literal
 import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi import Path as PathParam
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.responses import JSONResponse
 
 from app.services import portal
 from app.services.feed_action_status import public_status
 from app.services.feed_policy import RETENTION_SECONDS
+from app.services.feed_punishments import RELEASE_KINDS, active_punishments
 from web import db_api
 from web.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, csrf_verify
 
@@ -53,7 +53,7 @@ RATE_MAX_ACTIONS = 20
 #: Публичные статусы; ``unknown`` — исход не подтверждён и повтор запрещён.
 STATUSES = ("queued", "running", "succeeded", "failed", "unknown")
 
-ActionKind = Literal["mute", "ban", "kick", "pin", "unpin", "delete"]
+ActionKind = Literal["mute", "ban", "kick", "pin", "unpin", "delete", "unmute", "unban"]
 
 _PRIVATE = {
     "Cache-Control": "private, no-store",
@@ -63,11 +63,18 @@ _PRIVATE = {
 
 
 class FeedActionBody(BaseModel):
-    """Тело POST: только ``action``; никаких id/текста от клиента."""
+    """ID наказания защищает от снятия более новой санкции по старой карточке."""
 
     model_config = ConfigDict(extra="forbid")
 
     action: ActionKind
+    punishment_id: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,18}$")
+
+    @model_validator(mode="after")
+    def check_release_id(self):
+        if (self.action in RELEASE_KINDS) != (self.punishment_id is not None):
+            raise ValueError("punishment_id требуется только для снятия наказания")
+        return self
 
 
 def _require_csrf(request: Request) -> None:
@@ -135,6 +142,7 @@ def feed_actions_router(db_path: Path) -> APIRouter:
     async def read_scope(request: Request) -> AsyncIterator[Scope]:
         try:
             async with db_api.open_db(db_path) as conn:
+                await conn.execute("BEGIN")
                 session, org_id = await _authorize(conn, request)
                 yield conn, session, org_id
         except aiosqlite.Error as exc:
@@ -176,6 +184,12 @@ def feed_actions_router(db_path: Path) -> APIRouter:
         )
 
         now = int(time.time())
+        if body.punishment_id is not None:
+            users = {target_user_id} if target_user_id is not None else set()
+            active = await active_punishments(conn, chat_id, users, now=now)
+            current = active.get(target_user_id, {}).get(RELEASE_KINDS[body.action])
+            if current is None or current["id"] != body.punishment_id:
+                raise HTTPException(409, "наказание изменилось или истекло", headers=_PRIVATE)
         async with conn.execute(
             """SELECT COUNT(*) FROM feed_actions
                WHERE org_id = ? AND actor_telegram_id = ? AND created_at > ?""",
@@ -189,8 +203,9 @@ def feed_actions_router(db_path: Path) -> APIRouter:
             cursor = await conn.execute(
                 """INSERT INTO feed_actions
                        (chat_id, message_id, org_id, actor_telegram_id, action,
-                        target_user_id, session_digest, status, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
+                         target_user_id, session_digest, status, created_at, updated_at,
+                         punishment_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
                 (
                     chat_id,
                     message_id,
@@ -203,6 +218,7 @@ def feed_actions_router(db_path: Path) -> APIRouter:
                     ).hexdigest(),
                     now,
                     now,
+                    int(body.punishment_id) if body.punishment_id is not None else None,
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -222,16 +238,26 @@ def feed_actions_router(db_path: Path) -> APIRouter:
     ) -> JSONResponse:
         conn, _session, org_id = scope
         async with conn.execute(
-            "SELECT id, status, claimed_at FROM feed_actions WHERE id = ? AND org_id = ?",
+            """SELECT a.id, a.status, a.claimed_at, a.action, c.chat_id, a.target_user_id
+               FROM feed_actions a
+               LEFT JOIN message_feed_groups g ON g.chat_id = a.chat_id
+               LEFT JOIN chats c ON c.chat_id = g.chat_id AND c.org_id = a.org_id
+                                AND c.enabled = 1
+               WHERE a.id = ? AND a.org_id = ?""",
             (action_id, org_id),
         ) as cur:
             row = await cur.fetchone()
         if row is None:
             raise HTTPException(404, "действие не найдено", headers=_PRIVATE)
         status = public_status(str(row["status"]), row["claimed_at"])
-        return JSONResponse(
-            {"id": str(row["id"]), "status": status}, headers=_PRIVATE
-        )
+        payload = {"id": str(row["id"]), "status": status}
+        if (status == "succeeded" and row["chat_id"] is not None
+                and row["target_user_id"] is not None
+                and row["action"] in {"mute", "ban", *RELEASE_KINDS}):
+            user_id = row["target_user_id"]
+            active = await active_punishments(conn, row["chat_id"], {user_id}, now=int(time.time()))
+            payload["punishments"] = active.get(user_id, {})
+        return JSONResponse(payload, headers=_PRIVATE)
 
     return router
 
