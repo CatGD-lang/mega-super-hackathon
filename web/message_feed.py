@@ -1,15 +1,23 @@
 """Private message feed for the standalone SQLite deployment."""
 
+import asyncio
+import hmac
+import json
+import os
 import time
+from collections import defaultdict
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
 import aiosqlite
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from starlette.responses import JSONResponse
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
+from starlette.responses import JSONResponse, StreamingResponse
 
 from app.services import portal
+from app.services.feed_delivery import TOKEN_ENV, TOKEN_HEADER, WEBHOOK_PATH
 from app.services.feed_policy import RETENTION_SECONDS
 from app.services.feed_punishments import active_punishments
 from web import db_api
@@ -33,10 +41,58 @@ _INLINE = {
     "audio/mp4",
     "audio/ogg",
 }
+_SELECT_ENTRIES = """SELECT f.edit_id, f.message_id, f.user_id, f.username, f.created_at, f.text,
+    f.reply_to_message_id, f.reply_to_user_id, f.reply_to_username, f.message_url,
+    f.has_media, u.full_name, r.full_name AS reply_to_full_name
+    FROM message_feed_list f
+    LEFT JOIN seen_users u ON u.chat_id = f.chat_id AND u.user_id = f.user_id
+    LEFT JOIN seen_users r ON r.chat_id = f.chat_id AND r.user_id = f.reply_to_user_id"""
+
+
+class FeedEvent(BaseModel):
+    chat_id: int = Field(ge=-_MAX_ID, lt=0)
+    org_id: int = Field(gt=0, le=_MAX_ID)
+    message_id: int = Field(gt=0, le=_MAX_ID)
+    edit_id: int = Field(ge=0, le=_MAX_ID)
+
+
+async def _check_chat(conn: aiosqlite.Connection, chat_id: int, org_id: int) -> None:
+    async with conn.execute(
+        """SELECT 1 FROM chats c JOIN message_feed_groups g ON g.chat_id = c.chat_id
+           WHERE c.chat_id = ? AND c.org_id = ? AND c.enabled = 1""",
+        (chat_id, org_id),
+    ) as cur:
+        if await cur.fetchone() is None:
+            raise HTTPException(404, "чат не найден", headers=_PRIVATE)
+
+
+async def _feed_items(conn, rows, chat_id: int, now: int) -> list[dict]:
+    punishments = await active_punishments(
+        conn, chat_id, {row["user_id"] for row in rows if row["user_id"] is not None}, now=now,
+    )
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["edited"] = bool(item["edit_id"])
+        item["chat_id"] = str(chat_id)
+        item["punishments"] = punishments.get(item["user_id"], {})
+        for field in ("user_id", "reply_to_user_id"):
+            if item[field] is not None:
+                item[field] = str(item[field])
+        item["media_url"] = (
+            f"/api/message-feed/chats/{chat_id}/messages/{item['message_id']}/media"
+            if item.pop("has_media") else None
+        )
+        if item["media_url"] and item["edited"]:
+            item["media_url"] += f"?edit_id={item['edit_id']}"
+        items.append(item)
+    return items
 
 
 def message_feed_router(db_path: Path) -> APIRouter:
-    router = APIRouter(prefix="/api/message-feed")
+    router = APIRouter(prefix="/api")
+    secret = os.getenv(TOKEN_ENV, "").strip()
+    listeners: dict[tuple[int, int], set[asyncio.Queue[FeedEvent | None]]] = defaultdict(set)
 
     async def authorized(request: Request) -> AsyncIterator[tuple[aiosqlite.Connection, int]]:
         token = request.cookies.get(SESSION_COOKIE)
@@ -58,7 +114,82 @@ def message_feed_router(db_path: Path) -> APIRouter:
         except aiosqlite.Error as exc:
             raise HTTPException(503, "лента пока недоступна", headers=_PRIVATE) from exc
 
-    @router.get("/chats")
+    read_scope = asynccontextmanager(authorized)
+
+    async def verify_webhook(
+        token: Annotated[str, Header(alias=TOKEN_HEADER)] = "",
+    ) -> None:
+        if not secret or not hmac.compare_digest(token.encode(), secret.encode()):
+            raise HTTPException(403, "внутренний доступ запрещён", headers=_PRIVATE)
+
+    @router.post(WEBHOOK_PATH.removeprefix("/api"), dependencies=[Depends(verify_webhook)])
+    async def ingest(event: FeedEvent):
+        for queue in listeners.get((event.org_id, event.chat_id), ()):
+            if queue.full():
+                # Slow clients resync from SQLite rather than silently miss entries.
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait(None)
+            else:
+                queue.put_nowait(event)
+        return Response(status_code=204, headers=_PRIVATE)
+
+    @router.get("/messages/stream")
+    async def stream(request: Request, chat_id: Annotated[int, Query(ge=-_MAX_ID, lt=0)]):
+        async with read_scope(request) as (conn, org_id):
+            await _check_chat(conn, chat_id, org_id)
+        if not secret:
+            raise HTTPException(503, "доставка событий не настроена", headers=_PRIVATE)
+
+        async def events() -> AsyncIterator[str]:
+            key = (org_id, chat_id)
+            queue: asyncio.Queue[FeedEvent | None] = asyncio.Queue(maxsize=64)
+            listeners[key].add(queue)
+            try:
+                yield "retry: 3000\nevent: ready\ndata: {}\n\n"
+                while True:
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=15)
+                        if event is None:
+                            return
+                    except TimeoutError:
+                        event = None
+                    items = []
+                    try:
+                        async with read_scope(request) as (conn, current_org):
+                            if current_org != org_id:
+                                raise HTTPException(403)
+                            await _check_chat(conn, chat_id, org_id)
+                            if event is not None:
+                                now = int(time.time())
+                                async with conn.execute(
+                                    f"""{_SELECT_ENTRIES}
+                                    WHERE f.chat_id = ? AND f.org_id = ? AND f.message_id = ?
+                                      AND f.edit_id = ? AND f.created_at > ?""",
+                                    (chat_id, org_id, event.message_id, event.edit_id,
+                                     now - RETENTION_SECONDS),
+                                ) as cur:
+                                    rows = await cur.fetchall()
+                                items = await _feed_items(conn, rows, chat_id, now)
+                    except HTTPException as exc:
+                        if exc.status_code in {401, 403, 404}:
+                            yield "event: access-revoked\ndata: {}\n\n"
+                        return
+                    if items:
+                        yield f"event: entry\ndata: {json.dumps(items[0])}\n\n"
+                    elif event is None:
+                        yield ": keep-alive\n\n"
+            finally:
+                listeners[key].discard(queue)
+                if not listeners[key]:
+                    del listeners[key]
+
+        return StreamingResponse(
+            events(), media_type="text/event-stream",
+            headers={**_PRIVATE, "X-Accel-Buffering": "no"},
+        )
+
+    @router.get("/message-feed/chats")
     async def chats(scope: Annotated[tuple[aiosqlite.Connection, int], Depends(authorized)]):
         conn, org_id = scope
         async with conn.execute(
@@ -78,7 +209,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
             headers=_PRIVATE,
         )
 
-    @router.get("/chats/{chat_id}/messages")
+    @router.get("/message-feed/chats/{chat_id}/messages")
     async def messages(
         chat_id: int,
         scope: Annotated[tuple[aiosqlite.Connection, int], Depends(authorized)],
@@ -92,13 +223,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
         conn, org_id = scope
         if not -_MAX_ID <= chat_id < 0:
             raise HTTPException(404, "чат не найден", headers=_PRIVATE)
-        async with conn.execute(
-            """SELECT 1 FROM chats c JOIN message_feed_groups g ON g.chat_id = c.chat_id
-               WHERE c.chat_id = ? AND c.org_id = ? AND c.enabled = 1""",
-            (chat_id, org_id),
-        ) as cur:
-            if await cur.fetchone() is None:
-                raise HTTPException(404, "чат не найден", headers=_PRIVATE)
+        await _check_chat(conn, chat_id, org_id)
         if (bucket_start is None) != (bucket_end is None) or (
             bucket_start is not None and bucket_end is not None and bucket_start >= bucket_end
         ):
@@ -129,13 +254,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
             ) as cur:
                 total = (await cur.fetchone())[0]
         async with conn.execute(
-            f"""SELECT f.edit_id, f.message_id, f.user_id, f.username, f.created_at, f.text,
-                      f.reply_to_message_id, f.reply_to_user_id, f.reply_to_username, f.message_url,
-                      f.has_media, u.full_name,
-                      r.full_name AS reply_to_full_name
-               FROM message_feed_list f
-               LEFT JOIN seen_users u ON u.chat_id = f.chat_id AND u.user_id = f.user_id
-               LEFT JOIN seen_users r ON r.chat_id = f.chat_id AND r.user_id = f.reply_to_user_id
+            f"""{_SELECT_ENTRIES}
                 WHERE f.chat_id = ? AND f.org_id = ? AND f.created_at >= ? AND f.created_at < ?
                   {checked}
                  AND (? IS NULL OR f.message_id < ?)
@@ -153,28 +272,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
             ),
         ) as cur:
             rows = await cur.fetchall()
-        punishments = await active_punishments(
-            conn, chat_id, {row["user_id"] for row in rows[:limit] if row["user_id"] is not None},
-            now=now,
-        )
-        items = []
-        for row in rows[:limit]:
-            item = dict(row)
-            item["edited"] = bool(item["edit_id"])
-            item["chat_id"] = str(chat_id)
-            item["punishments"] = punishments.get(item["user_id"], {})
-            if item["user_id"] is not None:
-                item["user_id"] = str(item["user_id"])
-            if item["reply_to_user_id"] is not None:
-                item["reply_to_user_id"] = str(item["reply_to_user_id"])
-            item["media_url"] = (
-                f"/api/message-feed/chats/{chat_id}/messages/{item['message_id']}/media"
-                if item.pop("has_media")
-                else None
-            )
-            if item["media_url"] and item["edited"]:
-                item["media_url"] += f"?edit_id={item['edit_id']}"
-            items.append(item)
+        items = await _feed_items(conn, rows[:limit], chat_id, now)
         return JSONResponse(
             {
                 "items": items,
@@ -186,7 +284,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
             headers=_PRIVATE,
         )
 
-    @router.get("/chats/{chat_id}/messages/{message_id}/media")
+    @router.get("/message-feed/chats/{chat_id}/messages/{message_id}/media")
     async def media(
         chat_id: int,
         message_id: int,

@@ -22,9 +22,6 @@
   var ui = live.ui;
   var fmt = live.fmt;
 
-  var POLL_MS = 15000; // автообновление ленты
-  var MAX_POLL_MS = 60000; // потолок паузы после ошибок
-  var CHATS_TTL_MS = 60000; // как часто перечитывать список чатов
   var RETENTION_SECONDS = 14 * 86400;
   var ACTION_POLL_MS = 1500; // первый опрос результата действия
   var ACTION_POLL_MAX_MS = 15000; // потолок паузы опроса действия
@@ -351,6 +348,7 @@
     var controller = new AbortController();
     var timers = new Set();
     var epoch = 0;
+    var stream = null;
     var channel = typeof BroadcastChannel === "function"
       ? new BroadcastChannel("shield:active-org")
       : null;
@@ -370,6 +368,7 @@
       epoch += 1;
       feedEpoch += 1; // поздние ответы прежней ленты уже не нужны
       controller.abort();
+      closeStream();
       if (chatAbort) chatAbort.abort();
       cancelActions();
       timers.forEach(function (timer) {
@@ -379,24 +378,11 @@
       if (channel) channel.close();
       window.removeEventListener("pagehide", stop);
       document.removeEventListener("session-expired", stop);
-      document.removeEventListener("visibilitychange", wake);
       if (bucket) bucket.onStop();
-    }
-
-    // Фоновая вкладка не опрашивает API; при возврате к ней лента обновляется сразу.
-    function wake() {
-      if (document.hidden || controller.signal.aborted) return;
-      timers.forEach(function (timer) {
-        window.clearTimeout(timer);
-      });
-      timers.clear();
-      pollDelay = POLL_MS;
-      tick();
     }
 
     window.addEventListener("pagehide", stop);
     document.addEventListener("session-expired", stop);
-    if (!bucket) document.addEventListener("visibilitychange", wake);
     if (channel) {
       // Смена организации: показанное относится к прежней — перезагружаем.
       channel.onmessage = function (event) {
@@ -417,9 +403,7 @@
     var emptyNode = null;
     var nextBefore = null; // курсор «Показать ещё» (next_before)
     var deeper = false; // историю уже листали
-    var chatsLoadedAt = 0;
     var lastLoadedAt = null; // секунды, как created_at
-    var pollDelay = POLL_MS;
 
     // Действия строки живут отдельно от узла: при обновлении медиа строка
     // пересобирается, а статус принятого действия должен сохраниться.
@@ -529,10 +513,11 @@
 
     function updateCountdowns() {
       refreshPunishmentButtons();
+      pruneExpired();
       schedule(updateCountdowns, 15000);
     }
 
-    if (actionsEnabled && bucket) schedule(updateCountdowns, 15000);
+    if (actionsEnabled) schedule(updateCountdowns, 15000);
 
     function setActionState(key, patch) {
       var state = actionStates[key];
@@ -837,11 +822,13 @@
         if (!item || !positiveInt(item.message_id)) return;
         var key = entryKey(item);
         if (rendered[key]) {
-          if (rendered[key].dataset.mediaUrl !== (item.media_url || "") ||
+          if ((item.media_url && rendered[key].dataset.mediaUrl !== item.media_url) ||
               rendered[key].dataset.identity !== identityKey(item)) {
             // Строка пересобирается, но состояние действия берётся из
             // actionStates и переносится в новый узел.
-            var updated = messageNode(item, decorate);
+            var updated = messageNode(item.media_url ? item : Object.assign({}, item, {
+              media_url: rendered[key].dataset.mediaUrl,
+            }), decorate);
             if (position === rendered[key]) position = updated;
             rendered[key].replaceWith(updated);
             rendered[key] = updated;
@@ -971,6 +958,7 @@
       var before = activeChatId;
       activeChatId = chatId;
       feedEpoch += 1;
+      closeStream();
       if (chatAbort) chatAbort.abort();
       chatAbort = new AbortController();
       // Действия прежнего чата больше не нужны: отменяем POST и опрос.
@@ -991,22 +979,80 @@
       setRefreshed(null);
       setStatus(before === chatId ? "" : "Загружаем сообщения…");
       updateMore();
-      return loadHead({ first: true });
+      var initial = loadHead();
+      if (!bucket) openStream(chatId, initial);
+      return initial;
     }
 
-    function loadHead(options) {
-      var opts = options || {};
+    function closeStream() {
+      if (stream) stream.close();
+      stream = null;
+    }
+
+    function openStream(chatId, initial) {
+      if (typeof window.EventSource !== "function") return;
+      var base = document.documentElement.getAttribute("data-api") || "/api";
+      var url = new URL(base + "/messages/stream", window.location.href);
+      if (url.origin !== window.location.origin) return;
+      url.searchParams.set("chat_id", String(chatId));
+      var source = new window.EventSource(url.href);
+      stream = source;
+      function current() { return stream === source && !controller.signal.aborted; }
+      source.addEventListener("ready", function () {
+        // Subscribe before reading the head so writes between the two are not lost.
+        initial.then(function () { if (current()) return loadHead(); });
+      });
+      source.addEventListener("entry", function (event) {
+        if (!current()) return;
+        var item;
+        try { item = JSON.parse(event.data); } catch (_) { return; }
+        if (!item || chatKey(item.chat_id) !== chatKey(chatId) || !positiveInt(item.message_id)) return;
+        rememberPunishments([item]);
+        prepend([item], actionDecorator(chatId));
+        refreshPunishmentButtons();
+        pruneExpired();
+        lastLoadedAt = Math.floor(Date.now() / 1000);
+        setRefreshed(lastLoadedAt);
+        setStatus("");
+      });
+      source.addEventListener("access-revoked", function () {
+        if (!current()) return;
+        closeStream();
+        feedEpoch += 1;
+        if (chatAbort) chatAbort.abort();
+        cancelActions();
+        activeChatId = null;
+        nextBefore = null;
+        clearFeed();
+        updateMore();
+        loadChats();
+      });
+      source.onerror = function () {
+        if (!current()) return;
+        if (source.readyState === window.EventSource.CLOSED) {
+          closeStream();
+          // Recheck access before keeping anything from the previous session.
+          loadHead().then(function (loaded) {
+            if (loaded && !stream && chatKey(activeChatId) === chatKey(chatId)) {
+              setStatus("Обновление в реальном времени недоступно. Можно нажать «Обновить».", "error");
+            }
+          });
+        } else {
+          setStatus("Связь с лентой прервана. Переподключаемся…", "error");
+        }
+      };
+    }
+
+    function loadHead() {
       var chatId = activeChatId;
       if (chatId === null || chatId === undefined) return Promise.resolve();
       var signal = chatAbort ? chatAbort.signal : controller.signal;
       var token = feedEpoch;
-      var first = Boolean(opts.first);
       return api.request(feedPath(chatId, null), { signal: signal, noCache: true }).then(
         function (data) {
           if (signal.aborted || token !== feedEpoch) return;
           var items = Array.isArray(data && data.items) ? data.items : [];
           if (bucket) bucket.onTotal(data.total);
-          if (first) clearFeed();
           rememberPunishments(items);
           prepend(items, actionDecorator(chatId));
           refreshPunishmentButtons();
@@ -1019,12 +1065,11 @@
           lastLoadedAt = Math.floor(Date.now() / 1000);
           setRefreshed(lastLoadedAt);
           setStatus("");
-          pollDelay = POLL_MS;
           updateMore();
+          return true;
         },
         function (error) {
           if (signal.aborted || token !== feedEpoch) return;
-          pollDelay = Math.min(pollDelay * 2, MAX_POLL_MS);
           pruneExpired();
           refreshPunishmentButtons();
           if (error && (error.status === 401 || error.status === 403 || error.status === 404)) {
@@ -1042,7 +1087,7 @@
             );
           } else {
             clearFeed("Лента не загрузилась", detailOf(error) +
-              (bucket ? ". Откройте окно ещё раз, чтобы повторить запрос." : ". Повторим автоматически."));
+               (bucket ? ". Откройте окно ещё раз, чтобы повторить запрос." : ". Нажмите «Обновить»."));
             setStatus("Не удалось получить сообщения чата: " + detailOf(error) + ".", "error");
           }
           updateMore();
@@ -1097,12 +1142,12 @@
               title: typeof chat.title === "string" ? chat.title : "",
             };
           });
-          chatsLoadedAt = Date.now();
           syncTabs();
           if (!chats.length) {
             if (bucket) bucket.onTotal(0);
             activeChatId = null;
             feedEpoch += 1;
+            closeStream();
             if (chatAbort) chatAbort.abort();
             nextBefore = null;
             deeper = false;
@@ -1121,52 +1166,28 @@
         },
         function (error) {
           if (controller.signal.aborted || token !== epoch) return;
-          pollDelay = Math.min(pollDelay * 2, MAX_POLL_MS);
           if (!chats.length) {
             clearFeed("Чаты не загрузились", detailOf(error) +
-              (bucket ? ". Откройте окно ещё раз, чтобы повторить запрос." : ". Повторим автоматически."));
+              (bucket ? ". Откройте окно ещё раз, чтобы повторить запрос." : ". Нажмите «Обновить»."));
             activeChatId = null;
             nextBefore = null;
             setRefreshed(null);
           }
-          setStatus("Не удалось получить список чатов: " + detailOf(error) +
-            (bucket ? "." : ". Повторим автоматически."), "error");
+          setStatus("Не удалось получить список чатов: " + detailOf(error) + ".", "error");
           updateMore();
         }
       );
     }
 
-    function tick() {
-      if (controller.signal.aborted) return;
-      if (document.hidden) {
-        // Скрытая вкладка не тратит запросы: следующий тик откладывается.
-        schedule(tick, MAX_POLL_MS);
-        return;
-      }
-      var token = feedEpoch;
-      var refreshChats = Date.now() - chatsLoadedAt >= CHATS_TTL_MS;
-      var step = refreshChats ? loadChats() : Promise.resolve();
-      step.then(function () {
-        if (controller.signal.aborted) return null;
-        // Смена чата внутри loadChats уже запустила свою загрузку.
-        if (feedEpoch !== token) return null;
-        return loadHead({ first: false });
-      }).then(scheduleNext, scheduleNext);
-    }
-
-    function scheduleNext() {
-      if (controller.signal.aborted) return;
-      schedule(tick, pollDelay);
-    }
-
     refreshButton.addEventListener("click", function () {
       if (refreshButton.disabled) return;
       refreshButton.disabled = true;
-      pollDelay = POLL_MS;
       var token = feedEpoch;
       loadChats().then(function () {
         if (controller.signal.aborted || feedEpoch !== token) return null;
-        return loadHead({ first: false });
+        var initial = loadHead();
+        if (!stream && activeChatId !== null) openStream(activeChatId, initial);
+        return initial;
       }).then(function () {
         refreshButton.disabled = false;
       }, function () {
@@ -1178,9 +1199,7 @@
       loadMore();
     });
 
-    return { stop: stop, ready: loadChats().then(function () {
-      if (!bucket && !controller.signal.aborted) scheduleNext();
-    }) };
+    return { stop: stop, ready: loadChats() };
   }
 
   live.mountMessageFeed = mountFeed;

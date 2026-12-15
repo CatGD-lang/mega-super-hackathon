@@ -29,6 +29,7 @@ from app.services.actions import ActionExecutor
 from app.services.cooldown import Cooldown
 from app.services.feed import FeedCaptureService, purge_feed
 from app.services.feed_actions import FeedActionConsumer
+from app.services.feed_delivery import FeedPublisher
 from app.services.feed_policy import PURGE_INTERVAL_SECONDS
 from app.services.lockdown import LockdownService
 from app.services.moderation import ModerationService
@@ -267,7 +268,7 @@ async def build_app(settings: Settings) -> App:
     # Добираем удаления, оставшиеся с прошлого запуска.
     await executor.start()
     router = create_llm_router()
-    feed = FeedCaptureService(conn, bot=bot)
+    feed = FeedCaptureService(conn, bot=bot, publisher=FeedPublisher.from_env())
     # Очередь ручных действий живёт на отдельном соединении: её транзакция
     # захвата не конкурирует с записями репозиториев/ленты этого процесса.
     feed_actions = FeedActionConsumer(

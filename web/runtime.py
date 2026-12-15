@@ -29,6 +29,7 @@ from app.observability import (
     install as install_metrics,
 )
 from app.observability.context import current_request_id
+from app.services.feed_delivery import WEBHOOK_PATH
 from web.security import (
     CSRF_COOKIE,
     CSRF_HEADER,
@@ -172,7 +173,8 @@ class CrossOriginGuard:
                 logger.warning("отклонён cross-origin запрос: %s", origin)
                 await _deny(send, 403, "недопустимый Origin")
                 return
-            if self.csrf and not self._csrf_ok(headers):
+            # The internal feed webhook has its own mandatory service credential.
+            if self.csrf and scope.get("path") != WEBHOOK_PATH and not self._csrf_ok(headers):
                 logger.warning("отклонён запрос без CSRF-пары: %s", scope.get("path"))
                 await _deny(send, 403, "нужен CSRF-токен")
                 return

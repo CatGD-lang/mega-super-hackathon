@@ -47,6 +47,7 @@ from typing import Any
 import aiosqlite
 from aiogram.types import Message
 
+from app.services.feed_delivery import FeedPublisher
 from app.services.feed_policy import PURGE_BATCH_SIZE, RETENTION_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -771,6 +772,7 @@ class FeedCaptureService:
         max_media_bytes: int = MAX_MEDIA_BYTES,
         download_timeout: float = DOWNLOAD_TIMEOUT,
         concurrency: int = DOWNLOAD_CONCURRENCY,
+        publisher: FeedPublisher | None = None,
     ) -> None:
         self.conn = conn
         self.bot = bot
@@ -778,6 +780,7 @@ class FeedCaptureService:
         self.max_media_bytes = int(max_media_bytes)
         self.download_timeout = float(download_timeout)
         self.store = FeedStore(conn)
+        self.publisher = publisher
         self._slots = asyncio.Semaphore(max(1, int(concurrency)))
         self._pending: set[asyncio.Task[None]] = set()
         self._schema_missing_reported = False
@@ -825,6 +828,8 @@ class FeedCaptureService:
         if entry is None:
             return False
         org_id, edit_id = entry
+        if self.publisher is not None:
+            self.publisher.publish(chat.id, org_id, message.message_id, edit_id)
         if media is not None:
             self._schedule_media(chat.id, message.message_id, org_id, media, edit_id)
         return True
@@ -864,7 +869,7 @@ class FeedCaptureService:
             if not blob:
                 return
             try:
-                await self.store.attach_media(
+                saved = await self.store.attach_media(
                     chat_id=chat_id,
                     message_id=message_id,
                     org_id=org_id,
@@ -872,6 +877,8 @@ class FeedCaptureService:
                     mime_type=media.mime_type,
                     edit_id=edit_id,
                 )
+                if saved and self.publisher is not None:
+                    self.publisher.publish(chat_id, org_id, message_id, edit_id)
             except sqlite3.Error as exc:
                 self._note_db_error(exc)
 
@@ -912,6 +919,8 @@ class FeedCaptureService:
         if self._pending:
             await asyncio.gather(*tuple(self._pending), return_exceptions=True)
         self._pending.clear()
+        if self.publisher is not None:
+            await self.publisher.close()
 
     def _note_db_error(self, exc: sqlite3.Error) -> None:
         if _schema_missing(exc):

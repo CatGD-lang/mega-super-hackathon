@@ -24,8 +24,10 @@ from aiogram.types import (
     Update,
     User,
 )
+from aiohttp import web
 
 from app.bot import create_dispatcher
+from app.db.database import connect, init_db
 from app.db.repositories import Repositories
 from app.handlers.membership import on_bot_membership
 from app.middlewares.feed_capture import FeedCaptureMiddleware
@@ -44,6 +46,7 @@ from app.services.feed import (
     safe_mime_type,
     service_text,
 )
+from app.services.feed_delivery import TOKEN_ENV, TOKEN_HEADER, URL_ENV, WEBHOOK_PATH, FeedPublisher
 from app.utils.settings import Settings
 
 FAKE_TOKEN = "123456789:" + "A" * 35
@@ -81,6 +84,54 @@ async def bind_chat(
     await conn.execute("UPDATE chats SET org_id = ? WHERE chat_id = ?", (org_id, chat_id))
     await conn.commit()
     return org_id
+
+
+async def test_capture_notifies_local_http_after_commit(tmp_path, monkeypatch):
+    path = tmp_path / "feed.db"
+    conn = await connect(path)
+    await init_db(conn)
+    org_id = await bind_chat(conn)
+    notices = asyncio.Queue()
+
+    async def handle(request):
+        body = await request.json()
+        # Independent connection: the webhook must see a committed row.
+        async with aiosqlite.connect(path) as reader, reader.execute(
+            "SELECT text FROM message_feed_list WHERE chat_id=? AND message_id=? AND edit_id=?",
+            (body["chat_id"], body["message_id"], body["edit_id"]),
+        ) as cur:
+            row = await cur.fetchone()
+        notices.put_nowait((request.headers.get(TOKEN_HEADER), body, row))
+        return web.Response(status=204)
+
+    app = web.Application()
+    app.router.add_post(WEBHOOK_PATH, handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+        monkeypatch.setenv(URL_ENV, f"http://127.0.0.1:{port}")
+        monkeypatch.setenv(TOKEN_ENV, "test-secret")
+        capture = FeedCaptureService(conn, publisher=FeedPublisher.from_env())
+        try:
+            assert await capture.capture(make_message(text="original"))
+            assert not await capture.capture(make_message(text="duplicate"))
+            assert await capture.capture(make_message(text="updated"), edited=True, update_id=123)
+            async with asyncio.timeout(3):
+                received = [await notices.get(), await notices.get()]
+            original, edit = sorted(received, key=lambda notice: notice[1]["edit_id"])
+            assert original == (
+                "test-secret", dict(chat_id=CHAT_ID, org_id=org_id, message_id=1, edit_id=0),
+                ("original",),
+            )
+            assert edit[1]["edit_id"] > 0 and edit[2] == ("updated",)
+        finally:
+            await capture.close()
+    finally:
+        await runner.cleanup()
+        await conn.close()
 
 
 def human(
