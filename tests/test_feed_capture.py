@@ -29,6 +29,7 @@ from aiogram.types import (
     Update,
     User,
     VideoNote,
+    Voice,
 )
 from aiohttp import web
 
@@ -182,6 +183,7 @@ def make_message(
     group_chat_created: bool | None = None,
     message_auto_delete_timer_changed: MessageAutoDeleteTimerChanged | None = None,
     paid_messages_waived: PaidMessagesWaived | None = None,
+    via_bot: User | None = None,
 ) -> Message:
     author = human() if user is _UNSET else user
     return Message(
@@ -204,6 +206,7 @@ def make_message(
         group_chat_created=group_chat_created,
         message_auto_delete_timer_changed=message_auto_delete_timer_changed,
         paid_messages_waived=paid_messages_waived,
+        via_bot=via_bot,
     )
 
 
@@ -1024,6 +1027,39 @@ async def test_dispatcher_captures_sticker_and_poll_labels(feed_db: aiosqlite.Co
     ) as cur:
         assert [tuple(row) for row in await cur.fetchall()] == [
             (1, "Стикер 💜", 1), (2, "Опрос", 1), (2, "Опрос", 1),
+        ]
+
+
+async def test_capture_keeps_inline_bot_separate_from_author_and_content(feed_db) -> None:
+    await bind_chat(feed_db)
+    capture = FeedCaptureService(feed_db)
+    sounds = User(id=456, first_name="Sounds", is_bot=True, username="sounds")
+    pic = User(id=457, first_name="Pic", is_bot=True, username="pic")
+    voice = make_message(text=None, via_bot=sounds).model_copy(update={
+        "voice": Voice(file_id="voice", file_unique_id="v", duration=13, mime_type="audio/ogg"),
+    })
+    photo = make_message(
+        message_id=2, text=None, caption="Моя подпись", via_bot=pic,
+        photo=[PhotoSize(file_id="photo", file_unique_id="p", width=100, height=100)],
+    )
+    assert await capture.capture(voice)
+    assert await capture.capture(photo)
+    assert await capture.capture(photo.model_copy(update={"caption": "Правка"}), edited=True)
+    assert await capture.capture(make_message(message_id=3, text="via @sounds"))
+    malformed = sounds.model_copy(update={"username": "<img>"})
+    assert await capture.capture(make_message(message_id=4, via_bot=malformed))
+
+    async with feed_db.execute(
+        "SELECT message_id, text, is_content_label, user_id, via_bot_username "
+        "FROM message_feed_list ORDER BY message_id, edit_id"
+    ) as cur:
+        author_id = human().id
+        assert [tuple(row) for row in await cur.fetchall()] == [
+            (1, "Голосовое сообщение", 1, author_id, "sounds"),
+            (2, "Моя подпись", 0, author_id, "pic"),
+            (2, "Правка", 0, author_id, "pic"),
+            (3, "via @sounds", 0, author_id, None),
+            (4, "привет", 0, author_id, None),
         ]
 
 

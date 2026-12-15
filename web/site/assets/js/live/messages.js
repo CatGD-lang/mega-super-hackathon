@@ -213,6 +213,9 @@
     if (item.edited === true) head.appendChild(el("span", "feed-reply feed-edited", "Отредактировано"));
     row.appendChild(head);
 
+    if (item.via_bot_username) {
+      row.appendChild(el("p", "feed-text", "via @" + item.via_bot_username));
+    }
     var text = el("p", "feed-text");
     if (item.is_content_label === true) {
       text.appendChild(el("em", "", item.text));
