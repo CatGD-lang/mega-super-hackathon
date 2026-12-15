@@ -7,7 +7,7 @@ import os
 import time
 from collections import defaultdict
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -26,8 +26,8 @@ from web.security import SESSION_COOKIE
 
 _PAGE = 100
 _MAX_ID = 2**63 - 1
-_FEED_REFRESH_INTERVAL = 5
-_FEED_RECONCILE_INTERVAL = 15
+_FEED_REFRESH_INTERVAL = 1
+_FEED_KEEPALIVE_INTERVAL = 15
 _PRIVATE = {
     "Cache-Control": "private, no-store",
     "Cross-Origin-Resource-Policy": "same-origin",
@@ -161,24 +161,39 @@ def message_feed_router(db_path: Path) -> APIRouter:
         async with read_scope(request) as (conn, org_id):
             await _check_chat(conn, chat_id, org_id)
 
-        async def events() -> AsyncIterator[str]:
+        async def data_version(conn: aiosqlite.Connection) -> int:
+            # PRAGMA data_version is only comparable on the same connection.
+            async with conn.execute("PRAGMA data_version") as cur:
+                return (await cur.fetchone())[0]
+
+        async def events(version_conn: aiosqlite.Connection) -> AsyncIterator[str]:
             key = (org_id, chat_id)
             queue: asyncio.Queue[FeedEvent | None] = asyncio.Queue(maxsize=64)
             listeners[key].add(queue)
             try:
+                version = await data_version(version_conn)
                 yield "retry: 3000\nevent: ready\ndata: {}\n\n"
                 loop = asyncio.get_running_loop()
-                interval = _FEED_RECONCILE_INTERVAL if secret else _FEED_REFRESH_INTERVAL
-                next_refresh = loop.time() + interval
+                next_check = loop.time() + _FEED_REFRESH_INTERVAL
+                next_keepalive = loop.time() + _FEED_KEEPALIVE_INTERVAL
                 while True:
                     try:
                         event = await asyncio.wait_for(
-                            queue.get(), timeout=max(0, next_refresh - loop.time()),
+                            queue.get(), timeout=max(0, next_check - loop.time()),
                         )
                         if event is None:
                             return
                     except TimeoutError:
                         event = None
+                    refresh = False
+                    if loop.time() >= next_check:
+                        current_version = await data_version(version_conn)
+                        refresh = current_version != version
+                        version = current_version
+                        next_check = loop.time() + _FEED_REFRESH_INTERVAL
+                    keepalive = loop.time() >= next_keepalive
+                    if event is None and not refresh and not keepalive:
+                        continue
                     items = []
                     try:
                         async with read_scope(request) as (conn, current_org):
@@ -202,16 +217,29 @@ def message_feed_router(db_path: Path) -> APIRouter:
                         return
                     if items:
                         yield f"event: entry\ndata: {json.dumps(items[0])}\n\n"
-                    if loop.time() >= next_refresh:
-                        next_refresh = loop.time() + interval
+                    if refresh:
                         yield "event: refresh\ndata: {}\n\n"
+                    elif keepalive and not items:
+                        yield ": keep-alive\n\n"
+                    if keepalive:
+                        next_keepalive = loop.time() + _FEED_KEEPALIVE_INTERVAL
             finally:
                 listeners[key].discard(queue)
                 if not listeners[key]:
                     del listeners[key]
 
+        async def watch() -> AsyncIterator[str]:
+            try:
+                # No long-lived transaction: writers can commit and WAL can checkpoint.
+                async with db_api.open_db(db_path) as conn:
+                    async with aclosing(events(conn)) as stream_events:
+                        async for chunk in stream_events:
+                            yield chunk
+            except aiosqlite.Error:
+                return  # EventSource reconnects and loads the latest page on ready.
+
         return StreamingResponse(
-            events(), media_type="text/event-stream",
+            watch(), media_type="text/event-stream",
             headers={**_PRIVATE, "X-Accel-Buffering": "no"},
         )
 

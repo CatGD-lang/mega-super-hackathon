@@ -17,6 +17,7 @@ from web.security import SESSION_COOKIE
 async def test_webhook_and_stream_scope(tmp_path, monkeypatch, secret):
     monkeypatch.setenv(TOKEN_ENV, secret)
     monkeypatch.setattr(message_feed, "_FEED_REFRESH_INTERVAL", 0.05)
+    monkeypatch.setattr(message_feed, "_FEED_KEEPALIVE_INTERVAL", 0.2)
     monkeypatch.setenv("SHIELD_CSRF", "1")
     path = tmp_path / "feed.db"
     db = await connect(path)
@@ -81,7 +82,16 @@ async def test_webhook_and_stream_scope(tmp_path, monkeypatch, secret):
                         assert item["chat_id"] == item["text"] == "-1001"
                         assert item["message_id"] == 10
                     else:
+                        # An idle database doesn't trigger a head reload.
+                        assert b": keep-alive" in (await out.get())["body"]
+                        await db.execute(
+                            "UPDATE message_feed SET text = 'new' WHERE chat_id = -1001"
+                        )
+                        await db.commit()
                         assert b"event: refresh" in (await out.get())["body"]
+                        client.cookies.set(SESSION_COOKIE, token)
+                        page = await client.get("/api/message-feed/chats/-1001/messages")
+                        assert page.raise_for_status().json()["items"][0]["text"] == "new"
                     await db.execute(
                         "UPDATE chats SET org_id = ? WHERE chat_id = -1001", (foreign,)
                     )
