@@ -15,6 +15,18 @@
     return Number.isSafeInteger(value) && value > 0;
   }
 
+  function telegramMessageLink(item) {
+    // У обычных групп нет ссылки t.me/c; ID супергруппы смещён на 10^12.
+    if (!Number.isSafeInteger(item.chat_id) || item.chat_id >= -1000000000000 ||
+        !positiveInt(item.message_id)) return null;
+    var chatId = -item.chat_id - 1000000000000;
+    var link = el("a", "btn btn-secondary btn-sm", "Открыть в Telegram");
+    link.href = "https://t.me/c/" + chatId + "/" + item.message_id;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    return link;
+  }
+
   function isSensitive(item) {
     return item.category === "SELF_HARM" ||
       (Array.isArray(item.categories) && item.categories.indexOf("SELF_HARM") !== -1) ||
@@ -145,6 +157,8 @@
     if (item.rule_id) {
       tags.appendChild(el("span", "ticket-ai", "rule: " + item.rule_id));
     }
+    var open = telegramMessageLink(item);
+    if (open) tags.appendChild(open);
     main.appendChild(tags);
     if (canDelete) main.appendChild(actionControls(item, scope));
 

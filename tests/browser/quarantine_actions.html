@@ -11,6 +11,9 @@
     permissions: ["quarantine", "moderate"] };
   const markup = '<img src=x onerror="window.injected=true">';
   const items = [1, 2, 3, 4, 5, 6, 7].map(id => ({ id, created_at: 1700000000 + id, text: markup }));
+  Object.assign(items[0], { chat_id: -1001234567890, message_id: 432, rule_id: 'user_report' });
+  Object.assign(items[1], { chat_id: -123456789, message_id: 433 });
+  Object.assign(items[2], { chat_id: -1001234567890, message_id: null });
   items[5].category = 'SELF_HARM';
   items[6].created_at = 0;
   const calls = [];
@@ -70,8 +73,12 @@
   function check(ok, label) { if (!ok) throw new Error(label); }
   (async () => {
     await ShieldApi.ready;
-    await wait();
+    await ShieldLive.pages.quarantine(me);
     check(buttons().length === 0, 'missing capability');
+    const links = [...document.querySelectorAll('.ticket-item a')];
+    check(links.length === 1 && links[0].textContent === 'Открыть в Telegram' &&
+      links[0].href === 'https://t.me/c/1234567890/432' && links[0].target === '_blank' &&
+      links[0].rel === 'noopener noreferrer', 'report links to the original message in read-only mode');
     await ShieldLive.pages.quarantine({...me, capabilities: {delete_message: 'true'}});
     check(buttons().length === 0, 'capability must be boolean');
     await ShieldLive.pages.quarantine({...me, permissions: ['quarantine'], capabilities: {delete_message: true}});
