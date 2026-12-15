@@ -48,6 +48,7 @@ import aiosqlite
 from aiogram.types import Message
 
 from app.services.feed_delivery import FeedPublisher
+from app.services.feed_media import media_extension
 from app.services.feed_policy import PURGE_BATCH_SIZE, RETENTION_SECONDS
 
 logger = logging.getLogger(__name__)
@@ -230,7 +231,7 @@ SELECT c.chat_id
 # только пока чат всё ещё в ней. Организация после сетевого вызова не решается.
 ATTACH_MEDIA_SQL = """
 UPDATE message_feed
-   SET media = ?, media_type = ?
+   SET media = ?, media_type = ?, media_extension = ?
  WHERE chat_id = ? AND message_id = ? AND org_id = ?
    AND EXISTS (
         SELECT 1
@@ -242,7 +243,7 @@ UPDATE message_feed
 
 ATTACH_EDIT_MEDIA_SQL = """
 UPDATE message_feed_edits
-   SET media = ?, media_type = ?
+   SET media = ?, media_type = ?, media_extension = ?
  WHERE chat_id = ? AND message_id = ? AND org_id = ? AND id = ?
    AND EXISTS (
         SELECT 1 FROM chats c JOIN portal_orgs o ON o.id = c.org_id
@@ -296,6 +297,7 @@ class FeedMedia:
     file_id: str
     mime_type: str
     size: int | None
+    extension: str | None = None
 
 
 def media_of(message: Message) -> FeedMedia | None:
@@ -312,10 +314,12 @@ def media_of(message: Message) -> FeedMedia | None:
         item = getattr(message, attr, None)
         if item is None or not getattr(item, "file_id", None):
             continue
+        mime = getattr(item, "mime_type", None)
         return FeedMedia(
             file_id=item.file_id,
-            mime_type=safe_mime_type(getattr(item, "mime_type", None)),
+            mime_type=safe_mime_type(mime),
             size=getattr(item, "file_size", None),
+            extension=media_extension(mime, getattr(item, "file_name", None)),
         )
     return None
 
@@ -692,6 +696,7 @@ class FeedStore:
         org_id: int,
         blob: bytes,
         mime_type: str,
+        extension: str | None = None,
         edit_id: int = 0,
     ) -> bool:
         """Вложить байты, если организация записи и чата не изменилась."""
@@ -700,6 +705,7 @@ class FeedStore:
             (
                 sqlite3.Binary(blob),
                 mime_type,
+                extension,
                 int(chat_id),
                 int(message_id),
                 int(org_id),
@@ -875,6 +881,7 @@ class FeedCaptureService:
                     org_id=org_id,
                     blob=blob,
                     mime_type=media.mime_type,
+                    extension=media.extension,
                     edit_id=edit_id,
                 )
                 if saved and self.publisher is not None:
