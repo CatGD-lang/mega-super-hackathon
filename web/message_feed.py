@@ -26,6 +26,8 @@ from web.security import SESSION_COOKIE
 
 _PAGE = 100
 _MAX_ID = 2**63 - 1
+_FEED_REFRESH_INTERVAL = 5
+_FEED_RECONCILE_INTERVAL = 15
 _PRIVATE = {
     "Cache-Control": "private, no-store",
     "Cross-Origin-Resource-Policy": "same-origin",
@@ -158,8 +160,6 @@ def message_feed_router(db_path: Path) -> APIRouter:
     async def stream(request: Request, chat_id: Annotated[int, Query(ge=-_MAX_ID, lt=0)]):
         async with read_scope(request) as (conn, org_id):
             await _check_chat(conn, chat_id, org_id)
-        if not secret:
-            raise HTTPException(503, "доставка событий не настроена", headers=_PRIVATE)
 
         async def events() -> AsyncIterator[str]:
             key = (org_id, chat_id)
@@ -167,9 +167,14 @@ def message_feed_router(db_path: Path) -> APIRouter:
             listeners[key].add(queue)
             try:
                 yield "retry: 3000\nevent: ready\ndata: {}\n\n"
+                loop = asyncio.get_running_loop()
+                interval = _FEED_RECONCILE_INTERVAL if secret else _FEED_REFRESH_INTERVAL
+                next_refresh = loop.time() + interval
                 while True:
                     try:
-                        event = await asyncio.wait_for(queue.get(), timeout=15)
+                        event = await asyncio.wait_for(
+                            queue.get(), timeout=max(0, next_refresh - loop.time()),
+                        )
                         if event is None:
                             return
                     except TimeoutError:
@@ -197,8 +202,9 @@ def message_feed_router(db_path: Path) -> APIRouter:
                         return
                     if items:
                         yield f"event: entry\ndata: {json.dumps(items[0])}\n\n"
-                    elif event is None:
-                        yield ": keep-alive\n\n"
+                    if loop.time() >= next_refresh:
+                        next_refresh = loop.time() + interval
+                        yield "event: refresh\ndata: {}\n\n"
             finally:
                 listeners[key].discard(queue)
                 if not listeners[key]:
