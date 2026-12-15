@@ -65,6 +65,7 @@ async def test_retention_upgrade_caps_existing_history(tmp_path):
             "021_quarantine_delete_confirmation",
             "022_feed_media_extension",
             "023_feed_content_label",
+            "024_feed_video_note_media",
         ]
         async with db.execute(
             "SELECT id, status, claim_token, attempts, punishment_id FROM feed_actions"
