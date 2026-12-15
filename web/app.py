@@ -41,6 +41,7 @@ from starlette.staticfiles import NotModifiedResponse
 
 from app.db.factory import create_store, resolve_backend
 from app.services import branding, portal
+from app.services.profile_avatar import AVATAR_URL, cached_avatar
 from web import db_api
 from web.feed_actions import feed_actions_router
 from web.message_feed import message_feed_router
@@ -373,6 +374,9 @@ def create_app(
             "display_name": (await portal.get_profile(conn, telegram_id) or {}).get(
                 "display_name"
             ),
+            "avatar_url": (
+                AVATAR_URL if await cached_avatar(conn, telegram_id, metadata_only=True) else None
+            ),
             "orgs": orgs,
             "active_org_id": active_org_id,
             "role_key": role_key,
@@ -459,6 +463,18 @@ def create_app(
             if session is None:
                 return {"authenticated": False, "telegram_id": None, "email": None, "orgs": []}
             return await _me_payload(conn, session)
+
+    @app.get(AVATAR_URL)
+    async def avatar(request: Request) -> Response:
+        if not resolved.is_file():
+            raise HTTPException(status_code=503, detail="база данных не найдена: data/bot.db")
+        async with db_api.open_db(resolved) as conn:
+            session = await _require_session(conn, request)
+            photo = await cached_avatar(conn, int(session["telegram_id"]))
+        headers = {"Cache-Control": "private, no-store"}
+        if not isinstance(photo, bytes):
+            return Response(status_code=204, headers=headers)
+        return Response(photo, media_type="image/jpeg", headers=headers)
 
     @app.post("/api/auth/redeem")
     async def redeem(body: RedeemBody, request: Request) -> dict[str, Any]:

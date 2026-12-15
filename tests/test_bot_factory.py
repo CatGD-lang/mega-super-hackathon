@@ -157,8 +157,10 @@ async def test_build_app_wires_feed_actions_consumer(tmp_path, monkeypatch) -> N
         assert consumer.db_path == path
         app.start_maintenance()
         assert app._feed_actions_task is not None
+        assert app._avatar_task is not None
     finally:
         await app.close()
     assert app._feed_actions_task is None
+    assert app._avatar_task is None
     # Соединение очереди закрыто вместе с приложением.
     assert consumer._conn is None

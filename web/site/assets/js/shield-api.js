@@ -501,10 +501,23 @@
 
   // Буквы для аватара: «Ирина Соколова» -> «ИС», «Аккаунт» -> «АК».
   function initials(name) {
-    var parts = String(name || "").trim().split(/\s+/).filter(Boolean);
+    var parts = String(name || "").normalize().match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu) || [];
     if (!parts.length) return "АК";
-    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-    return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
+    if (parts.length === 1) return Array.from(parts[0]).slice(0, 2).join("").toUpperCase();
+    return (Array.from(parts[0])[0] + Array.from(parts[1])[0]).toUpperCase();
+  }
+
+  function applyAvatar(displayName, avatarUrl) {
+    setText(".topbar-user .avatar", initials(displayName));
+    if (avatarUrl !== "/api/auth/avatar") return;
+    Array.prototype.forEach.call(document.querySelectorAll(".topbar-user .avatar"), function (node) {
+      var photo = document.createElement("img");
+      photo.className = "avatar-photo";
+      photo.alt = "";
+      // Пока изображение не загрузилось (или если не удалось), видны инициалы.
+      photo.addEventListener("load", function () { node.replaceChildren(photo); }, { once: true });
+      photo.src = avatarUrl;
+    });
   }
 
   // --- Раздел «Сообщения» в меню ---------------------------------------
@@ -565,7 +578,7 @@
     var displayName = (me.display_name || "").trim() || "Аккаунт";
     setText(".user-name", displayName);
     setText(".user-role", roleLabel(me) + (org ? " · " + org.name : ""));
-    setText(".avatar", initials(displayName));
+    applyAvatar(displayName, me.avatar_url);
     setText(".logout-text", "Выйти");
     Array.prototype.forEach.call(document.querySelectorAll(".topbar-user"), function (node) {
       node.title = displayName + " · Telegram ID " + me.telegram_id;
