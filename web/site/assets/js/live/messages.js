@@ -214,7 +214,11 @@
     row.appendChild(head);
 
     var text = el("p", "feed-text");
-    appendSafeText(text, item.text);
+    if (item.is_content_label === true) {
+      text.appendChild(el("em", "", item.text));
+    } else {
+      appendSafeText(text, item.text);
+    }
     row.appendChild(text);
 
     if (item.media_url) {

@@ -50,6 +50,10 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
                    reply_to_user_id = 9007199254740993, reply_to_username = 'original'
                WHERE chat_id = -1001 AND message_id = 102"""
         )
+        await db.execute(
+            "UPDATE message_feed SET text = 'Опрос', is_content_label = (message_id = 101) "
+            "WHERE chat_id = -1001 AND message_id IN (100, 101)"
+        )
         seen = Repositories.from_connection(db).seen_users
         await seen.touch(-1001, 505, full_name="Автор")
         await seen.touch(-1002, 505, full_name="Чужое имя автора")
@@ -78,6 +82,9 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             page = (await client.get(msgs)).raise_for_status().json()
             assert len(page["items"]) == 100
             assert page["items"][0]["text"] == "message 102"
+            assert page["items"][1]["text"] == page["items"][2]["text"] == "Опрос"
+            assert page["items"][1]["is_content_label"] is True
+            assert page["items"][2]["is_content_label"] is False
             assert page["items"][0]["user_id"] == "505"
             assert page["items"][0]["full_name"] == "Автор"
             assert page["items"][0]["reply_to_message_id"] == 101

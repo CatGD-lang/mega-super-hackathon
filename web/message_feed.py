@@ -44,7 +44,7 @@ _INLINE = {
 }
 _SELECT_ENTRIES = """SELECT f.edit_id, f.message_id, f.user_id, f.username, f.created_at, f.text,
     f.reply_to_message_id, f.reply_to_user_id, f.reply_to_username, f.message_url,
-    f.has_media, u.full_name, r.full_name AS reply_to_full_name
+    f.has_media, f.is_content_label, u.full_name, r.full_name AS reply_to_full_name
     FROM message_feed_list f
     LEFT JOIN seen_users u ON u.chat_id = f.chat_id AND u.user_id = f.user_id
     LEFT JOIN seen_users r ON r.chat_id = f.chat_id AND r.user_id = f.reply_to_user_id"""
@@ -75,6 +75,7 @@ async def _feed_items(conn, rows, chat_id: int, now: int) -> list[dict]:
     for row in rows:
         item = dict(row)
         item["edited"] = bool(item["edit_id"])
+        item["is_content_label"] = bool(item["is_content_label"])
         item["chat_id"] = str(chat_id)
         item["punishments"] = punishments.get(item["user_id"], {})
         for field in ("user_id", "reply_to_user_id"):
