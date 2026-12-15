@@ -218,7 +218,14 @@
     }
     var text = el("p", "feed-text");
     if (item.is_content_label === true) {
-      text.appendChild(el("em", "", item.text));
+      var stickerLabel = "Стикер";
+      if (item.text && item.text.startsWith(stickerLabel + " ")) {
+        // Лента хранит метку и эмодзи стикера в одной строке.
+        text.appendChild(el("em", "", stickerLabel));
+        text.appendChild(document.createTextNode(item.text.slice(stickerLabel.length)));
+      } else {
+        text.appendChild(el("em", "", item.text));
+      }
     } else {
       appendSafeText(text, item.text);
     }

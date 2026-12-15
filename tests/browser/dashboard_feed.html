@@ -34,7 +34,7 @@
     }
     const paged = url.searchParams.has('before');
     return json({ items: [{ message_id: paged ? 4 : 5, created_at: start + 1,
-      user_id: '13', text: paged ? 'Вторая страница' : 'Первая страница', edited: !paged,
+       user_id: '13', text: 'Стикер ❤️‍🔥', is_content_label: !paged, edited: !paged,
       media_url: '/api/message-feed/chats/-1001/messages/5/media',
     }], total: 2, next_before: paged ? null : 5, next_before_at: start + 1, next_before_edit: 2 });
   };
@@ -60,6 +60,10 @@
     check(bounds.left >= 0 && bounds.right <= innerWidth && bounds.bottom <= innerHeight, 'dialog fits viewport');
     check(dialog.querySelector('h2').textContent.includes('Сохранено: 2'), 'shows saved entry count');
     check(dialog.querySelector('.feed-list article').textContent.includes('Отредактировано'), 'shared card');
+    const sticker = dialog.querySelector('.feed-list article .feed-text');
+    check(sticker.querySelector('em').textContent === 'Стикер' &&
+      sticker.lastChild.nodeType === Node.TEXT_NODE && sticker.lastChild.textContent === ' ❤️‍🔥',
+      'sticker label is italic; its full emoji sits outside the italic element');
     check(dialog.querySelector('.feed-action[data-action="delete"]'), 'shared actions');
     const first = requests[0].url.searchParams;
     check(first.get('bucket_start') === String(start) && first.get('bucket_end') === String(end), 'interval');
@@ -69,6 +73,9 @@
     const next = requests[1].url.searchParams;
     check(next.get('before_edit') === '2' && next.get('bucket_start') === String(start), 'paged interval');
     check(dialog.querySelectorAll('.feed-list article').length === 2, 'second page appended');
+    const authorText = dialog.querySelector('.feed-list article:last-child .feed-text');
+    check(authorText.textContent === 'Стикер ❤️‍🔥' && !authorText.querySelector('em'),
+      'identical text from a user is not italicized');
     dialog.querySelectorAll('.tab')[1].click();
     await wait();
     check(!dialog.querySelector('.feed-list article') && deferred, 'chat switch clears existing records');
