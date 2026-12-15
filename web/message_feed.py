@@ -11,6 +11,7 @@ from starlette.responses import JSONResponse
 
 from app.services import portal
 from app.services.feed_policy import RETENTION_SECONDS
+from app.services.feed_punishments import active_punishments
 from web import db_api
 from web.security import SESSION_COOKIE
 
@@ -102,7 +103,8 @@ def message_feed_router(db_path: Path) -> APIRouter:
             bucket_start is not None and bucket_end is not None and bucket_start >= bucket_end
         ):
             raise HTTPException(422, "нужен корректный интервал [начало, конец)", headers=_PRIVATE)
-        lower = max(int(time.time()) - RETENTION_SECONDS + 1, bucket_start or 0)
+        now = int(time.time())
+        lower = max(now - RETENTION_SECONDS + 1, bucket_start or 0)
         upper = bucket_end if bucket_end is not None else _MAX_ID
         interval = (chat_id, org_id, lower, upper)
         # Match the dashboard's moderation-event window, not the feed TTL window.
@@ -151,11 +153,16 @@ def message_feed_router(db_path: Path) -> APIRouter:
             ),
         ) as cur:
             rows = await cur.fetchall()
+        punishments = await active_punishments(
+            conn, chat_id, {row["user_id"] for row in rows[:limit] if row["user_id"] is not None},
+            now=now,
+        )
         items = []
         for row in rows[:limit]:
             item = dict(row)
             item["edited"] = bool(item["edit_id"])
             item["chat_id"] = str(chat_id)
+            item["punishments"] = punishments.get(item["user_id"], {})
             if item["user_id"] is not None:
                 item["user_id"] = str(item["user_id"])
             if item["reply_to_user_id"] is not None:

@@ -18,6 +18,7 @@ aiogram = pytest.importorskip("aiogram")
 from aiogram.exceptions import TelegramNetworkError  # noqa: E402
 
 from app.db.database import connect, init_db  # noqa: E402
+from app.db.repositories import Repositories  # noqa: E402
 from app.services import portal  # noqa: E402
 from app.services.feed_action_status import (  # noqa: E402
     RUNNING_STALE_SECONDS,
@@ -48,6 +49,10 @@ class FakeBot:
 
     def member(self, user_id: int, status: str, **rights: bool) -> None:
         self.members[user_id] = SimpleNamespace(status=status, **rights)
+
+    async def get_chat(self, chat_id: int) -> object:
+        self.calls.append(("get_chat", chat_id))
+        return SimpleNamespace(permissions=SimpleNamespace(can_send_messages=True))
 
     async def get_chat_member(self, chat_id: int, user_id: int) -> object:
         self.calls.append(("get_chat_member", chat_id, user_id))
@@ -113,12 +118,13 @@ class Seeds:
         message_id: int = 10,
         target: int | None = TARGET,
         session_digest: str | None = None,
+        punishment_id: int | None = None,
     ) -> int:
         cursor = await self.db.execute(
             """INSERT INTO feed_actions
                    (chat_id, message_id, org_id, actor_telegram_id, action,
-                    target_user_id, session_digest, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
+                     target_user_id, session_digest, status, created_at, updated_at, punishment_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
             (
                 CHAT,
                 message_id,
@@ -129,6 +135,7 @@ class Seeds:
                 self.digest() if session_digest is None else session_digest,
                 self.now,
                 self.now,
+                punishment_id,
             ),
         )
         await self.db.commit()
@@ -199,6 +206,43 @@ async def test_claim_is_atomic(seeds):
         assert row["status"] == "running"
         assert row["attempts"] == 1
         assert row["claim_token"] == claimed.claim_token
+    finally:
+        await worker.close()
+
+
+@pytest.mark.parametrize("kind,status,method", [
+    ("mute", "restricted", "restrict_chat_member"), ("ban", "kicked", "unban_chat_member"),
+])
+@pytest.mark.parametrize("outcome", ["success", "unknown", "replaced", "admin"])
+async def test_release_only_revokes_confirmed_current_punishment(
+    seeds, kind, status, method, outcome,
+):
+    bot = FakeBot()
+    bot.member(BOT_ID, "administrator", can_restrict_members=True)
+    bot.member(TARGET, "administrator" if outcome == "admin" else status, can_send_messages=False)
+    repo = Repositories.from_connection(seeds.db).punishments
+    punishment_id = await repo.add(
+        CHAT, TARGET, kind, source="manual", until=seeds.now + 3600, now=seeds.now - 3600,
+    )
+    action_id = await seeds.enqueue("un" + kind, punishment_id=punishment_id)
+    if outcome == "replaced":
+        await repo.add(CHAT, TARGET, kind, source="manual", now=seeds.now)
+    if outcome == "unknown":
+        bot.action_error = TelegramNetworkError(method=object(), message="offline")
+    worker = consumer(seeds, bot)
+    try:
+        assert await worker.run_once()
+        expected = {"success": "succeeded", "unknown": "unknown"}.get(outcome, "failed")
+        assert (await seeds.row(action_id))["status"] == expected
+        row = await repo.get(punishment_id)
+        assert row.revoked_at == (seeds.now if outcome == "success" else None)
+        calls = [call for call in bot.calls if call[0] == method]
+        assert len(calls) == (1 if outcome in {"success", "unknown"} else 0)
+        if calls and kind == "ban":
+            assert ("only_if_banned", True) in calls[0]
+        if calls and kind == "mute":
+            assert dict(calls[0][3:])["permissions"].can_send_messages is True
+        assert len([c for c in bot.calls if c[0] == "send_message"]) == (outcome == "success")
     finally:
         await worker.close()
 

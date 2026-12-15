@@ -11,6 +11,7 @@ pytest.importorskip("fastapi")
 httpx = pytest.importorskip("httpx")
 
 from app.db.database import connect, init_db  # noqa: E402
+from app.db.repositories import Repositories  # noqa: E402
 from app.services import portal  # noqa: E402
 from app.services.feed_action_status import RUNNING_STALE_SECONDS  # noqa: E402
 from app.services.feed_policy import RETENTION_SECONDS  # noqa: E402
@@ -215,5 +216,55 @@ async def test_rate_limit_is_per_actor(tmp_path):
                 headers=headers,
             )
             assert response.status_code == 429
+    finally:
+        await db.close()
+
+
+async def test_release_uses_current_punishment_in_the_message_chat(tmp_path):
+    path, db, _org_a, _org_b, owner, reader, foreign = await seed(tmp_path)
+    try:
+        now = int(time.time())
+        repo = Repositories.from_connection(db).punishments
+        mute = await repo.add(-1001, 555, "mute", source="manual", until=now + 10800)
+        await repo.add(-1001, 555, "ban", source="manual")
+        await repo.add(-1001, 555, "ban", source="manual", until=now - 1)
+        absent = await repo.add(-1002, 555, "ban", source="manual")
+        revoked = await repo.add(-1001, 555, "ban", source="manual")
+        await repo.revoke(revoked)
+        app = create_app(path, backend="sqlite", serve_site=False)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            feed = "/api/message-feed/chats/-1001/messages"
+            url = feed + "/10/actions"
+            client.cookies.set(SESSION_COOKIE, owner)
+            response = (await client.get(feed)).raise_for_status().json()
+            assert response["items"][0]["punishments"] == {
+                "mute": {"id": str(mute), "until": now + 10800},
+            }
+            assert (await client.get("/api/message-feed/chats")).status_code == 200
+            headers = {CSRF_HEADER: client.cookies.get(CSRF_COOKIE)}
+            body = {"action": "unmute", "punishment_id": str(mute)}
+            for session, status in [(reader, 403), (foreign, 404)]:
+                client.cookies.set(SESSION_COOKIE, session)
+                assert (await client.post(url, json=body, headers=headers)).status_code == status
+            client.cookies.set(SESSION_COOKIE, owner)
+            assert (await client.post(url, json=body)).status_code == 403
+            missing = await client.post(url, json={"action": "unmute"}, headers=headers)
+            assert missing.status_code == 422
+            wrong = await client.post(
+                url, json={"action": "unban", "punishment_id": str(absent)}, headers=headers,
+            )
+            assert wrong.status_code == 409
+            queued = await client.post(url, json=body, headers=headers)
+            assert queued.status_code == 202
+            async with db.execute("SELECT punishment_id FROM feed_actions") as cursor:
+                assert (await cursor.fetchone())[0] == mute
+            await repo.revoke(mute)
+            await db.execute("UPDATE feed_actions SET status = 'succeeded'")
+            await db.commit()
+            action = await client.get(f"/api/message-feed/actions/{queued.json()['id']}")
+            assert action.json()["punishments"] == {}
+            assert (await client.post(url, json=body, headers=headers)).status_code == 409
     finally:
         await db.close()

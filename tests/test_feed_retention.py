@@ -49,6 +49,11 @@ async def test_retention_upgrade_caps_existing_history(tmp_path):
     try:
         await init_db(db, prior)
         await db.execute(
+            """INSERT INTO feed_actions(id, chat_id, message_id, org_id, actor_telegram_id, action,
+                                        status, claim_token, attempts, created_at, updated_at)
+               VALUES (17, -1001, 1, 1, 1, 'pin', 'running', 'owned', 1, 10, 11)"""
+        )
+        await db.execute(
             """WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20150)
                INSERT INTO message_feed(chat_id, message_id, org_id, created_at)
                SELECT -1001, n, 1, n FROM seq"""
@@ -56,7 +61,12 @@ async def test_retention_upgrade_caps_existing_history(tmp_path):
         await db.commit()
         assert await init_db(db) == [
             "018_message_feed_retention", "019_dashboard_feed_event_lookup",
+            "020_feed_punishment_release",
         ]
+        async with db.execute(
+            "SELECT id, status, claim_token, attempts, punishment_id FROM feed_actions"
+        ) as cur:
+            assert tuple(await cur.fetchone()) == (17, "running", "owned", 1, None)
         async with db.execute("SELECT count(*), min(created_at) FROM message_feed") as cur:
             assert tuple(await cur.fetchone()) == (20000, 151)
     finally:

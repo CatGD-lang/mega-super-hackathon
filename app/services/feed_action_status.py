@@ -12,7 +12,7 @@ import time
 #: Захват старше этого возраста показывается как ``unknown`` (без записи в БД).
 RUNNING_STALE_SECONDS = 10 * 60
 
-ACTIONS = frozenset({"mute", "ban", "kick", "pin", "unpin", "delete"})
+ACTIONS = frozenset({"mute", "ban", "kick", "pin", "unpin", "delete", "unmute", "unban"})
 STATUSES = ("queued", "running", "succeeded", "failed", "unknown")
 
 

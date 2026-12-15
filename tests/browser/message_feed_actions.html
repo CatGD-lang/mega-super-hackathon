@@ -30,6 +30,7 @@
   let deferOne = false;
   let deferTwo = false;
   let uploaded = false;
+  let userPunishments = {};
   const now = Math.floor(Date.now() / 1000);
 
   // Действия строки: сервер отвечает 202 + id, статус меняется по сценарию.
@@ -61,7 +62,8 @@
           reply_to_message_id: 11, reply_to_user_id: '9', reply_to_username: 'petr',
           reply_to_full_name: 'Пётр',
           media_url: 'https://evil.example/x.png', message_url: 'https://t.me/c/1/30' },
-        { chat_id: '@one', message_id: 20, user_id: '7', username: null, created_at: now - 40,
+         { chat_id: '@one', message_id: 20, user_id: '7', username: null, created_at: now - 40,
+           punishments: userPunishments,
           text: 'javascript:alert(1) не ссылка', reply_to_message_id: null, reply_to_user_id: null,
           reply_to_username: null, media_url: '/api/message-feed/chats/%40one/messages/20/media',
           message_url: 'javascript:alert(1)' },
@@ -103,7 +105,7 @@
       const plan = statusPlan[id] || [];
       const step = plan.length ? plan.shift() : { status: 'queued' };
       if (step.http) return json({ detail: 'boom' }, step.http);
-      return json({ id, status: step.status });
+      return json({ id, status: step.status, punishments: step.punishments });
     }
     if (url === '/api/message-feed/chats') {
       return json({ items: [
@@ -276,6 +278,26 @@
     await runPolls(() => /Сообщение откреплено/.test(actionNote('20')));
     check(actionBtn('20', 'unpin').disabled && !actionBtn('20', 'pin').disabled,
       'unpin success makes pin available again');
+
+    userPunishments = { mute: { id: '101', until: now + 10800 }, ban: { id: '102', until: null } };
+    await tick();
+    check(/Размут \(осталось 3 ч\)/.test(actionBtn('20', 'unmute').textContent), 'mute countdown');
+    check(/Разбан \(бессрочно\)/.test(actionBtn('20', 'unban').textContent), 'permanent ban');
+    actionBtn('20', 'unmute').click();
+    await flush();
+    const release = JSON.parse(actionPosts.at(-1).init.body);
+    check(release.action === 'unmute' && release.punishment_id === '101', 'release binds sanction id');
+    check(actionBtn('20', 'unmute').disabled, 'release stays pending');
+    userPunishments = { ban: userPunishments.ban };
+    statusPlan['act-' + actionSeq].push({ status: 'succeeded', punishments: userPunishments });
+    await runPolls(() => /Мут снят/.test(actionNote('20')));
+    check(actionBtn('20', 'mute') && actionBtn('20', 'unban'), 'unmute does not remove ban');
+    actionBtn('20', 'unban').click();
+    await flush();
+    userPunishments = {};
+    statusPlan['act-' + actionSeq].push({ status: 'succeeded', punishments: userPunishments });
+    await runPolls(() => /Бан снят/.test(actionNote('20')));
+    check(Boolean(actionBtn('20', 'ban')), 'ban is available again after unban');
 
     // unknown: успех не выдумывается, повтор блокируется.
     actionBtn('10', 'pin').click();
