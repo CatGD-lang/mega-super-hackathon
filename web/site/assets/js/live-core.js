@@ -380,6 +380,17 @@
     return document.body.getAttribute("data-page") || "";
   }
 
+  function personName(name, username) {
+    return String(name || "").trim() || (username ? "@" + username : "Имя неизвестно");
+  }
+
+  function personLabel(name, username, id) {
+    if (!name && !username && !id) return "отправитель неизвестен";
+    var fullName = String(name || "").trim();
+    return personName(fullName, username) + (fullName && username ? " · @" + username : "")
+      + (id ? " · ID " + id : "");
+  }
+
   var live = {
     api: api,
     ui: ui,
@@ -403,6 +414,8 @@
     statCard: statCard,
     chatMap: chatMap,
     chatName: chatName,
+    personName: personName,
+    personLabel: personLabel,
     errorCard: errorCard,
     notice: ui.notice,
     linkButton: ui.linkButton,

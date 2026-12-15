@@ -124,7 +124,7 @@
 
     var top = el("div", "ticket-top");
     top.appendChild(
-      el("span", "ticket-sender", item.user_id ? "user " + item.user_id : "отправитель неизвестен")
+      el("span", "ticket-sender", live.personLabel(item.full_name, item.username, item.user_id))
     );
     top.appendChild(el("span", "ticket-time", fmt.time(item.created_at)));
     main.appendChild(top);

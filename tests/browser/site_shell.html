@@ -275,10 +275,13 @@
         if (path.endsWith('/auth/me')) return new Promise(resolve => { authenticate = resolve; });
         if (path.endsWith('/dashboard')) return mockResponse({ days: 14, kpis: { chats_total: 0 } });
         if (path.endsWith('/health')) return mockResponse({ status: 'ok' });
-        if (path.endsWith('/members')) return mockResponse({ items: [{ telegram_id: 100500, role_key: 'owner' }] });
+        if (path.endsWith('/members')) return mockResponse({ items: [{
+          telegram_id: 100500, display_name: 'Ирина Соколова', role_key: 'owner',
+        }] });
         if (path.endsWith('/message-feed/chats')) return mockResponse({ items: [{ chat_id: -100200, title: 'Тестовый чат' }] });
         if (path.endsWith('/messages')) return mockResponse({ items: [{
-          message_id: 1, user_id: 100500, text: 'Тестовое сообщение', created_at: 1797240000,
+          message_id: 1, user_id: '100500', full_name: 'Ирина Соколова',
+          text: 'Тестовое сообщение', created_at: Math.floor(Date.now() / 1000),
         }] });
         return mockResponse({ items: [], total: 0, next_cursor: null });
       };
@@ -300,6 +303,12 @@
       }
       if (main.textContent.includes('API недоступен') || main.textContent.includes('Не удалось загрузить данные')) {
         fail(name, 'раздел не загрузил тестовые данные');
+      }
+      if (sample) {
+        const row = main.querySelector(sample);
+        if (!row.textContent.includes('Ирина Соколова') || !row.textContent.includes('100500')) {
+          fail(name, 'нет имени рядом с Telegram ID');
+        }
       }
       for (const width of [1280, 390, 320]) {
         frame.style.width = width + 'px';

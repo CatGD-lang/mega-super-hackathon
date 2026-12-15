@@ -129,18 +129,15 @@
     return { url: url, tail: tail };
   }
 
-  function senderLabel(username, userId) {
-    if (username) return "@" + String(username);
-    if (userId) return "user " + String(userId);
-    return "";
-  }
-
   // Автор исходного сообщения приходит отдельными полями и может быть пустым:
   // тогда остаётся только номер сообщения, на которое ответили.
   function replyLabel(item) {
     var id = "#" + item.reply_to_message_id;
-    var author = senderLabel(item.reply_to_username, item.reply_to_user_id);
-    return author ? "ответ на " + author + " (" + id + ")" : "ответ на " + id;
+    if (!item.reply_to_user_id && !item.reply_to_username && !item.reply_to_full_name) {
+      return "ответ на " + id;
+    }
+    var author = live.personLabel(item.reply_to_full_name, item.reply_to_username, item.reply_to_user_id);
+    return "ответ на " + author + " (" + id + ")";
   }
 
   function mediaUrl(raw) {
@@ -187,17 +184,26 @@
     });
   }
 
+  function identityKey(item) {
+    return JSON.stringify([item.full_name, item.username, item.user_id,
+      item.reply_to_full_name, item.reply_to_username, item.reply_to_user_id]);
+  }
+
   function messageNode(item, decorate) {
     var row = el("article", "feed-message");
     row.setAttribute("data-message-id", String(item.message_id));
     row.dataset.createdAt = String(item.created_at);
     row.dataset.editId = String(item.edit_id || 0);
     row.dataset.mediaUrl = item.media_url || "";
+    row.dataset.identity = identityKey(item);
 
     var head = el("div", "feed-message-head");
-    var author = senderLabel(item.username, item.user_id) || "отправитель неизвестен";
+    var fullName = String(item.full_name || "").trim();
+    var author = item.user_id || fullName || item.username
+      ? live.personName(fullName, item.username) : "отправитель неизвестен";
     head.appendChild(el("span", "feed-author", author));
-    if (item.username && item.user_id) {
+    if (fullName && item.username) head.appendChild(el("span", "feed-id", "@" + item.username));
+    if (item.user_id) {
       head.appendChild(el("span", "feed-id", "ID " + item.user_id));
     }
     head.appendChild(el("span", "feed-time", fmt.dateTime(item.created_at)));
@@ -519,8 +525,7 @@
       if (action === "pin") return "Закрепить сообщение " + messageId + "?";
       if (action === "unpin") return "Открепить сообщение " + messageId + "?";
       if (action === "delete") return "Удалить сообщение " + messageId + " из чата?";
-      var who = senderLabel(item.username, userId) || ("user " + userId);
-      if (item.username && userId) who += " (ID " + userId + ")";
+      var who = live.personLabel(item.full_name, item.username, userId);
       if (action === "mute") return "Заглушить " + who + " на 1 час?";
       if (action === "ban") return "Забанить " + who + "?";
       if (action === "kick") return "Исключить " + who + " из чата?";
@@ -759,7 +764,8 @@
         if (!item || !positiveInt(item.message_id)) return;
         var key = entryKey(item);
         if (rendered[key]) {
-          if (rendered[key].dataset.mediaUrl !== (item.media_url || "")) {
+          if (rendered[key].dataset.mediaUrl !== (item.media_url || "") ||
+              rendered[key].dataset.identity !== identityKey(item)) {
             // Строка пересобирается, но состояние действия берётся из
             // actionStates и переносится в новый узел.
             var updated = messageNode(item, decorate);

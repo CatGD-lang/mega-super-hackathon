@@ -103,6 +103,7 @@
   function showAuth(mode) {
     $("#auth-view").hidden = false;
     $("#account-view").hidden = true;
+    $("#account-name").textContent = "—";
     $("#account-id").textContent = "—";
     $("#account-email").textContent = "—";
     Array.prototype.forEach.call(document.querySelectorAll("[data-auth-tab]"), function (tab) {
@@ -229,6 +230,7 @@
   }
 
   function renderAccount() {
+    $("#account-name").textContent = accountName(state.me);
     $("#account-id").textContent = state.me.telegram_id;
     $("#account-email").textContent = state.me.email || "—";
     var list = $("#org-list");
@@ -352,6 +354,10 @@
     });
   }
 
+  function accountName(profile) {
+    return String(profile.display_name || "").trim() || "Имя неизвестно";
+  }
+
   function loadMembers() {
     return request("GET", "/orgs/" + state.org.id + "/members").then(function (data) {
       state.members = data.items || [];
@@ -359,7 +365,9 @@
       list.textContent = "";
       state.members.forEach(function (member) {
         var row = el("div", "member-row");
-        row.appendChild(el("code", "", String(member.telegram_id)));
+        var identity = el("span", "member-identity", accountName(member) + " · ");
+        identity.appendChild(el("code", "", "ID " + member.telegram_id));
+        row.appendChild(identity);
         row.appendChild(el("span", "", member.role_key));
         list.appendChild(row);
       });

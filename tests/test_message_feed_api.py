@@ -6,6 +6,7 @@ pytest.importorskip("fastapi")
 httpx = pytest.importorskip("httpx")
 
 from app.db.database import connect, init_db  # noqa: E402
+from app.db.repositories import Repositories  # noqa: E402
 from app.services import portal  # noqa: E402
 from web.app import create_app  # noqa: E402
 from web.security import SESSION_COOKIE  # noqa: E402
@@ -44,10 +45,14 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             + [(1, org_a, now - 43201, "expired", b"old", "image/png")],
         )
         await db.execute(
-            """UPDATE message_feed SET reply_to_message_id = 101,
+            """UPDATE message_feed SET user_id = 505, reply_to_message_id = 101,
                    reply_to_user_id = 9007199254740993, reply_to_username = 'original'
                WHERE chat_id = -1001 AND message_id = 102"""
         )
+        seen = Repositories.from_connection(db).seen_users
+        await seen.touch(-1001, 505, full_name="Автор")
+        await seen.touch(-1002, 505, full_name="Чужое имя автора")
+        await seen.touch(-1002, 9007199254740993, full_name="Чужое имя ответа")
         await db.commit()
         app = create_app(path, backend="sqlite", serve_site=False)
         async with httpx.AsyncClient(
@@ -72,9 +77,15 @@ async def test_feed_scopes_metadata_and_media_and_expires(tmp_path):
             page = (await client.get(msgs)).raise_for_status().json()
             assert len(page["items"]) == 100
             assert page["items"][0]["text"] == "message 102"
+            assert page["items"][0]["user_id"] == "505"
+            assert page["items"][0]["full_name"] == "Автор"
             assert page["items"][0]["reply_to_message_id"] == 101
             assert page["items"][0]["reply_to_user_id"] == "9007199254740993"
             assert page["items"][0]["reply_to_username"] == "original"
+            assert page["items"][0]["reply_to_full_name"] is None
+            await seen.touch(-1001, 9007199254740993, full_name="Исходный автор")
+            page = (await client.get(msgs)).raise_for_status().json()
+            assert page["items"][0]["reply_to_full_name"] == "Исходный автор"
             file = (await client.get(page["items"][0]["media_url"])).raise_for_status()
             assert file.content == b"file"
             assert file.headers["Content-Type"] == "application/octet-stream"

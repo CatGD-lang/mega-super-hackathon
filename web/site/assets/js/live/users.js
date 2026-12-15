@@ -28,9 +28,10 @@
       body.classList.add("card-body-flush");
       body.appendChild(
         ui.table(
-          ["Telegram ID", "Роль", "Добавлен"],
+          ["Имя", "Telegram ID", "Роль", "Добавлен"],
           items.map(function (item) {
-            return [String(item.telegram_id), live.roleLabel(item.role_key), fmt.date(item.created_at)];
+            return [live.personName(item.display_name), String(item.telegram_id),
+              live.roleLabel(item.role_key), fmt.date(item.created_at)];
           })
         )
       );
@@ -65,13 +66,14 @@
       }
       slot.appendChild(
         ui.table(
-          ["Участник", "Username", "Роль", "Варны", "Наказания", "Последняя активность"],
+          ["Имя", "Telegram ID", "Username", "Роль", "Варны", "Наказания", "Последняя активность"],
           items.map(function (item) {
             var role = item.telegram_chat_status === "creator" ? "Владелец чата"
               : item.telegram_chat_status === "administrator" ? "Администратор чата"
               : item.staff_role || "участник";
             return [
-              item.full_name || "ID " + item.user_id,
+              live.personName(item.full_name, item.username),
+              String(item.user_id),
               item.username ? "@" + item.username : "—",
               role,
               fmt.number(item.warnings_active || 0),

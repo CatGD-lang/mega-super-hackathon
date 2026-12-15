@@ -568,7 +568,7 @@
     setText(".avatar", initials(displayName));
     setText(".logout-text", "Выйти");
     Array.prototype.forEach.call(document.querySelectorAll(".topbar-user"), function (node) {
-      node.title = "Профиль · Telegram ID " + me.telegram_id;
+      node.title = displayName + " · Telegram ID " + me.telegram_id;
     });
     applyMessagesNav(me);
 
