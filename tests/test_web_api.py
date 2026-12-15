@@ -40,6 +40,7 @@ async def seeded(db, tmp_path):
     await repos.warnings.add(CHAT_ID, 555, reason="спам", now=base - 800)
     e_block = await repos.events.add(
         CHAT_ID,
+        user_id=555,
         verdict="block",
         score=88,
         findings=[
@@ -52,6 +53,7 @@ async def seeded(db, tmp_path):
     )
     e_review = await repos.events.add(
         CHAT_ID,
+        user_id=555,
         verdict="review",
         score=45,
         findings=[{"rule_id": "spam_ad", "category": "SPAM", "score": 45}],
@@ -122,6 +124,7 @@ def test_events_filter_and_pagination(client) -> None:
     blocked = client.get("/api/events", params={"verdict": "block"}).json()
     assert blocked["total"] == 1
     item = blocked["items"][0]
+    assert (item["user_id"], item["full_name"], item["username"]) == (555, "Иван", "ivan")
     assert item["rule_id"] == "recruit_phone"
     assert item["categories"] == ["RECRUITMENT", "SCAM"]
 
@@ -139,6 +142,7 @@ def test_quarantine_open_only(client) -> None:
     assert data["open"] == 1
     assert data["items"][0]["verdict"] == "review"
     assert data["items"][0]["rule_id"] == "spam_ad"
+    assert (data["items"][0]["user_id"], data["items"][0]["full_name"]) == (555, "Иван")
 
 
 def test_dashboard_aggregates(client) -> None:

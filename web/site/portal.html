@@ -70,6 +70,8 @@
     .perm-list { display: flex; flex-wrap: wrap; gap: 8px 14px; }
     .perm-item { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; }
     .member-row code { font-family: var(--mono); }
+    .member-identity { min-width: 0; overflow-wrap: anywhere; }
+    #account-name { overflow-wrap: anywhere; }
     .portal-foot { text-align: center; color: #6b7f95; font-size: 12px; padding: 0 20px 32px; }
     [hidden] { display: none !important; }
   </style>
@@ -151,7 +153,7 @@
         <div class="org-bar">
           <div>
             <h2>Организации</h2>
-            <p>Аккаунт: <code id="account-id">—</code> · email: <code id="account-email">—</code></p>
+            <p>Аккаунт: <span id="account-name">—</span> · ID <code id="account-id">—</code> · email: <code id="account-email">—</code></p>
             <p>Один владелец может держать до 10 организаций.</p>
           </div>
           <button class="btn btn-ghost btn-sm" type="button" id="logout">Выйти</button>

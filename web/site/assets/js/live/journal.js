@@ -134,7 +134,7 @@
       var chat = el("td");
       chat.appendChild(el("div", "cell-main", live.chatName(chats, item.chat_id)));
       chat.appendChild(
-        el("div", "cell-sub", item.user_id ? "user " + item.user_id : "отправитель неизвестен")
+        el("div", "cell-sub", live.personLabel(item.full_name, item.username, item.user_id))
       );
       tr.appendChild(chat);
 

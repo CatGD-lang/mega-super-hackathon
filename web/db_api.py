@@ -295,9 +295,10 @@ async def list_events(
     limit = _clamp(limit, 1, 500)
     cur = await conn.execute(
         f"""
-        SELECT e.*, t.text AS incident_text
+        SELECT e.*, t.text AS incident_text, u.full_name, u.username
         FROM events e
         LEFT JOIN incident_texts t ON t.event_id = e.id
+        LEFT JOIN seen_users u ON u.chat_id = e.chat_id AND u.user_id = e.user_id
         {clause}
         ORDER BY e.created_at DESC, e.id DESC
         LIMIT ? OFFSET ?
@@ -352,9 +353,10 @@ async def list_quarantine(
     limit = _clamp(limit, 1, 500)
     cur = await conn.execute(
         f"""
-        SELECT e.*, t.text AS incident_text
+        SELECT e.*, t.text AS incident_text, u.full_name, u.username
         FROM events e
         LEFT JOIN incident_texts t ON t.event_id = e.id
+        LEFT JOIN seen_users u ON u.chat_id = e.chat_id AND u.user_id = e.user_id
         WHERE {" AND ".join(where)}
         ORDER BY e.created_at DESC, e.id DESC
         LIMIT ? OFFSET ?

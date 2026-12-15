@@ -985,8 +985,18 @@ async def select_org(conn: aiosqlite.Connection, token: str, org_id: int, telegr
 
 async def members(conn: aiosqlite.Connection, org_id: int) -> list[dict[str, Any]]:
     async with conn.execute(
-        "SELECT telegram_id, role_key, created_at FROM portal_members "
-        "WHERE org_id = ? ORDER BY created_at, telegram_id",
+        """
+        SELECT m.telegram_id, m.role_key, m.created_at,
+               COALESCE(NULLIF(TRIM(COALESCE(p.first_name, '') || ' ' ||
+                                    COALESCE(p.last_name, '')), ''),
+                   (SELECT TRIM(u.full_name) FROM seen_users u
+                    JOIN chats c ON c.chat_id = u.chat_id AND c.org_id = m.org_id
+                    WHERE u.user_id = m.telegram_id AND TRIM(u.full_name) <> ''
+                    ORDER BY u.last_seen DESC, u.chat_id LIMIT 1)) AS display_name
+        FROM portal_members m
+        LEFT JOIN portal_profiles p ON p.telegram_id = m.telegram_id
+        WHERE m.org_id = ? ORDER BY m.created_at, m.telegram_id
+        """,
         (org_id,),
     ) as cur:
         return [dict(row) for row in await cur.fetchall()]

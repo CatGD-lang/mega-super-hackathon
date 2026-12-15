@@ -96,13 +96,17 @@ def message_feed_router(db_path: Path) -> APIRouter:
             if await cur.fetchone() is None:
                 raise HTTPException(404, "чат не найден", headers=_PRIVATE)
         async with conn.execute(
-            """SELECT edit_id, message_id, user_id, username, created_at, text, reply_to_message_id,
-                      reply_to_user_id, reply_to_username, message_url,
-                      media IS NOT NULL AS has_media
-               FROM message_feed_entries WHERE chat_id = ? AND org_id = ? AND created_at > ?
-                 AND (? IS NULL OR message_id < ?)
-                 AND (created_at, message_id, edit_id) < (?, ?, ?)
-               ORDER BY created_at DESC, message_id DESC, edit_id DESC LIMIT ?""",
+            """SELECT f.edit_id, f.message_id, f.user_id, f.username, f.created_at, f.text,
+                      f.reply_to_message_id, f.reply_to_user_id, f.reply_to_username, f.message_url,
+                      f.media IS NOT NULL AS has_media, u.full_name,
+                      r.full_name AS reply_to_full_name
+               FROM message_feed_entries f
+               LEFT JOIN seen_users u ON u.chat_id = f.chat_id AND u.user_id = f.user_id
+               LEFT JOIN seen_users r ON r.chat_id = f.chat_id AND r.user_id = f.reply_to_user_id
+               WHERE f.chat_id = ? AND f.org_id = ? AND f.created_at > ?
+                 AND (? IS NULL OR f.message_id < ?)
+                 AND (f.created_at, f.message_id, f.edit_id) < (?, ?, ?)
+               ORDER BY f.created_at DESC, f.message_id DESC, f.edit_id DESC LIMIT ?""",
             (
                 chat_id,
                 org_id,

@@ -419,3 +419,22 @@ async def test_me_display_name_comes_from_telegram_profile(client, db, seeded) -
     # Аккаунт без профиля: поля нет/None, фронт покажет нейтральную подпись.
     assert login(client, INVITEE).status_code == 200
     assert client.get("/api/auth/me").json()["display_name"] is None
+
+
+async def test_member_names_do_not_fall_back_to_foreign_chats(client, db, seeded) -> None:
+    await portal.redeem_code(db, seeded["invite"], INVITEE)
+    await portal.touch_profile(db, OWNER, first_name="Ирина", last_name="Соколова")
+    await portal.link_chat(db, FOREIGN_CHAT, STRANGER)
+    seen = Repositories.from_connection(db).seen_users
+    await seen.touch(FOREIGN_CHAT, INVITEE, full_name="Чужое имя", now=200)
+    path = f"/api/orgs/{seeded['org_id']}/members"
+    assert login(client, OWNER).status_code == 200
+
+    def members():
+        items = client.get(path).raise_for_status().json()["items"]
+        return {item["telegram_id"]: item for item in items}
+
+    assert members()[OWNER]["display_name"] == "Ирина Соколова"
+    assert members()[INVITEE]["display_name"] is None
+    await seen.touch(ORG_CHAT, INVITEE, full_name="Участник", now=100)
+    assert members()[INVITEE]["display_name"] == "Участник"

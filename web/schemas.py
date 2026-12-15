@@ -102,6 +102,8 @@ class EventOut(BaseModel):
     chat_id: int
     message_id: int | None = None
     user_id: int | None = None
+    full_name: str | None = None
+    username: str | None = None
     verdict: str
     score: int = 0
     findings: list[dict[str, Any]] = []

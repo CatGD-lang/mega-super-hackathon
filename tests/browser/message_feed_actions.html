@@ -56,8 +56,10 @@
           user_id: '5', username: 'ivan', created_at: now - 10, text: 'новая версия',
           reply_to_message_id: 11, reply_to_username: 'petr' }] : []),
         { chat_id: '@one', message_id: 30, user_id: '5', username: 'ivan', created_at: now - 30,
+          full_name: 'Иван ' + markup,
           text: 'привет ' + markup + ' https://example.com/a) и https://example.com/wiki/Foo_(bar).',
           reply_to_message_id: 11, reply_to_user_id: '9', reply_to_username: 'petr',
+          reply_to_full_name: 'Пётр',
           media_url: 'https://evil.example/x.png', message_url: 'https://t.me/c/1/30' },
         { chat_id: '@one', message_id: 20, user_id: '7', username: null, created_at: now - 40,
           text: 'javascript:alert(1) не ссылка', reply_to_message_id: null, reply_to_user_id: null,
@@ -329,13 +331,20 @@
       'trailing punctuation stays text, balanced paren kept');
     check(links[0].target === '_blank' && links[0].rel === 'noopener noreferrer nofollow',
       'links open safely');
-    check(first.querySelector('.feed-reply').textContent === 'ответ на @petr (#11)',
-      'reply author from reply_to_username');
+    check(first.querySelector('.feed-author').textContent === 'Иван ' + markup &&
+      !first.querySelector('.feed-author img'), 'Telegram name is rendered as text');
+    check([...first.querySelectorAll('.feed-id')].some(node => node.textContent === 'ID 5'),
+      'ID remains visible with the name');
+    check(first.querySelector('.feed-reply').textContent === 'ответ на Пётр · @petr · ID 9 (#11)',
+      'reply retains Telegram name, username and ID');
     check(/внешней ссылке/.test(first.querySelector('.feed-media-note').textContent) &&
       !first.querySelector('.feed-media'), 'external media is not loaded');
     check(first.querySelector('.feed-foot a').rel === 'noopener noreferrer', 'message_url link is safe');
 
-    const second = list()[1];
+     const second = list()[1];
+    check(second.querySelector('.feed-author').textContent === 'Имя неизвестно' &&
+      [...second.querySelectorAll('.feed-id')].some(node => node.textContent === 'ID 7'),
+      'unknown name does not hide the ID');
     check(!second.querySelector('.feed-text a'), 'javascript: url stays text');
     check(second.querySelector('a.feed-link').getAttribute('href') ===
       '/api/message-feed/chats/%40one/messages/20/media', 'media goes through same-origin API');
