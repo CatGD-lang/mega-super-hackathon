@@ -37,7 +37,7 @@ from app.db.contract.errors import Unavailable
 from app.services import portal
 from web.actions_api import QUEUE_STATE
 from web.deps import get_bundle
-from web.graph_view import graph_view
+from web.moderation_view import events_view, graph_view, rules_view
 from web.security import CSRF_COOKIE, clear_session_cookie, csrf_issue, set_session_cookie
 
 # Имя cookie сессии — совпадает с ``web.app.SESSION_COOKIE``/``web.security``.
@@ -510,7 +510,7 @@ def bundle_router(*, secure: bool | None = None) -> APIRouter:
                 org_id=org_id,
             )
         )
-        return _page(payload)
+        return events_view(_page(payload))
 
     @router.get("/api/quarantine")
     async def quarantine(
@@ -524,7 +524,7 @@ def bundle_router(*, secure: bool | None = None) -> APIRouter:
         payload = await _adapted(
             bundle.analytics.list_quarantine(limit=limit, cursor=cursor, org_id=org_id)
         )
-        return _page(payload, count_key="open")
+        return events_view(_page(payload, count_key="open"))
 
     @router.get("/api/dashboard")
     async def dashboard(
@@ -546,7 +546,8 @@ def bundle_router(*, secure: bool | None = None) -> APIRouter:
     ) -> dict[str, Any]:
         """Фильтры чата и топ сработавших правил (с метаданными каталога)."""
         org_id, _scoped = await _read_scope(bundle, request, READ_PERMISSIONS["rules"])
-        return await _adapted(bundle.analytics.list_rules(chat_id=chat_id, org_id=org_id))
+        data = await _adapted(bundle.analytics.list_rules(chat_id=chat_id, org_id=org_id))
+        return rules_view(data)
 
     @router.get("/api/graph")
     async def graph(

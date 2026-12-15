@@ -304,6 +304,33 @@ async def test_quarantine_parity(owner_pair) -> None:
     assert len(data["items"]) == 1
 
 
+async def test_moderation_labels_preserve_codes(env, owner_pair) -> None:
+    store = env["bundle"].store
+    await store.events.add(
+        ORG_CHAT, verdict="review", score=40, rule_id="link_deny",
+        findings=[{"rule_id": "link_deny", "category": "SUSPICIOUS"}],
+        action="delete+notify_admins",
+    )
+    await store.events.add(
+        ORG_CHAT, verdict="block", score=0, rule_id="manual_mute", action="manual:mute",
+    )
+    journal = await assert_parity(*owner_pair, "/api/events", rule_id="manual_mute")
+    assert journal["total"] == 1
+    item = journal["items"][0]
+    assert item["action"] == "manual:mute"
+    assert item["action_label"] == "Решение модератора: запрет писать в чат"
+    assert item["rule_title"] == "Решение модератора"
+
+    quarantine = await assert_parity(*owner_pair, "/api/quarantine")
+    item = next(row for row in quarantine["items"] if row["rule_id"] == "link_deny")
+    assert item["action"] == "delete+notify_admins"
+    assert item["action_label"] == "Удаление сообщения, Уведомление администраторов"
+    assert item["rule_title"] == "Ссылка из чёрного списка"
+
+    rules = await assert_parity(*owner_pair, "/api/rules", chat_id=ORG_CHAT)
+    assert any(rule["title"] == item["rule_title"] for rule in rules["top_rules"])
+
+
 async def test_dashboard_parity(owner_pair) -> None:
     """KPI/график/вердикты/категории: только активная организация."""
     data = await assert_parity(*owner_pair, "/api/dashboard")
@@ -355,7 +382,8 @@ async def test_graph_rule_titles_preserve_ids_and_fall_back(env, owner_pair) -> 
     rules = {node["id"]: node for node in data["nodes"] if node["type"] == "rule"}
     assert rules["rule:recr_invite_link"]["label"] == "recr_invite_link"
     assert rules["rule:recr_invite_link"]["title"] == "Инвайт-ссылка Telegram"
-    assert rules["rule:old_rule"]["title"] == "old_rule"
+    assert rules["rule:old_rule"]["label"] == "old_rule"
+    assert rules["rule:old_rule"]["title"] == "Правило без описания"
 
 
 async def test_users_parity(owner_pair) -> None:

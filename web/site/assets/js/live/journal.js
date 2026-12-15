@@ -158,9 +158,10 @@
       tr.appendChild(risk);
 
       var action = el("td");
-      action.appendChild(el("span", "cell-sub", item.action || "—"));
-      if (item.rule_id) {
-        action.appendChild(el("div", "cell-sub", "rule: " + item.rule_id));
+      var actionLabel = item.action_label || "—";
+      action.appendChild(el("span", "cell-sub", actionLabel));
+      if (item.rule_title && !actionLabel.startsWith(item.rule_title)) {
+        action.appendChild(el("div", "cell-sub", item.rule_title));
       }
       tr.appendChild(action);
 

@@ -161,8 +161,8 @@
     var canDelete = scope && positiveInt(item.id) && positiveInt(item.created_at) &&
       positiveInt(item.message_id) && !deleted && !isSensitive(item);
     if (!canDelete) tags.appendChild(ui.badge("Ожидает решения", "slate"));
-    if (item.rule_id) {
-      tags.appendChild(el("span", "ticket-ai", "rule: " + item.rule_id));
+    if (item.rule_title) {
+      tags.appendChild(el("span", "ticket-ai", item.rule_title));
     }
     if (positiveInt(item.message_id)) tags.appendChild(ui.badge("Сообщение №" + item.message_id, "slate"));
     if (deleted) tags.appendChild(ui.badge("Бот удалил сообщение", "green"));

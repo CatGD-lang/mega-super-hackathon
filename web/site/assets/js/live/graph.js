@@ -24,7 +24,10 @@
     return node;
   }
 
-  function title(node) { return node.title || node.label; }
+  function title(node) {
+    return node.type === "category" ? live.categoryLabel(node.id.slice(4)) :
+      node.title || "Правило без описания";
+  }
 
   function diagram(edges, nodes, choose) {
     var view = el("div", "relation-diagram");
@@ -150,7 +153,6 @@
       var names = el("div");
       names.appendChild(el("span", "relation-eyebrow", "Выбранная связь"));
       names.appendChild(el("h3", "", title(rule) + " → " + title(category)));
-      if (rule.title && rule.title !== rule.label) names.appendChild(el("code", "", rule.label));
       var count = el("div", "relation-detail-count");
       count.appendChild(el("strong", "", fmt.number(edge.weight)));
       count.appendChild(el("span", "", "из " + fmt.number(hits) + " срабатываний"));
