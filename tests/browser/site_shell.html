@@ -270,6 +270,8 @@
       const scripts = new DOMParser().parseFromString(html, 'text/html').querySelectorAll('script[src]');
       // Resolve auth only after the actual page scripts register their renderer.
       let authenticate;
+      // srcdoc has no stream URL of its own; this fixture checks the HTTP snapshot.
+      win.EventSource = undefined;
       win.fetch = url => {
         const path = new URL(url, location.href).pathname;
         if (path.endsWith('/auth/me')) return new Promise(resolve => { authenticate = resolve; });
@@ -472,6 +474,10 @@
       if (!applied) {
         fail(name, 'оболочка не применилась: /api/auth/me не заполнил сайдбар');
         return null;
+      }
+      const avatar = doc.querySelector('.topbar-user .avatar');
+      if (!avatar || cleanText(avatar) !== 'ИС' || avatar.querySelector('img')) {
+        fail(name, 'без фотографии в шапке должны оставаться инициалы');
       }
       const tenant = doc.querySelector('.sidebar-tenant');
       if (!tenant) {

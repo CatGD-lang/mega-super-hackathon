@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.db.repositories import Repositories  # noqa: E402
 from app.services import portal  # noqa: E402
+from app.services.profile_avatar import MAX_AGE_SECONDS  # noqa: E402
 from web.app import SESSION_COOKIE, create_app  # noqa: E402
 
 OWNER = 101
@@ -419,6 +420,39 @@ async def test_me_display_name_comes_from_telegram_profile(client, db, seeded) -
     # Аккаунт без профиля: поля нет/None, фронт покажет нейтральную подпись.
     assert login(client, INVITEE).status_code == 200
     assert client.get("/api/auth/me").json()["display_name"] is None
+
+
+async def test_avatar_is_fresh_and_only_served_for_current_session(client, db, seeded):
+    path = "/api/auth/avatar"
+    photo = b"\xff\xd8\xffjpeg\xff\xd9"
+    await db.execute(
+        "INSERT INTO portal_avatars(telegram_id, photo, checked_at) VALUES (?, ?, ?)",
+        (OWNER, photo, int(time.time())),
+    )
+    await db.commit()
+
+    assert client.get(path).status_code == 401
+    assert login(client, INVITEE).raise_for_status().json()["avatar_url"] is None
+    assert client.get(path, params={"telegram_id": OWNER}).status_code == 204
+
+    assert login(client, OWNER).raise_for_status().json()["avatar_url"] == path
+    assert client.get("/api/auth/me").raise_for_status().json()["avatar_url"] == path
+    response = client.get(path).raise_for_status()
+    assert response.content == photo
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["cache-control"] == "private, no-store"
+
+    await db.execute("UPDATE portal_avatars SET checked_at = checked_at - ?", (MAX_AGE_SECONDS,))
+    await db.commit()
+    assert client.get("/api/auth/me").raise_for_status().json()["avatar_url"] is None
+    assert client.get(path).status_code == 204
+
+
+async def test_avatar_optional_during_sqlite_upgrade(client, db, seeded):
+    await db.execute("DROP TABLE portal_avatars")
+    await db.commit()
+    assert login(client, OWNER).raise_for_status().json()["avatar_url"] is None
+    assert client.get("/api/auth/avatar").status_code == 204
 
 
 async def test_member_names_do_not_fall_back_to_foreign_chats(client, db, seeded) -> None:

@@ -33,6 +33,8 @@ from app.services.feed_delivery import FeedPublisher
 from app.services.feed_policy import PURGE_INTERVAL_SECONDS
 from app.services.lockdown import LockdownService
 from app.services.moderation import ModerationService
+from app.services.profile_avatar import POLL_SECONDS as AVATAR_POLL_SECONDS
+from app.services.profile_avatar import refresh_avatars
 from app.services.telegram_executor import TelegramActionExecutor
 from app.utils.settings import Settings
 
@@ -59,8 +61,10 @@ class App:
     feed: FeedCaptureService | None = None
     # Потребитель очереди ручных действий ленты; ``None`` в точечных сборках.
     feed_actions: FeedActionConsumer | None = None
+    sync_avatars: bool = False
     _maintenance: asyncio.Task[None] | None = None
     _feed_actions_task: asyncio.Task[None] | None = None
+    _avatar_task: asyncio.Task[None] | None = None
 
     def start_maintenance(self) -> None:
         """Фоновые задачи: снятие истёкших блокировок без участия админа.
@@ -73,6 +77,21 @@ class App:
             self._maintenance = asyncio.create_task(self._expire_loop())
         if self.feed_actions is not None and self._feed_actions_task is None:
             self._feed_actions_task = asyncio.create_task(self._feed_actions_loop())
+        if self.sync_avatars and self._avatar_task is None:
+            self._avatar_task = asyncio.create_task(self._avatar_loop())
+
+    async def _avatar_loop(self) -> None:
+        while True:
+            try:
+                # Отдельное соединение: кеш не коммитит работу модерации.
+                conn = await connect(self.settings.database_path)
+                try:
+                    await refresh_avatars(self.bot, conn)
+                finally:
+                    await conn.close()
+            except Exception:
+                logger.exception("не удалось обновить кеш аватаров портала")
+            await asyncio.sleep(AVATAR_POLL_SECONDS)
 
     async def _feed_actions_loop(self) -> None:
         """Единственный потребитель очереди: отдельное соединение и свои паузы."""
@@ -118,6 +137,13 @@ class App:
                 logger.exception("не удалось проверить истёкшие режимы чатов")
 
     async def close(self) -> None:
+        if self._avatar_task is not None:
+            self._avatar_task.cancel()
+            try:
+                await self._avatar_task
+            except asyncio.CancelledError:
+                pass
+            self._avatar_task = None
         if self._feed_actions_task is not None:
             self._feed_actions_task.cancel()
             try:
@@ -287,4 +313,5 @@ async def build_app(settings: Settings) -> App:
         router=router,
         feed=feed,
         feed_actions=feed_actions,
+        sync_avatars=True,
     )
