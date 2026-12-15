@@ -105,33 +105,43 @@ def message_feed_router(db_path: Path) -> APIRouter:
         lower = max(int(time.time()) - RETENTION_SECONDS + 1, bucket_start or 0)
         upper = bucket_end if bucket_end is not None else _MAX_ID
         interval = (chat_id, org_id, lower, upper)
+        # Match the dashboard's moderation-event window, not the feed TTL window.
+        # EXISTS keeps a feed entry unique even if the message was checked twice.
+        checked = ""
+        checked_params = ()
+        if bucket_start is not None:
+            checked = """AND EXISTS (
+                SELECT 1 FROM events e
+                WHERE e.chat_id = f.chat_id AND e.message_id = f.message_id
+                  AND e.created_at >= ? AND e.created_at < ?
+                  AND e.verdict IN ('allow', 'review', 'block')
+            )"""
+            checked_params = (bucket_start, bucket_end)
         total = None
         if bucket_start is not None and before is None and before_at is None:
             async with conn.execute(
-                """SELECT sum(n) FROM (
-                     SELECT count(*) AS n FROM message_feed
-                     WHERE chat_id = ? AND org_id = ? AND created_at >= ? AND created_at < ?
-                     UNION ALL
-                     SELECT count(*) FROM message_feed_edits
-                     WHERE chat_id = ? AND org_id = ? AND created_at >= ? AND created_at < ?
-                   )""",
-                (*interval, *interval),
+                f"""SELECT count(*) FROM message_feed_list f
+                    WHERE f.chat_id = ? AND f.org_id = ? AND f.created_at >= ? AND f.created_at < ?
+                    {checked}""",
+                (*interval, *checked_params),
             ) as cur:
                 total = (await cur.fetchone())[0]
         async with conn.execute(
-            """SELECT f.edit_id, f.message_id, f.user_id, f.username, f.created_at, f.text,
+            f"""SELECT f.edit_id, f.message_id, f.user_id, f.username, f.created_at, f.text,
                       f.reply_to_message_id, f.reply_to_user_id, f.reply_to_username, f.message_url,
                       f.has_media, u.full_name,
                       r.full_name AS reply_to_full_name
                FROM message_feed_list f
                LEFT JOIN seen_users u ON u.chat_id = f.chat_id AND u.user_id = f.user_id
                LEFT JOIN seen_users r ON r.chat_id = f.chat_id AND r.user_id = f.reply_to_user_id
-               WHERE f.chat_id = ? AND f.org_id = ? AND f.created_at >= ? AND f.created_at < ?
+                WHERE f.chat_id = ? AND f.org_id = ? AND f.created_at >= ? AND f.created_at < ?
+                  {checked}
                  AND (? IS NULL OR f.message_id < ?)
                  AND (f.created_at, f.message_id, f.edit_id) < (?, ?, ?)
                ORDER BY f.created_at DESC, f.message_id DESC, f.edit_id DESC LIMIT ?""",
             (
                 *interval,
+                *checked_params,
                 before if before_at is None else None,
                 before,
                 before_at if before_at is not None else _MAX_ID,

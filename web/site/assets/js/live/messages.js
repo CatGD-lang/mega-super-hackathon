@@ -945,7 +945,7 @@
           pruneExpired();
           if (!deeper) nextBefore = nextCursor(data);
           if (!renderedCount) {
-            clearFeed("Сообщений нет", bucket ? "Нет сохранённых сообщений за этот период."
+            clearFeed("Сообщений нет", bucket ? "Нет сохранённых проверенных сообщений за этот период."
               : "Бот ещё не видел сообщений в этом чате.");
           }
           lastLoadedAt = Math.floor(Date.now() / 1000);
