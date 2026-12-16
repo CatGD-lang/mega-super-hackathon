@@ -118,10 +118,10 @@ class RatingService:
 
 def render(target: Target, rating: Rating) -> str:
     return (
-        f"Рейтинг нарушений: {target.mention}\n"
+        f"📊 <b>Рейтинг нарушений:</b> {target.mention}\n\n"
         f"В этом чате: <b>{rating.local:g}/100</b>\n"
-        f"Общий: <b>{rating.overall:g}/100</b>\n"
-        "Чем выше балл, тем больше вес зафиксированных наказаний."
+        f"Общий: <b>{rating.overall:g}/100</b>\n\n"
+        "Чем выше балл, тем больше вес выданных наказаний."
     )
 
 

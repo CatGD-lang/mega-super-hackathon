@@ -15,7 +15,10 @@ from app.filters.roles import ensure_allowed
 from app.services.manual import ManualError, TargetRef, message_args, resolve_target
 from app.services.rating import RatingService, render
 
-USAGE = "Использование: /rating @username или /rating ID. Можно ответить на сообщение участника."
+USAGE = (
+    "💬 Укажите участника: <code>/rating @username</code> или <code>/rating ID</code>.\n"
+    "Можно отправить команду ответом на сообщение участника."
+)
 GROUP_TYPES = {"group", "supergroup"}
 
 
@@ -33,7 +36,7 @@ async def cmd_rating(
     if message.chat.type not in GROUP_TYPES:
         return
     if db is None:
-        await message.answer("Рейтинг недоступен.")
+        await message.answer("⚠️ Рейтинг недоступен.")
         return
     service = RatingService(db)
     chat_id = message.chat.id
@@ -71,7 +74,7 @@ async def cmd_rating_settings(
     if message.chat.type not in GROUP_TYPES:
         return
     if db is None:
-        await message.answer("Рейтинг недоступен.")
+        await message.answer("⚠️ Рейтинг недоступен.")
         return
     service = RatingService(db)
     chat_id = message.chat.id
@@ -83,11 +86,11 @@ async def cmd_rating_settings(
         case ["join", "on" | "off" as state]:
             await service.configure(chat_id, "join", state == "on")
         case _:
-            await message.answer("Использование: /ratingsettings lookup|join on|off")
+            await message.answer("💬 Формат: <code>/ratingsettings lookup|join on|off</code>")
             return
     settings = await service.settings(chat_id)
     await message.answer(
-        "Настройки рейтинга в этом чате:\n"
-        f"• Просмотр по команде (lookup): {'вкл' if settings.lookup else 'выкл'}\n"
-        f"• Показ при первом вступлении (join): {'вкл' if settings.join else 'выкл'}"
+        "<b>Настройки рейтинга чата</b>\n\n"
+        f"▫️ Просмотр по команде (lookup): {'вкл' if settings.lookup else 'выкл'}\n"
+        f"▫️ Показ при первом вступлении (join): {'вкл' if settings.join else 'выкл'}"
     )

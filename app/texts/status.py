@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-STATUS_CARD = """<b>Статус участника</b> {who} (id <code>{user_id}</code>)
+STATUS_CARD = """👤 <b>Статус участника:</b> {who}
+ID: <code>{user_id}</code>
+
 В чате с: {joined}
 Активных предупреждений: {warns}
 Действующие наказания: {punishments}"""
