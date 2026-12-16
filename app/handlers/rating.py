@@ -28,7 +28,7 @@ async def cmd_rating(
     db: aiosqlite.Connection | None = None,
     access: Access | None = None,
 ) -> None:
-    if not await ensure_allowed(message, bot, get_spec("rating"), access, repos.staff):
+    if not await ensure_allowed(message, bot, get_spec("rating"), access, db):
         return
     if message.chat.type not in GROUP_TYPES:
         return
@@ -66,7 +66,7 @@ async def cmd_rating_settings(
     db: aiosqlite.Connection | None = None,
     access: Access | None = None,
 ) -> None:
-    if not await ensure_allowed(message, bot, get_spec("ratingsettings"), access, repos.staff):
+    if not await ensure_allowed(message, bot, get_spec("ratingsettings"), access, db):
         return
     if message.chat.type not in GROUP_TYPES:
         return
