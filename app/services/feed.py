@@ -195,35 +195,35 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 # уже записано.
 INSERT_METADATA_SQL = """
 INSERT OR IGNORE INTO message_feed(
-    chat_id, message_id, org_id, chat_title, user_id, username,
+    platform, chat_id, message_id, org_id, chat_title, user_id, username,
     created_at, text, reply_to_message_id, reply_to_user_id, reply_to_username,
     message_url, media, media_type, is_content_label, via_bot_username
 )
-SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
+SELECT c.platform, ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
   FROM chats c
   JOIN portal_orgs o ON o.id = c.org_id
- WHERE c.chat_id = ?
+ WHERE c.platform = 'telegram' AND c.chat_id = ?
 RETURNING org_id
 """
 
 INSERT_EDIT_SQL = """
 INSERT OR IGNORE INTO message_feed_edits(
-    chat_id, message_id, org_id, chat_title, user_id, username,
+    platform, chat_id, message_id, org_id, chat_title, user_id, username,
     created_at, text, reply_to_message_id, reply_to_user_id, reply_to_username,
     message_url, media, media_type, is_content_label, via_bot_username, revision_key
 )
-SELECT ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?
+SELECT c.platform, ?, ?, c.org_id, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?
   FROM chats c
   JOIN portal_orgs o ON o.id = c.org_id
- WHERE c.chat_id = ? AND c.enabled = 1
+ WHERE c.platform = 'telegram' AND c.chat_id = ? AND c.enabled = 1
 RETURNING org_id, id
 """
 
 # Отметка «в этом чате бывают группы» без истории сообщений. Нужна и пустым
 # группам: доказательство типа чата не зависит от того, создана ли организация.
 MARK_GROUP_SQL = """
-INSERT OR IGNORE INTO message_feed_groups(chat_id)
-SELECT chat_id FROM chats WHERE chat_id = ?
+INSERT OR IGNORE INTO message_feed_groups(platform, chat_id)
+SELECT platform, chat_id FROM chats WHERE platform = 'telegram' AND chat_id = ?
 """
 
 # Вложение медиа: только та же организация, что зафиксирована при вставке, и
@@ -231,22 +231,22 @@ SELECT chat_id FROM chats WHERE chat_id = ?
 ATTACH_MEDIA_SQL = """
 UPDATE message_feed
    SET media = ?, media_type = ?, media_extension = ?
- WHERE chat_id = ? AND message_id = ? AND org_id = ?
+ WHERE platform = 'telegram' AND chat_id = ? AND message_id = ? AND org_id = ?
    AND EXISTS (
         SELECT 1
           FROM chats c
           JOIN portal_orgs o ON o.id = c.org_id
-         WHERE c.chat_id = ? AND c.org_id = ?
+         WHERE c.platform = 'telegram' AND c.chat_id = ? AND c.org_id = ?
        )
 """
 
 ATTACH_EDIT_MEDIA_SQL = """
 UPDATE message_feed_edits
    SET media = ?, media_type = ?, media_extension = ?
- WHERE chat_id = ? AND message_id = ? AND org_id = ? AND id = ?
+  WHERE platform = 'telegram' AND chat_id = ? AND message_id = ? AND org_id = ? AND id = ?
    AND EXISTS (
         SELECT 1 FROM chats c JOIN portal_orgs o ON o.id = c.org_id
-         WHERE c.chat_id = ? AND c.org_id = ? AND c.enabled = 1
+         WHERE c.platform = 'telegram' AND c.chat_id = ? AND c.org_id = ? AND c.enabled = 1
        )
 """
 
@@ -689,7 +689,8 @@ class FeedStore:
         cursor = await self.conn.execute(MARK_GROUP_SQL, (int(chat_id),))
         await cursor.close()
         async with self.conn.execute(
-            "SELECT 1 FROM message_feed_groups WHERE chat_id = ?", (int(chat_id),)
+            "SELECT 1 FROM message_feed_groups WHERE platform = 'telegram' AND chat_id = ?",
+            (int(chat_id),),
         ) as reader:
             row = await reader.fetchone()
         await self.conn.commit()

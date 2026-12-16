@@ -195,7 +195,7 @@ def create_moderation_service(
     """
     return ModerationService(
         create_manager(load_ruleset(), llm_router=llm_router),
-        Repositories.from_connection(conn),
+        Repositories.from_connection(conn, platform="telegram"),
         executor=executor,
         notify_cooldown=Cooldown(interval=NOTIFY_COOLDOWN_SECONDS),
     )
@@ -289,7 +289,9 @@ async def build_app(settings: Settings) -> App:
         await conn.close()
         raise
     executor = TelegramActionExecutor(
-        bot, notice_ttl=settings.notice_ttl, store=PendingDeleteRepository(conn)
+        bot,
+        notice_ttl=settings.notice_ttl,
+        store=PendingDeleteRepository(conn, platform="telegram"),
     )
     # Добираем удаления, оставшиеся с прошлого запуска.
     await executor.start()

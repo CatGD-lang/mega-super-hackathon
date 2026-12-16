@@ -60,7 +60,7 @@ async def run(check: bool) -> int:
         try:
             problems = await check_startup_rights(
                 app.bot,
-                Repositories.from_connection(app.conn),
+                Repositories.from_connection(app.conn, platform="telegram"),
             )
             logger.info("проверка прав бота: проблемных чатов %d", len(problems))
         except Exception:

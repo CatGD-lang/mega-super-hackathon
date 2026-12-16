@@ -160,7 +160,7 @@ class SqliteLockdownStore:
     async def get(self, chat_id: int, kind: str) -> Lockdown | None:
         async with self.conn.execute(
             "SELECT chat_id, kind, until, permissions_json, kicked, created_by, created_at "
-            "FROM lockdowns WHERE chat_id = ? AND kind = ?",
+            "FROM lockdowns WHERE platform = 'telegram' AND chat_id = ? AND kind = ?",
             (chat_id, kind),
         ) as cur:
             row = await cur.fetchone()
@@ -179,10 +179,10 @@ class SqliteLockdownStore:
         """Включить режим; повторное включение меняет только срок."""
         await self.conn.execute(
             """
-            INSERT INTO lockdowns(chat_id, kind, until, permissions_json, kicked,
+            INSERT INTO lockdowns(platform, chat_id, kind, until, permissions_json, kicked,
                                   created_by, created_at)
-            VALUES (?, ?, ?, ?, 0, ?, ?)
-            ON CONFLICT(chat_id, kind) DO UPDATE SET until = excluded.until
+            VALUES ('telegram', ?, ?, ?, ?, 0, ?, ?)
+            ON CONFLICT(platform, chat_id, kind) DO UPDATE SET until = excluded.until
             """,
             (chat_id, kind, until, permissions_json, created_by, now),
         )
@@ -190,7 +190,8 @@ class SqliteLockdownStore:
 
     async def remove(self, chat_id: int, kind: str) -> bool:
         async with self.conn.execute(
-            "DELETE FROM lockdowns WHERE chat_id = ? AND kind = ?", (chat_id, kind)
+            "DELETE FROM lockdowns WHERE platform = 'telegram' AND chat_id = ? AND kind = ?",
+            (chat_id, kind),
         ) as cur:
             removed = cur.rowcount > 0
         await self.conn.commit()
@@ -198,7 +199,8 @@ class SqliteLockdownStore:
 
     async def extend(self, chat_id: int, kind: str, until: int) -> bool:
         async with self.conn.execute(
-            "UPDATE lockdowns SET until = ? WHERE chat_id = ? AND kind = ?",
+            "UPDATE lockdowns SET until = ? "
+            "WHERE platform = 'telegram' AND chat_id = ? AND kind = ?",
             (until, chat_id, kind),
         ) as cur:
             updated = cur.rowcount > 0
@@ -207,7 +209,7 @@ class SqliteLockdownStore:
 
     async def remove_due(self, state: Lockdown, now: int) -> Lockdown | None:
         async with self.conn.execute(
-            "DELETE FROM lockdowns WHERE chat_id = ? AND kind = ? "
+            "DELETE FROM lockdowns WHERE platform = 'telegram' AND chat_id = ? AND kind = ? "
             "AND created_at = ? AND until = ? AND until <= ? "
             "RETURNING chat_id, kind, until, permissions_json, kicked, created_by, created_at",
             (state.chat_id, state.kind, state.created_at, state.until, now),
@@ -218,7 +220,8 @@ class SqliteLockdownStore:
 
     async def add_kicked(self, chat_id: int) -> int:
         await self.conn.execute(
-            "UPDATE lockdowns SET kicked = kicked + 1 WHERE chat_id = ? AND kind = ?",
+            "UPDATE lockdowns SET kicked = kicked + 1 "
+            "WHERE platform = 'telegram' AND chat_id = ? AND kind = ?",
             (chat_id, RAID),
         )
         await self.conn.commit()
@@ -228,7 +231,7 @@ class SqliteLockdownStore:
     async def due(self, now: int) -> list[Lockdown]:
         async with self.conn.execute(
             "SELECT chat_id, kind, until, permissions_json, kicked, created_by, created_at "
-            "FROM lockdowns WHERE until IS NOT NULL AND until <= ?",
+            "FROM lockdowns WHERE platform = 'telegram' AND until IS NOT NULL AND until <= ?",
             (now,),
         ) as cur:
             rows = await cur.fetchall()

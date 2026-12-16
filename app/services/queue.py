@@ -95,7 +95,7 @@ class IncidentTextStore:
         """Удалить тексты старше срока хранения; сколько удалено."""
         border = self._now(now) - await self.retention()
         async with self.conn.execute(
-            "DELETE FROM incident_texts WHERE created_at < ?", (border,)
+            "DELETE FROM incident_texts WHERE platform = 'telegram' AND created_at < ?", (border,)
         ) as cur:
             deleted = cur.rowcount
         await self.conn.commit()
@@ -110,9 +110,9 @@ class IncidentTextStore:
         await self.purge(now=timestamp)
         await self.conn.execute(
             """
-            INSERT INTO incident_texts(event_id, chat_id, text, created_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(event_id) DO UPDATE SET
+            INSERT INTO incident_texts(platform, event_id, chat_id, text, created_at)
+            VALUES ('telegram', ?, ?, ?, ?)
+            ON CONFLICT(platform, event_id) DO UPDATE SET
                 text = excluded.text, created_at = excluded.created_at
             """,
             (event_id, chat_id, body[:TEXT_LIMIT], timestamp),
@@ -124,7 +124,8 @@ class IncidentTextStore:
         """Текст события, если ещё хранится (просроченные сначала удаляются)."""
         await self.purge(now=now)
         async with self.conn.execute(
-            "SELECT text FROM incident_texts WHERE event_id = ?", (event_id,)
+            "SELECT text FROM incident_texts WHERE platform = 'telegram' AND event_id = ?",
+            (event_id,),
         ) as cur:
             row = await cur.fetchone()
         return str(row[0]) if row else None
@@ -206,7 +207,14 @@ class SqliteQueueStore:
     """
 
     #: Условие открытых случаев ровно как в SQLite-эталоне.
-    OPEN_CASES_WHERE = "chat_id = ? AND verdict = 'review' AND action NOT LIKE 'manual:%'"
+    OPEN_CASES_WHERE = (
+        "platform = 'telegram' AND chat_id = ? "
+        "AND verdict = 'review' AND action NOT LIKE 'manual:%'"
+    )
+    EVENT_COLUMNS = (
+        "id, chat_id, message_id, user_id, verdict, score, findings_json, action, rule_id, "
+        "created_at, auto_delete_confirmed_at, bot_id"
+    )
 
     def __init__(
         self,
@@ -229,7 +237,8 @@ class SqliteQueueStore:
 
     async def open_cases(self, chat_id: int, *, limit: int, offset: int) -> list[Event]:
         async with self.conn.execute(
-            f"SELECT * FROM events WHERE {self.OPEN_CASES_WHERE} ORDER BY id DESC LIMIT ? OFFSET ?",
+            f"SELECT {self.EVENT_COLUMNS} FROM events WHERE {self.OPEN_CASES_WHERE} "
+            "ORDER BY id DESC LIMIT ? OFFSET ?",
             (chat_id, limit, offset),
         ) as cur:
             rows = await cur.fetchall()
@@ -242,7 +251,9 @@ class SqliteQueueStore:
         return event
 
     async def get_review_chat(self, event_id: int) -> int | None:
-        async with self.conn.execute("SELECT chat_id FROM events WHERE id = ?", (event_id,)) as cur:
+        async with self.conn.execute(
+            "SELECT chat_id FROM events WHERE platform = 'telegram' AND id = ?", (event_id,)
+        ) as cur:
             row = await cur.fetchone()
         return int(row[0]) if row is not None else None
 
@@ -254,8 +265,8 @@ class SqliteQueueStore:
         async with self.conn.execute(
             """
             SELECT 1 FROM incident_texts t
-            JOIN events e ON e.id = t.event_id AND e.chat_id = t.chat_id
-            WHERE t.event_id = ? AND t.chat_id = ?
+            JOIN events e ON e.platform = t.platform AND e.id = t.event_id AND e.chat_id = t.chat_id
+            WHERE t.platform = 'telegram' AND t.event_id = ? AND t.chat_id = ?
             """,
             (event_id, chat_id),
         ) as cur:
@@ -274,7 +285,9 @@ class SqliteQueueStore:
     async def list_warnings(self, chat_id: int, user_id: int, *, limit: int) -> list[Warning]:
         async with self.conn.execute(
             """
-            SELECT * FROM warnings WHERE chat_id = ? AND user_id = ?
+            SELECT id, chat_id, user_id, moderator_id, rule_id, reason,
+                   created_at, expires_at, revoked_at
+            FROM warnings WHERE platform = 'telegram' AND chat_id = ? AND user_id = ?
             ORDER BY created_at DESC, id DESC LIMIT ?
             """,
             (chat_id, user_id, limit),
@@ -284,8 +297,9 @@ class SqliteQueueStore:
 
     async def export_events(self, chat_id: int, *, since: int, limit: int) -> list[Event]:
         async with self.conn.execute(
-            """
-            SELECT * FROM events WHERE chat_id = ? AND created_at >= ?
+            f"""
+            SELECT {self.EVENT_COLUMNS} FROM events
+            WHERE platform = 'telegram' AND chat_id = ? AND created_at >= ?
             ORDER BY created_at DESC, id DESC LIMIT ?
             """,
             (chat_id, since, limit),

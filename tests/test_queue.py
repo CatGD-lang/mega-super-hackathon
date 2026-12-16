@@ -187,14 +187,19 @@ async def test_migration_idempotent_on_old_db(tmp_path: Path) -> None:
     conn = await connect(tmp_path / "old.db")
     try:
         await init_db(conn, old_dir)
-        repos = make_repos(conn)
-        event_id = await add_event(repos)
+        # Seed with the old schema, not with the runtime repository for 027+.
+        async with conn.execute(
+            "INSERT INTO events(chat_id, user_id, verdict, created_at) VALUES (?, ?, 'review', ?)",
+            (CHAT_ID, USER, NOW),
+        ) as cur:
+            event_id = cur.lastrowid
+        await conn.commit()
         applied = await init_db(conn)
         assert "008_incident_texts" in applied
         # Повторный прогон скрипта на уже обновлённой БД безопасен.
         await conn.executescript((MIGRATIONS_DIR / "008_incident_texts.sql").read_text("utf-8"))
         assert await init_db(conn) == []
-        assert (await repos.events.get(event_id)) is not None
+        assert (await make_repos(conn).events.get(event_id)) is not None
         store = IncidentTextStore(conn, clock=lambda: NOW)
         assert await store.save(event_id, CHAT_ID, "спам")
         assert await store.get(event_id) == "спам"

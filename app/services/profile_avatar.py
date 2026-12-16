@@ -50,9 +50,9 @@ async def refresh_avatars(bot: Bot, conn: aiosqlite.Connection) -> None:
         """
         SELECT a.telegram_id
           FROM portal_accounts a
-          JOIN portal_profiles p ON p.telegram_id = a.telegram_id
-          LEFT JOIN portal_avatars v ON v.telegram_id = a.telegram_id
-         WHERE v.checked_at IS NULL OR v.checked_at <= ?
+          JOIN portal_profiles p ON p.platform = a.platform AND p.telegram_id = a.telegram_id
+          LEFT JOIN portal_avatars v ON v.platform = a.platform AND v.telegram_id = a.telegram_id
+         WHERE a.platform = 'telegram' AND (v.checked_at IS NULL OR v.checked_at <= ?)
          ORDER BY v.checked_at, a.telegram_id
          LIMIT ?
         """,
@@ -69,9 +69,10 @@ async def refresh_avatars(bot: Bot, conn: aiosqlite.Connection) -> None:
             photo = None
         async with conn.execute(
             """
-            INSERT INTO portal_avatars(telegram_id, photo, checked_at)
-            SELECT telegram_id, ?, ? FROM portal_accounts WHERE telegram_id = ?
-            ON CONFLICT(telegram_id) DO UPDATE SET
+            INSERT INTO portal_avatars(platform, telegram_id, photo, checked_at)
+            SELECT platform, telegram_id, ?, ? FROM portal_accounts
+            WHERE platform = 'telegram' AND telegram_id = ?
+            ON CONFLICT(platform, telegram_id) DO UPDATE SET
                 photo = excluded.photo, checked_at = excluded.checked_at
             """,
             (photo, int(time.time()), telegram_id),
@@ -88,13 +89,14 @@ async def cached_avatar(
     try:
         async with conn.execute(
             f"SELECT {column} FROM portal_avatars "
-            "WHERE telegram_id = ? AND photo IS NOT NULL AND checked_at > ?",
+            "WHERE platform = 'telegram' AND telegram_id = ? "
+            "AND photo IS NOT NULL AND checked_at > ?",
             (telegram_id, int(time.time()) - MAX_AGE_SECONDS),
         ) as cursor:
             row = await cursor.fetchone()
     except sqlite3.OperationalError as exc:
         # Старый бот ещё не применил миграцию — шапка всё равно работает.
-        if "no such table: portal_avatars" not in str(exc):
+        if str(exc) not in ("no such table: portal_avatars", "no such column: platform"):
             raise
         return None
     return None if row is None else (True if metadata_only else bytes(row[0]))

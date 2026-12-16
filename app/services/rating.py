@@ -71,12 +71,10 @@ class RatingService:
         self.conn = conn
 
     async def get(self, chat_id: int, telegram_id: int) -> Rating:
-        # Сейчас punishments — только Telegram. При подключении ВК выбирать
-        # истории по паре (платформа, ID), объединяя их только через проверенную
-        # привязку аккаунтов. Совпадение ID или ника не означает, что это один человек.
+        # Даже общий рейтинг видит только историю Telegram.
         async with self.conn.execute(
             """SELECT chat_id, kind, created_at, until, revoked_at FROM punishments
-               WHERE user_id = ? ORDER BY created_at, id""",
+               WHERE platform = 'telegram' AND user_id = ? ORDER BY created_at, id""",
             (telegram_id,),
         ) as cur:
             history = await cur.fetchall()
@@ -87,7 +85,8 @@ class RatingService:
 
     async def settings(self, chat_id: int) -> RatingSettings:
         async with self.conn.execute(
-            "SELECT lookup_enabled, join_enabled FROM rating_settings WHERE chat_id = ?",
+            "SELECT lookup_enabled, join_enabled FROM rating_settings "
+            "WHERE platform = 'telegram' AND chat_id = ?",
             (chat_id,),
         ) as cur:
             row = await cur.fetchone()
@@ -98,8 +97,8 @@ class RatingService:
     ) -> None:
         column = {"lookup": "lookup_enabled", "join": "join_enabled"}[feature]
         await self.conn.execute(
-            f"""INSERT INTO rating_settings(chat_id, {column}) VALUES (?, ?)
-                ON CONFLICT(chat_id) DO UPDATE SET {column} = excluded.{column}""",
+            f"""INSERT INTO rating_settings(platform, chat_id, {column}) VALUES ('telegram', ?, ?)
+                ON CONFLICT(platform, chat_id) DO UPDATE SET {column} = excluded.{column}""",
             (chat_id, int(enabled)),
         )
         await self.conn.commit()
@@ -108,7 +107,8 @@ class RatingService:
         # chat_member и new_chat_members могут прийти на одно вступление.
         # Запоминаем его даже при выключенном показе, чтобы не объявлять rejoin.
         async with self.conn.execute(
-            "INSERT OR IGNORE INTO rating_first_joins(chat_id, user_id) VALUES (?, ?)",
+            "INSERT OR IGNORE INTO rating_first_joins(platform, chat_id, user_id) "
+            "VALUES ('telegram', ?, ?)",
             (chat_id, user_id),
         ) as cur:
             inserted = cur.rowcount == 1

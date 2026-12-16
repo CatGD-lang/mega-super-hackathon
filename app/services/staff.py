@@ -100,7 +100,7 @@ class StaffRepository:
     async def get_role(self, chat_id: int, user_id: int) -> str | None:
         """Роль пользователя в чате — один запрос, по первичному ключу."""
         async with self.conn.execute(
-            "SELECT role FROM staff WHERE chat_id = ? AND user_id = ?",
+            "SELECT role FROM staff WHERE platform = 'telegram' AND chat_id = ? AND user_id = ?",
             (int(chat_id), int(user_id)),
         ) as cur:
             row = await cur.fetchone()
@@ -123,9 +123,9 @@ class StaffRepository:
             return "same"
         await self.conn.execute(
             """
-            INSERT INTO staff(chat_id, user_id, role, added_by, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+            INSERT INTO staff(platform, chat_id, user_id, role, added_by, created_at)
+            VALUES ('telegram', ?, ?, ?, ?, ?)
+            ON CONFLICT(platform, chat_id, user_id) DO UPDATE SET
                 role = excluded.role,
                 added_by = excluded.added_by
             """,
@@ -136,7 +136,7 @@ class StaffRepository:
 
     async def remove(self, chat_id: int, user_id: int) -> bool:
         async with self.conn.execute(
-            "DELETE FROM staff WHERE chat_id = ? AND user_id = ?",
+            "DELETE FROM staff WHERE platform = 'telegram' AND chat_id = ? AND user_id = ?",
             (int(chat_id), int(user_id)),
         ) as cur:
             deleted = cur.rowcount
@@ -147,7 +147,7 @@ class StaffRepository:
         async with self.conn.execute(
             """
             SELECT chat_id, user_id, role, added_by, created_at FROM staff
-            WHERE chat_id = ? ORDER BY role, created_at, user_id
+            WHERE platform = 'telegram' AND chat_id = ? ORDER BY role, created_at, user_id
             """,
             (int(chat_id),),
         ) as cur:

@@ -138,7 +138,7 @@ class RulesRepository:
 
     async def get(self, chat_id: int) -> str | None:
         async with self.conn.execute(
-            "SELECT text FROM chat_rules WHERE chat_id = ?", (chat_id,)
+            "SELECT text FROM chat_rules WHERE platform = 'telegram' AND chat_id = ?", (chat_id,)
         ) as cur:
             row = await cur.fetchone()
         return row["text"] if row else None
@@ -154,8 +154,9 @@ class RulesRepository:
         body = normalize_text(text)
         await self.conn.execute(
             """
-            INSERT INTO chat_rules(chat_id, text, updated_by, updated_at) VALUES (?, ?, ?, ?)
-            ON CONFLICT(chat_id) DO UPDATE SET
+            INSERT INTO chat_rules(platform, chat_id, text, updated_by, updated_at)
+            VALUES ('telegram', ?, ?, ?, ?)
+            ON CONFLICT(platform, chat_id) DO UPDATE SET
                 text = excluded.text,
                 updated_by = excluded.updated_by,
                 updated_at = excluded.updated_at
@@ -165,7 +166,9 @@ class RulesRepository:
         await self.conn.commit()
 
     async def clear(self, chat_id: int) -> bool:
-        async with self.conn.execute("DELETE FROM chat_rules WHERE chat_id = ?", (chat_id,)) as cur:
+        async with self.conn.execute(
+            "DELETE FROM chat_rules WHERE platform = 'telegram' AND chat_id = ?", (chat_id,)
+        ) as cur:
             deleted = cur.rowcount
         await self.conn.commit()
         return bool(deleted)

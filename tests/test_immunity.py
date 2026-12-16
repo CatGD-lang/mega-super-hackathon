@@ -143,9 +143,15 @@ async def test_migrations_005_006_upgrade_old_database(tmp_path: Path) -> None:
         tables = await _tables(conn)
         assert not {"staff", "chat_rules", "reports", "immunities"} & tables
 
-        repos = Repositories.from_connection(conn)
-        await repos.chats.get_or_create(CHAT_ID, title="Старый чат", now=1000)
-        await repos.filters.upsert(CHAT_ID, "stopwords", options={"words": ["спам"]})
+        await conn.execute(
+            "INSERT INTO chats(chat_id, title, created_at, updated_at) VALUES (?, ?, 1000, 1000)",
+            (CHAT_ID, "Старый чат"),
+        )
+        await conn.execute(
+            "INSERT INTO chat_filters(chat_id, detector, options_json) VALUES (?, 'stopwords', ?)",
+            (CHAT_ID, '{"words": ["спам"]}'),
+        )
+        await conn.commit()
 
         applied = await init_db(conn)
         assert "005_staff_rules_reports" in applied
@@ -153,6 +159,7 @@ async def test_migrations_005_006_upgrade_old_database(tmp_path: Path) -> None:
         assert {"staff", "chat_rules", "reports", "immunities"} <= await _tables(conn)
 
         # Старые данные целы, новые таблицы рабочие.
+        repos = Repositories.from_connection(conn)
         chat = await repos.chats.get(CHAT_ID)
         assert chat is not None
         assert chat.title == "Старый чат"

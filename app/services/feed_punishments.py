@@ -17,7 +17,8 @@ async def active_punishments(
         f"""SELECT user_id, kind, id, until FROM punishments
             WHERE id IN (
                 SELECT max(id) FROM punishments
-                WHERE chat_id = ? AND user_id IN ({marks}) AND kind IN ('mute', 'ban')
+                WHERE platform = 'telegram' AND chat_id = ?
+                  AND user_id IN ({marks}) AND kind IN ('mute', 'ban')
                 GROUP BY user_id, kind
             ) AND revoked_at IS NULL AND (until IS NULL OR until > ?)""",
         (chat_id, *users, now),

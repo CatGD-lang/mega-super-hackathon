@@ -154,7 +154,8 @@ class FeedActionConsumer:
                 """SELECT id, chat_id, message_id, org_id, actor_telegram_id,
                           action, target_user_id, session_digest, punishment_id
                    FROM feed_actions
-                   WHERE status = 'queued'
+                   WHERE platform = 'telegram' AND actor_platform = 'telegram'
+                     AND status = 'queued'
                    ORDER BY created_at, id
                    LIMIT 1"""
             ) as cur:
@@ -167,7 +168,8 @@ class FeedActionConsumer:
                    SET status = 'running', claim_token = ?, claimed_at = ?,
                        started_at = COALESCE(started_at, ?), attempts = attempts + 1,
                        updated_at = ?
-                   WHERE id = ? AND status = 'queued'""",
+                    WHERE platform = 'telegram' AND actor_platform = 'telegram'
+                      AND id = ? AND status = 'queued'""",
                 (token, timestamp, timestamp, timestamp, row["id"]),
             )
             if cursor.rowcount != 1:
@@ -209,7 +211,8 @@ class FeedActionConsumer:
                 """UPDATE feed_actions
                    SET status = ?, error_code = ?, finished_at = ?, updated_at = ?,
                        claim_token = NULL
-                   WHERE id = ? AND claim_token = ? AND status = 'running'""",
+                    WHERE platform = 'telegram' AND actor_platform = 'telegram'
+                      AND id = ? AND claim_token = ? AND status = 'running'""",
                 (status, code, timestamp, timestamp, claimed.id, claimed.claim_token),
             ) as cur:
                 changed = cur.rowcount == 1
@@ -227,9 +230,9 @@ class FeedActionConsumer:
         if claimed.action in ISSUE_ACTIONS:
             created_at = until - MUTE_SECONDS if until is not None else timestamp
             await conn.execute(
-                """INSERT INTO punishments(chat_id, user_id, kind, until, source,
+                 """INSERT INTO punishments(platform, chat_id, user_id, kind, until, source,
                                            moderator_id, reason, created_at)
-                   VALUES (?, ?, ?, ?, 'manual', ?, 'web feed', ?)""",
+                    VALUES ('telegram', ?, ?, ?, ?, 'manual', ?, 'web feed', ?)""",
                 (claimed.chat_id, user_id, claimed.action, until,
                  claimed.actor_telegram_id, created_at),
             )
@@ -238,7 +241,8 @@ class FeedActionConsumer:
             # Do not mark a newly issued punishment as revoked.
             await conn.execute(
                 """UPDATE punishments SET revoked_at = ?
-                   WHERE chat_id = ? AND user_id = ? AND kind = ? AND id <= ?
+                    WHERE platform = 'telegram' AND chat_id = ?
+                      AND user_id = ? AND kind = ? AND id <= ?
                      AND revoked_at IS NULL AND (until IS NULL OR until > ?)""",
                 (timestamp, claimed.chat_id, user_id, RELEASE_KINDS[claimed.action],
                  claimed.punishment_id, timestamp),
@@ -253,8 +257,8 @@ class FeedActionConsumer:
         conn = await self._connection()
         async with conn.execute(
             """SELECT c.org_id, c.enabled FROM chats c
-               JOIN message_feed_groups g ON g.chat_id = c.chat_id
-               WHERE c.chat_id = ?""",
+                JOIN message_feed_groups g ON g.platform = c.platform AND g.chat_id = c.chat_id
+                WHERE c.platform = 'telegram' AND c.chat_id = ?""",
             (claimed.chat_id,),
         ) as cur:
             chat = await cur.fetchone()
@@ -267,7 +271,7 @@ class FeedActionConsumer:
             return None, "chat_unavailable"
         async with conn.execute(
             """SELECT user_id, created_at FROM message_feed_entries
-               WHERE chat_id = ? AND message_id = ? AND org_id = ?
+                WHERE platform = 'telegram' AND chat_id = ? AND message_id = ? AND org_id = ?
                ORDER BY created_at DESC, edit_id DESC LIMIT 1""",
             (claimed.chat_id, claimed.message_id, claimed.org_id),
         ) as cur:
@@ -286,8 +290,9 @@ class FeedActionConsumer:
         conn = await self._connection()
         timestamp = int(self.clock())
         async with conn.execute(
-            "SELECT active_org_id, expires_at FROM portal_sessions WHERE token = ?",
-            (claimed.session_digest,),
+            "SELECT active_org_id, expires_at FROM portal_sessions "
+            "WHERE platform = 'telegram' AND token = ? AND telegram_id = ?",
+            (claimed.session_digest, claimed.actor_telegram_id),
         ) as cur:
             session = await cur.fetchone()
         if (

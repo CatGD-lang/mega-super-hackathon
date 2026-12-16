@@ -147,7 +147,7 @@ class RollbackService:
         async with self.repos.punishments.conn.execute(
             """
             SELECT user_id FROM punishments
-            WHERE chat_id = ? AND kind = ? AND revoked_at IS NULL
+            WHERE platform = 'telegram' AND chat_id = ? AND kind = ? AND revoked_at IS NULL
               AND created_at >= ? AND (until IS NULL OR until > ?)
             GROUP BY user_id
             ORDER BY MIN(id)

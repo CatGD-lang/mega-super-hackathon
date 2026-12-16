@@ -11,7 +11,7 @@ from aiogram.filters import CommandObject
 from aiogram.types import ChatPermissions
 
 from app.commands import Access, get_spec
-from app.db.database import connect, init_db
+from app.db.database import MIGRATIONS_DIR, connect, init_db
 from app.handlers.lockdown import cmd_kickall, cmd_kickalloff, cmd_ro, cmd_rooff
 from app.services.lockdown import (
     DEFAULT_PERMISSIONS,
@@ -300,12 +300,7 @@ async def test_migration_is_idempotent_on_old_db(tmp_path: Any) -> None:
     conn = await connect(tmp_path / "old.db")
     try:
         # Старая БД: таблица уже есть, а записи о миграции 007 нет.
-        await conn.execute(
-            "CREATE TABLE lockdowns (chat_id INTEGER NOT NULL, kind TEXT NOT NULL, "
-            "until INTEGER, permissions_json TEXT, kicked INTEGER NOT NULL DEFAULT 0, "
-            "created_by INTEGER, created_at INTEGER NOT NULL, PRIMARY KEY (chat_id, kind))"
-        )
-        await conn.commit()
+        await conn.executescript((MIGRATIONS_DIR / "007_lockdown.sql").read_text("utf-8"))
         applied = await init_db(conn)
         assert "007_lockdown" in applied
         assert await init_db(conn) == []

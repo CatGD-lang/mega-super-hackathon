@@ -94,7 +94,9 @@ async def test_login_identifier_picks_single_value() -> None:
     assert portal.login_identifier(" 123 ") == "123"
     assert portal.login_identifier(None, 123) == 123
     assert portal.login_identifier(None, None, " User@Example.com ") == "User@Example.com"
-    assert portal.login_identifier("user@example.com", 123, "other@example.com") == "user@example.com"
+    assert (
+        portal.login_identifier("user@example.com", 123, "other@example.com") == "user@example.com"
+    )
     with pytest.raises(portal.PortalError) as error:
         portal.login_identifier("  ", None, "")
     assert error.value.code == "bad_login"
