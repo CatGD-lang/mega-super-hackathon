@@ -27,6 +27,7 @@ from app.services.feed_delivery import FeedPublisher
 from app.utils.settings import DEFAULT_SITE_URL, ConfigError
 from app.vk.config import VKConfig
 from app.vk.domain.branding import Branding
+from app.vk.domain.cases import CaseDelivery, PrivateCases
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import (
     REPLY_TTL,
@@ -140,6 +141,7 @@ class Workers:
         self, *, store: ScopedStore, inbox: SQLiteInbox, operations: SQLiteOperations,
         replies: ReplyQueue, feed: FeedCapture, client: Client, policy: RuntimePolicy,
         handler: Handler | None = None, feed_actions: FeedActionConsumer | None = None,
+        private_cases: PrivateCases | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
@@ -151,6 +153,7 @@ class Workers:
         self.policy = policy
         self.handler = handler
         self.feed_actions = feed_actions
+        self.private_cases = private_cases
         self.clock = clock
         self._menus: dict[str, tuple[float, MenuReply]] = {}
 
@@ -240,6 +243,8 @@ class Workers:
                 await self._send_sensitive(claim, response)
             elif isinstance(response, ReviewNotice):
                 await self._queue_review_notice(claim, response)
+            elif isinstance(response, CaseDelivery):
+                await self._deliver_case(claim, response)
             elif isinstance(response, LogProbe):
                 deadline = claim.received_at + REPLY_TTL
                 self._menus[response.key] = (deadline, response.menu)
@@ -301,21 +306,53 @@ class Workers:
         if not reply.take_delivery(claim):
             return
         try:
-            allowed = await self.client.call("messages.isMessagesFromGroupAllowed", {
-                "group_id": self.group_id, "user_id": peer,
-            })
-            if (
-                isinstance(allowed, dict) and type(allowed.get("is_allowed")) is int
-                and allowed["is_allowed"] == 1 and claim.received_at + REPLY_TTL > self.clock()
-            ):
-                await self.client.call("messages.send", {
-                    "peer_id": peer, "message": reply.text, "dont_parse_links": 1,
-                    "disable_mentions": 1, "random_id": secrets.randbelow(2**31 - 1) + 1,
-                })
+            if await self._dm_allowed(peer) and claim.received_at + REPLY_TTL > self.clock():
+                await self._send_private_text(peer, reply.text)
         except VkAuthError:
             raise
         except VkError:
             logger.warning("VK: private portal delivery not confirmed")
+
+    async def _dm_allowed(self, peer: int) -> bool:
+        if not self.policy.direct_messages or not 0 < peer < CHAT_BASE:
+            return False
+        allowed = await self.client.call("messages.isMessagesFromGroupAllowed", {
+            "group_id": self.group_id, "user_id": peer,
+        })
+        return (isinstance(allowed, dict) and type(allowed.get("is_allowed")) is int
+                and allowed["is_allowed"] == 1)
+
+    async def _send_private_text(self, peer: int, text: str) -> object:
+        return await self.client.call("messages.send", {
+            "peer_id": peer, "message": text, "dont_parse_links": 1,
+            "disable_mentions": 1, "random_id": secrets.randbelow(2**31 - 1) + 1,
+        })
+
+    async def _deliver_case(self, claim: InboxClaim, response: CaseDelivery) -> None:
+        if self.private_cases is None:
+            await self.replies.complete(claim, response.public)
+            return
+        peer = claim.event.native_author_id
+        try:
+            allowed = await self._dm_allowed(peer)
+        except VkAuthError:
+            raise
+        except VkError:
+            allowed = False
+        text = await self.private_cases.consume(claim, response, private_allowed=allowed)
+        await self.inbox.finish(claim)  # no-op after consume's committed public response
+        try:
+            for part in text:
+                if claim.received_at + REPLY_TTL <= self.clock():
+                    return
+                result = await self._send_private_text(peer, part)
+                if type(result) is not int or result <= 0:
+                    logger.warning("VK: private case delivery not confirmed")
+                    return
+        except VkAuthError:
+            raise
+        except VkError:
+            logger.warning("VK: private case delivery not confirmed")
 
     async def process(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -478,8 +515,10 @@ async def run_vk(
             try:
                 operations = SQLiteOperations(config.database_path)
                 handler = None
+                private_cases = None
                 if policy.commands:
                     directory = Directory(client, store)
+                    private_cases = PrivateCases(config.database_path, directory)
                     records = ModerationRecords(config.database_path)
                     reviews = Reviews(store, directory, ReviewRecords(config.database_path),
                                       peers=policy.peers)
@@ -506,6 +545,7 @@ async def run_vk(
                     handler=handler, feed_actions=FeedActionConsumer(
                         config.database_path, bot_id=group_id, peers=policy.peers,
                     ),
+                    private_cases=private_cases,
                 )
                 async with LongPoll(client, inbox, lease) as poller:
                     await _supervise(workers, poller, lease, stop)

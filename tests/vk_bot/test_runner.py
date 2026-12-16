@@ -18,6 +18,7 @@ from app.vk.config import ConfigError, VKConfig
 from app.vk.domain import commands
 from app.vk.domain.branding import Branding
 from app.vk.domain.buttons import ButtonRegistry
+from app.vk.domain.cases import PrivateCases
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import ReplyQueue, neutral_ack, split_text
 from app.vk.domain.feed import FeedCapture
@@ -265,6 +266,7 @@ async def send_one(workers, result):
 
 def install_router(path, workers):
     directory = Directory(workers.client, workers.store, clock=workers.clock)
+    workers.private_cases = PrivateCases(path, directory, clock=workers.clock)
     moderator = Moderator(workers.store, clock=workers.clock)
     portal = PortalStore(path, bot_id=7, clock=workers.clock)
     reviews = Reviews(workers.store, directory, ReviewRecords(path, clock=workers.clock),
@@ -757,6 +759,64 @@ async def test_report_is_private_fenced_and_deduplicated(tmp_path, monkeypatch, 
                 assert not await conn.execute_fetchall("SELECT 1 FROM events")
             for row in await conn.execute_fetchall("SELECT * FROM vk_operations"):
                 assert "fixture private" not in repr(tuple(row))
+        finally:
+            await conn.close()
+
+
+@pytest.mark.parametrize("mode", ["ok", "denied", "moved", "lost_role", "expired", "unknown"])
+async def test_case_content_is_ephemeral_and_only_in_callers_dm(tmp_path, monkeypatch, mode):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        chat = await workers.store.allocate_chat(PEER, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute("INSERT INTO portal_orgs VALUES (9, 15, 'org', 100, 'vk')")
+            await conn.execute("UPDATE chats SET org_id=9 WHERE chat_id=?", (chat.chat_id,))
+            await conn.commit()
+            event_id = await workers.store.add_event(chat, verdict="review", now=100)
+            await conn.execute(
+                "INSERT INTO incident_texts(platform, event_id, chat_id, text, created_at) "
+                "VALUES ('vk', ?, ?, 'PRIVATE_CASE_BODY', ?)",
+                (event_id, chat.chat_id, -3_000_000 if mode == "expired" else 100),
+            )
+            await conn.commit()
+            original = workers.client.call
+            probe_done = False
+            dm = []
+
+            async def call(method, params):
+                nonlocal probe_done
+                if method == "messages.getConversationMembers":
+                    admin = not (probe_done and mode == "lost_role")
+                    return {"count": 1, "items": [{"member_id": 15, "is_admin": admin}]}
+                if method == "messages.isMessagesFromGroupAllowed":
+                    probe_done = True
+                    assert params == {"group_id": 7, "user_id": 15}
+                    if mode == "moved":
+                        await conn.execute("UPDATE chats SET org_id=NULL WHERE chat_id=?",
+                                           (chat.chat_id,))
+                        await conn.commit()
+                    return {"is_allowed": int(mode != "denied")}
+                if params["peer_id"] == 15:
+                    dm.append(params)
+                    if mode == "unknown":
+                        raise VkUnknownOutcome("fixture")
+                return await original(method, params)
+
+            workers.client.call = call
+            claim = await ingest(workers, message(text=f"/case #{event_id}"))
+            await workers.handle(claim)
+            await workers.handle(claim)
+            assert len(dm) == (1 if mode in {"ok", "unknown"} else 0)
+            if dm:
+                assert "PRIVATE_CASE_BODY" in dm[0]["message"] and "forward" not in dm[0]
+            rows = await conn.execute_fetchall("SELECT params_json FROM vk_operations")
+            assert len(rows) == (0 if mode in {"moved", "lost_role"} else 1)
+            assert all("PRIVATE_CASE_BODY" not in row[0] for row in rows)
+            if rows:
+                _, public = await send_one(workers, 34)
+                assert public["peer_id"] == PEER and "PRIVATE_CASE_BODY" not in public["message"]
         finally:
             await conn.close()
 

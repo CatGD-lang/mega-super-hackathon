@@ -9,6 +9,7 @@ from app.db.vk_storage.scoped import ChatRef, ScopedStore, UserRef
 from app.services.branding import DEFAULT_NAME
 from app.vk.domain.branding import Branding
 from app.vk.domain.buttons import ButtonRegistry
+from app.vk.domain.cases import CaseDelivery
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.commands import (
     MessageArgs,
@@ -33,7 +34,7 @@ from app.vk.domain.settings import ChatSettings, SettingsChange, StopwordArgs
 from app.vk.domain.warnings import Warnings
 from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
 
-Response = tuple[str | MenuReply, ...] | PortalReply | ReviewNotice | LogProbe
+Response = tuple[str | MenuReply, ...] | PortalReply | ReviewNotice | LogProbe | CaseDelivery
 
 
 class Router:
@@ -127,6 +128,7 @@ class Router:
         portal_reply = None
         report_id = None
         probe = None
+        private_case_id = None
 
         async def portal_start(message: IncomingMessage, source: ChatRef) -> tuple[str, ...]:
             nonlocal portal_reply
@@ -142,7 +144,11 @@ class Router:
         async def command_effect(
             parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
         ) -> tuple[str, ...] | None:
-            nonlocal report_id, probe
+            nonlocal report_id, probe, private_case_id
+            if parsed.name == "case":
+                assert isinstance(parsed.args, int)
+                private_case_id = parsed.args
+                return ()
             if self._branding is not None and parsed.name == "change_name":
                 assert isinstance(parsed.args, str)
                 await self._branding.rename(claim, source, parsed.args)
@@ -222,6 +228,8 @@ class Router:
             return probe
         if report_id is not None and self._reviews is not None:
             return await self._reviews.notice(event, chat, report_id) or ()
+        if private_case_id is not None and settings.org_id is not None and result:
+            return CaseDelivery(chat, private_case_id, settings.org_id, result)
         return result or ()
 
     async def _service(self, claim: InboxClaim, chat: ChatRef, event: ServiceAction) -> None:
