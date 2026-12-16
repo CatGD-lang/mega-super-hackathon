@@ -30,6 +30,7 @@ from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import (
     REPLY_TTL,
     Client,
+    LogProbe,
     MenuReply,
     ReplyQueue,
     ReviewNotice,
@@ -39,6 +40,7 @@ from app.vk.domain.delivery import (
 )
 from app.vk.domain.feed import FeedCapture
 from app.vk.domain.feed_actions import FeedActionConsumer
+from app.vk.domain.logs import LogRoutes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
@@ -233,6 +235,17 @@ class Workers:
                 await self._send_sensitive(claim, response)
             elif isinstance(response, ReviewNotice):
                 await self._queue_review_notice(claim, response)
+            elif isinstance(response, LogProbe):
+                deadline = claim.received_at + REPLY_TTL
+                self._menus[response.key] = (deadline, response.menu)
+                committed = False
+                try:
+                    committed = await response.commit()
+                finally:
+                    if not committed:
+                        self._menus.pop(response.key, None)
+                if not committed:
+                    await self.inbox.finish(claim)
             elif event.native_author_id > 0:
                 menu = response[0] if response and isinstance(response[0], MenuReply) else None
                 key = reply_key(claim, 0) if menu is not None else None
@@ -342,6 +355,9 @@ class Workers:
             menu_entry = self._menus.get(op.operation_key)
             if allowed and menu_entry is not None and menu_entry[1].authorize is not None:
                 allowed = await menu_entry[1].authorize()
+            if stop.is_set():
+                await self.operations.release_claim(claim)
+                return
             dispatch = await self.operations.begin_dispatch(claim)
             if dispatch is None:
                 continue
@@ -473,6 +489,7 @@ async def run_vk(
                         chat_settings=ChatSettings(config.database_path),
                         roster=Roster(config.database_path, directory),
                         reports=Reports(config.database_path, directory),
+                        logs=LogRoutes(config.database_path, store, directory, peers=policy.peers),
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,

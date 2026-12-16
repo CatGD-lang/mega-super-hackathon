@@ -18,7 +18,8 @@ from app.vk.domain.commands import (
     match_command,
     render_check,
 )
-from app.vk.domain.delivery import MenuReply, ReviewNotice
+from app.vk.domain.delivery import LogProbe, MenuReply, ReviewNotice
+from app.vk.domain.logs import NO_LOG_ROUTE, LogRoutes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
@@ -30,7 +31,7 @@ from app.vk.domain.settings import ChatSettings, SettingsChange, StopwordArgs
 from app.vk.domain.warnings import Warnings
 from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
 
-Response = tuple[str | MenuReply, ...] | PortalReply | ReviewNotice
+Response = tuple[str | MenuReply, ...] | PortalReply | ReviewNotice | LogProbe
 
 
 class Router:
@@ -43,6 +44,7 @@ class Router:
         chat_settings: ChatSettings | None = None,
         roster: Roster | None = None,
         reports: Reports | None = None,
+        logs: LogRoutes | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -58,6 +60,7 @@ class Router:
         self._chat_settings = chat_settings
         self._roster = roster
         self._reports = reports
+        self._logs = logs
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -119,6 +122,7 @@ class Router:
             access = await self._directory.access(event, chat)
         portal_reply = None
         report_id = None
+        probe = None
 
         async def portal_start(message: IncomingMessage, source: ChatRef) -> tuple[str, ...]:
             nonlocal portal_reply
@@ -128,7 +132,18 @@ class Router:
         async def command_effect(
             parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
         ) -> tuple[str, ...] | None:
-            nonlocal report_id
+            nonlocal report_id, probe
+            if self._logs is not None:
+                if parsed.name == "setlog":
+                    assert isinstance(parsed.args, int)
+                    return await self._logs.set(
+                        claim, source, parsed.args, org_id=settings.org_id, access=access,
+                    )
+                if parsed.name == "testlog":
+                    probe = await self._logs.probe(
+                        claim, source, org_id=settings.org_id, access=access,
+                    )
+                    return (NO_LOG_ROUTE,) if probe is None else ()
             if self._reports is not None and parsed.name == "report":
                 assert isinstance(parsed.args, MessageArgs)
                 report_id, response = await self._reports.submit(
@@ -185,6 +200,8 @@ class Router:
         )
         if portal_reply is not None:
             return self._prompt(event, portal_reply)
+        if probe is not None:
+            return probe
         if report_id is not None and self._reviews is not None:
             return await self._reviews.notice(event, chat, report_id) or ()
         return result or ()

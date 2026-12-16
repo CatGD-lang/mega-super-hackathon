@@ -20,6 +20,7 @@ from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import ReplyQueue, neutral_ack, split_text
 from app.vk.domain.feed import FeedCapture
+from app.vk.domain.logs import LogRoutes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalStore
@@ -274,6 +275,8 @@ def install_router(path, workers):
         chat_settings=ChatSettings(path, clock=workers.clock),
         roster=Roster(path, directory, clock=workers.clock),
         reports=Reports(path, directory, clock=workers.clock),
+        logs=LogRoutes(path, workers.store, directory, peers=workers.policy.peers,
+                       clock=workers.clock),
     )
 
 
@@ -706,6 +709,81 @@ async def test_report_is_private_fenced_and_deduplicated(tmp_path, monkeypatch, 
                 assert not await conn.execute_fetchall("SELECT 1 FROM events")
             for row in await conn.execute_fetchall("SELECT * FROM vk_operations"):
                 assert "fixture private" not in repr(tuple(row))
+        finally:
+            await conn.close()
+
+
+@pytest.mark.parametrize("mode", ["ok", "moved", "no_admin", "left", "other_org", "restart"])
+async def test_log_route_checks_destination_and_never_claims_delivery(tmp_path, monkeypatch, mode):
+    dest_peer = PEER + 1
+    policy = RuntimePolicy(frozenset({PEER, dest_peer}), True, True)
+    async with runtime(tmp_path, policy=policy) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        dest = await workers.store.allocate_chat(dest_peer, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute("INSERT INTO portal_orgs VALUES (9, 15, 'org', 100, 'vk')")
+            await conn.execute("UPDATE chats SET org_id=9 WHERE chat_id=?", (source.chat_id,))
+            if mode != "other_org":
+                await conn.execute("UPDATE chats SET org_id=9 WHERE chat_id=?", (dest.chat_id,))
+            await conn.commit()
+            provider_call = workers.client.call
+            captured = []
+
+            async def call(method, params):
+                if method == "messages.getConversationMembers":
+                    admin = params["peer_id"] == PEER or mode != "no_admin"
+                    return {"count": 1, "items": [{"member_id": 15, "is_admin": admin}]}
+                if method == "messages.getConversationsById":
+                    assert params["peer_ids"] == [dest_peer]
+                    return {"count": 1, "items": [
+                        {"peer": {"id": dest_peer, "type": "chat"},
+                         "chat_settings": {"state": "left" if mode == "left" else "in"}},
+                    ]}
+                captured.append(params)
+                return await provider_call(method, params)
+
+            workers.client.call = call
+            await workers.handle(await ingest(workers, message(text=f"/setlog {dest_peer}")))
+            await send_one(workers, 34)
+            allowed = mode in {"ok", "moved", "restart"}
+            assert await workers.store.resolve_log_chat(source) == (dest if allowed else None)
+            if not allowed:
+                assert [payload["peer_id"] for payload in captured] == [PEER]
+                return
+            workers.clock.now += 3
+            claim = await ingest(workers, message(text="/testlog", cmid=6), "probe")
+            await workers.handle(claim)
+            assert not await workers.inbox.owns_claim(claim)
+            _, queued = await send_one(workers, 35)
+            assert queued["peer_id"] == PEER and "не подтверждена" in queued["message"]
+            if mode == "moved":
+                await conn.execute("UPDATE chats SET org_id=NULL WHERE chat_id=?", (dest.chat_id,))
+                await conn.commit()
+            if mode == "restart":
+                workers._menus.clear()
+            key = operation_key("vk-log-probe", "probe", "send", dest_peer)
+            if mode == "ok":
+                _, payload = await send_one(workers, [{
+                    "peer_id": dest_peer, "message_id": 36, "conversation_message_id": 8,
+                }])
+                assert payload["peer_ids"] == [dest_peer] and "forward" not in payload
+                assert (await workers.operations.get(7, key)).status is OperationStatus.SUCCEEDED
+            else:
+                stop = asyncio.Event()
+                original_call = workers.operations.finish
+
+                async def finish(dispatch, **kwargs):
+                    result = await original_call(dispatch, **kwargs)
+                    stop.set()
+                    return result
+
+                workers.operations.finish = finish
+                await asyncio.wait_for(workers.send(stop), timeout=1)
+                assert len(captured) == 2
+                assert (await workers.operations.get(7, key)).status is OperationStatus.FAILED
         finally:
             await conn.close()
 

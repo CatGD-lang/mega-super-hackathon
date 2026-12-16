@@ -108,6 +108,15 @@ class Directory:
     async def conversation(self, event: ServiceAction, chat: ChatRef) -> Conversation | None:
         if not matches_event(event, chat, self._store.bot_id) or chat.peer_kind != "conversation":
             return None
+        return await self.conversation_state(chat)
+
+    async def conversation_state(self, chat: ChatRef) -> Conversation | None:
+        if (
+            chat.platform != "vk" or chat.bot_id != self._store.bot_id
+            or chat.peer_kind != "conversation" or chat.native_peer_id <= CHAT_BASE
+            or await self._store.resolve_chat(chat.native_peer_id) != chat
+        ):
+            return None
         try:
             result = await self._client.call(
                 "messages.getConversationsById", {"peer_ids": [chat.native_peer_id]},

@@ -29,6 +29,7 @@ async def setup(tmp_path, monkeypatch):
             try:
                 now = iter(range(10_000))
                 monkeypatch.setattr(commands, "monotonic", lambda: float(next(now)))
+                monkeypatch.setattr(commands, "time", lambda: 100.0)
                 yield a, await a.allocate_chat(PEER, "conversation"), b, await b.allocate_chat(
                     PEER, "conversation",
                 )
@@ -125,9 +126,9 @@ async def test_scoped_reads_hide_private_content_and_internal_codes(setup):
     await a.touch_user(chat, TARGET, username="someone", full_name="Name [id1|spoof]", joined=True)
     await b.touch_user(foreign, TARGET, username="someone", full_name="Other Name")
     own = await a.add_event(chat, verdict="review", user=TARGET, rule_id="local_private_code",
-                            findings=[{"text": "PRIVATE_FINDING"}])
-    await a.add_event(chat, verdict="review", user=TARGET, action="manual:keep")
-    other = await b.add_event(foreign, verdict="review", user=TARGET)
+                            action="review", findings=[{"text": "PRIVATE_FINDING"}], now=100)
+    await a.add_event(chat, verdict="review", user=TARGET, action="manual:keep", now=100)
+    other = await b.add_event(foreign, verdict="review", user=TARGET, action="review", now=100)
     await a.add_warning(chat, TARGET, reason="PRIVATE_REASON")
     await a.add_punishment(chat, TARGET, kind="mute", source="manual", effect="emulated")
 
@@ -165,7 +166,7 @@ async def test_scoped_whitelist_and_staff(setup):
 
 async def test_queue_pages_and_lastlog_limit(setup):
     store, chat, _, _ = setup
-    ids = [await store.add_event(chat, verdict="review", now=1) for _ in range(22)]
+    ids = [await store.add_event(chat, verdict="review", action="review", now=1) for _ in range(22)]
     first = (await run(store, chat, "/queue")).splitlines()
     last = (await run(store, chat, "/queue 999")).splitlines()
     assert first[0].startswith("Очередь 1/3") and len(first) == 11

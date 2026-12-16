@@ -47,6 +47,14 @@ class ReviewNotice:
     menu: MenuReply = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class LogProbe:
+    peer_id: int
+    key: str = field(repr=False)
+    menu: MenuReply = field(repr=False)
+    commit: Callable[[], Awaitable[bool]] = field(repr=False)
+
+
 def reply_key(claim: InboxClaim, index: int) -> str:
     return operation_key("inbox-reply", claim.delivery_key, str(index), claim.peer_id)
 
