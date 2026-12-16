@@ -57,7 +57,7 @@ STOPWORD_ADD = frozenset({"add", "добавить"})
 STOPWORD_DEL = frozenset({"del", "remove", "rm", "удалить", "убрать"})
 STOPWORD_LIST = frozenset({"list", "список"})
 STOPWORD_WEIGHT = frozenset({"weight", "вес"})
-# Telegram режет сообщения на 4096 символах: список обрезаем с запасом.
+# Лимит задан в единицах UTF-16 с запасом на заголовок и остаток списка.
 LIST_TEXT_LIMIT = 3000
 
 LOG_TARGET_ID = re.compile(r"-?\d{5,20}")
@@ -102,7 +102,7 @@ def _render_words(words: tuple[str, ...]) -> str:
     size = 0
     for index, word in enumerate(words):
         item = f"<code>{html.escape(word)}</code>"
-        size += len(item) + 2
+        size += len(item.encode("utf-16-le")) // 2 + 2
         if size > LIST_TEXT_LIMIT:
             shown.append(f"… и ещё {len(words) - index}")
             break

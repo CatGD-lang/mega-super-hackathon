@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from types import SimpleNamespace
+from xml.etree import ElementTree
 
 import aiosqlite
 import pytest
@@ -224,6 +225,26 @@ async def test_stopword_long_list_is_truncated(repos: Repositories) -> None:
 
     assert len(message.answers[0]) < 4096
     assert "и ещё" in message.answers[0]
+
+
+async def test_stopword_list_with_emoji_fits_telegram_limit(repos: Repositories) -> None:
+    await repos.chats.get_or_create(CHAT_ID)
+    service = StopwordService(repos.filters)
+    for index in range(MAX_WORDS):
+        await service.add(CHAT_ID, f"слово{index}<&" + "😀" * 50)
+    message = FakeMessage()
+
+    await cmd_stopword(message, args("list"), FakeBot(), repos, Access.ADMIN)  # type: ignore[arg-type]
+
+    (answer,) = message.answers
+    card = ElementTree.fromstring(f"<card>{answer}</card>")
+    plain = "".join(card.itertext())
+    assert len(plain.encode("utf-16-le")) // 2 <= 4096
+    shown = [item.text for item in card.findall("code")]
+    words = (await service.get(CHAT_ID)).words
+    assert 0 < len(shown) < len(words) == MAX_WORDS
+    assert shown == list(words[:len(shown)])
+    assert plain.endswith(f"и ещё {len(words) - len(shown)}")
 
 
 async def test_stopword_weight(repos: Repositories) -> None:
