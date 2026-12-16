@@ -27,7 +27,8 @@ class Warnings(_SQLiteStore):
         self._directory = directory
 
     async def apply(
-        self, claim: InboxClaim, chat: ChatRef, args: SanctionArgs | TargetArgs,
+        self, claim: InboxClaim, chat: ChatRef, args: SanctionArgs | TargetArgs, *,
+        expected_org: int | None,
     ) -> tuple[str, ...]:
         event, target = claim.event, args.target
         if not _check_message(claim, chat) or not is_human(event.native_author_id):
@@ -38,9 +39,6 @@ class Warnings(_SQLiteStore):
         issue = isinstance(args, SanctionArgs)
         actor = UserRef("vk", event.native_author_id)
         uid = target.user_id
-        expected = await self._run(lambda conn, now: _chat(conn, chat), write=False)
-        if expected is None:
-            return ()
         verdict = await self._directory.guard_target(chat, target, actor=actor)
         if verdict is not Guard.ALLOWED:
             return ("Не удалось подтвердить права или допустимость этой цели VK.",)
@@ -50,7 +48,7 @@ class Warnings(_SQLiteStore):
 
         def write(conn: sqlite3.Connection, now: float) -> None:
             row = _chat(conn, chat)
-            if (row is None or row["org_id"] != expected["org_id"]
+            if (row is None or row["org_id"] != expected_org
                     or now >= claim.received_at + REPLY_TTL):
                 return
             stamp = int(now)

@@ -836,6 +836,53 @@ async def test_log_route_checks_destination_and_never_claims_delivery(tmp_path, 
             await conn.close()
 
 
+@pytest.mark.parametrize("mode", ["ok", "group", "missing", "moved", "unauthorized", "reply"])
+async def test_nickname_is_resolved_only_as_current_scoped_user(tmp_path, monkeypatch, mode):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        chat = await workers.store.allocate_chat(PEER, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute("INSERT INTO portal_orgs VALUES (9, 15, 'org', 100, 'vk')")
+            await conn.execute("UPDATE chats SET org_id=9 WHERE chat_id=?", (chat.chat_id,))
+            await conn.commit()
+            resolve_calls = []
+            original = workers.client.call
+
+            async def call(method, params):
+                if method == "utils.resolveScreenName":
+                    resolve_calls.append(params)
+                    if mode == "moved":
+                        await conn.execute("UPDATE chats SET org_id=NULL WHERE chat_id=?",
+                                           (chat.chat_id,))
+                        await conn.commit()
+                    return {"type": "group" if mode == "group" else "user", "object_id": 16}
+                if method == "messages.getConversationMembers":
+                    assert params["peer_id"] == PEER
+                    members = [{"member_id": 15, "is_admin": mode != "unauthorized"}]
+                    if mode != "missing":
+                        members.append({"member_id": 16})
+                    return {"count": len(members), "items": members}
+                return await original(method, params)
+
+            workers.client.call = call
+            claim = await ingest(workers, message(
+                text="/staffadd mod @Member",
+                reply=Quote(16, "original", PEER, 5) if mode == "reply" else None,
+            ))
+            await workers.handle(claim)
+            await send_one(workers, 34)
+            assert await workers.store.get_staff_role(chat, UserRef("vk", 16)) == (
+                "moderator" if mode in {"ok", "reply"} else None
+            )
+            assert resolve_calls == ([] if mode in {"unauthorized", "reply"} else [
+                {"screen_name": "Member"},
+            ])
+        finally:
+            await conn.close()
+
+
 async def test_manual_warning_is_local_and_replay_safe(tmp_path, monkeypatch):
     async with runtime(tmp_path) as (path, workers):
         monkeypatch.setattr(commands, "monotonic", workers.clock)

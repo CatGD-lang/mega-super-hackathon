@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -189,6 +190,32 @@ class Directory:
         except (_InvalidMembership, ScopeError, aiosqlite.Error, VkError):
             return None
         return member if member is not None and not member.is_message_request else None
+
+    async def resolve_nickname(self, chat: ChatRef, username: str) -> UserRef | None:
+        """The provider's exact user mapping is only a target hint, never a role."""
+        if (chat.platform != "vk" or chat.bot_id != self._store.bot_id
+                or chat.peer_kind != "conversation"
+                or re.fullmatch(r"[a-zA-Z0-9_]{1,32}", username) is None):
+            return None
+        try:
+            before = await self._store.get_chat(chat)
+            if before is None or not before.enabled:
+                return None
+            data = await self._client.call("utils.resolveScreenName", {"screen_name": username})
+            if (not isinstance(data, dict) or data.get("type") != "user"
+                    or not is_human(data.get("object_id"))):
+                return None
+            target = UserRef("vk", data["object_id"])
+            if await self.member(chat, target) is None:
+                return None
+            after = await self._store.get_chat(chat)
+            if after is None or not after.enabled or after.org_id != before.org_id:
+                return None
+            return target
+        except VkAuthError:
+            raise
+        except (ScopeError, aiosqlite.Error, VkError):
+            return None
 
     async def _role(self, chat: ChatRef, user: UserRef, member: Member | None) -> Access:
         if member is None or member.is_message_request:

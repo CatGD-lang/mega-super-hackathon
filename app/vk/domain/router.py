@@ -5,7 +5,7 @@ from __future__ import annotations
 from app.commands import Access
 from app.db.vk_storage.ingress import InboxClaim
 from app.db.vk_storage.moderation import ModerationRecords
-from app.db.vk_storage.scoped import ChatRef, ScopedStore
+from app.db.vk_storage.scoped import ChatRef, ScopedStore, UserRef
 from app.services.branding import DEFAULT_NAME
 from app.vk.domain.branding import Branding
 from app.vk.domain.buttons import ButtonRegistry
@@ -134,6 +134,11 @@ class Router:
             portal_reply = await self._portal.start(message, source, project_name=name)
             return ()
 
+        async def resolve_nickname(source: ChatRef, username: str) -> UserRef | None:
+            target = await self._directory.resolve_nickname(source, username)
+            current = await self._store.get_chat(source) if target is not None else None
+            return target if current is not None and current.org_id == settings.org_id else None
+
         async def command_effect(
             parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
         ) -> tuple[str, ...] | None:
@@ -175,7 +180,9 @@ class Router:
                 parsed.name == "warn" and isinstance(parsed.args, SanctionArgs)
                 or parsed.name == "unwarn" and isinstance(parsed.args, TargetArgs)
             ):
-                return await self._warnings.apply(claim, source, parsed.args)
+                return await self._warnings.apply(
+                    claim, source, parsed.args, expected_org=settings.org_id,
+                )
             return await self._preview(parsed, message, source)
 
         async def local_write(
@@ -206,6 +213,7 @@ class Router:
             portal_start=portal_start, command_effect=command_effect,
             rating_lookup=self._rating.lookup_enabled if self._rating is not None else None,
             authorize_owner=self._branding.authorize_owner if self._branding is not None else None,
+            resolve_nickname=resolve_nickname,
             local_write=local_write,
         )
         if portal_reply is not None:

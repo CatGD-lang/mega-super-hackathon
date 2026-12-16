@@ -6,7 +6,7 @@ import re
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from time import monotonic, time
@@ -150,6 +150,7 @@ class ParsedCommand:
 PortalStart = Callable[[IncomingMessage, ChatRef], Awaitable[Reply | None]]
 CommandEffect = Callable[[ParsedCommand, IncomingMessage, ChatRef], Awaitable[Reply | None]]
 RatingLookup = Callable[[IncomingMessage, ChatRef], Awaitable[bool | None]]
+ResolveNickname = Callable[[ChatRef, str], Awaitable[UserRef | None]]
 
 
 def match_command(text: str, shortname: str | None = None) -> CommandMatch | None:
@@ -674,6 +675,7 @@ async def dispatch_command(
     shortname: str | None = None, portal_start: PortalStart | None = None,
     command_effect: CommandEffect | None = None, rating_lookup: RatingLookup | None = None,
     local_write: CommandEffect | None = None, authorize_owner: RatingLookup | None = None,
+    resolve_nickname: ResolveNickname | None = None,
 ) -> Reply | None:
     """None hands off to detection; an empty tuple consumes without a text reply.
 
@@ -729,6 +731,13 @@ async def dispatch_command(
         parsed = parse_arguments(match, event, chat)
     except ValueError:
         return render_plain(_usage(spec))
+    args = parsed.args
+    if (resolve_nickname is not None and isinstance(args, (TargetArgs, SanctionArgs))
+            and isinstance(args.target, NickTarget)):
+        target = await resolve_nickname(chat, args.target.username)
+        if target is None:
+            return (NOT_FOUND,)
+        parsed = replace(parsed, args=replace(args, target=target))
     if parsed.name == "help":
         return render_plain(_help(access, chat))
     if parsed.name == "start":
