@@ -1,0 +1,225 @@
+"""VK command settings using only scoped storage and shared validation policies."""
+
+from __future__ import annotations
+
+import re
+from asyncio import Lock
+from dataclasses import dataclass
+from weakref import WeakKeyDictionary
+
+from app.db.contract.models import Chat, ChatFilter
+from app.db.vk_storage.scoped import ChatRef, ScopedStore
+from app.services.stopwords import AddStatus, StopwordService
+from app.services.warn_settings import parse_warn_action, parse_warn_limit
+from app.utils.duration import parse_duration
+
+MODES = frozenset({"off", "review", "auto"})
+OFF_DURATIONS = frozenset({"0", "off", "нет", "бессрочно", "навсегда"})
+EDIT_POLICIES = {
+    "ignore": "ignore", "игнор": "ignore", "не проверять": "ignore",
+    "reanalyze": "reanalyze", "проверять": "reanalyze", "delete": "delete", "удалять": "delete",
+}
+EDIT_LIMITATION = "Полная доставка входящих правок в VK не подтверждена."
+SETTINGS_COMMANDS = frozenset({
+    "settings", "mode", "on", "off", "threshold", "muteduration", "banduration",
+    "editpolicy", "warnlimit", "warnaction", "dellog",
+})
+STOPWORD_OPS = {
+    "list": "list", "список": "list", "add": "add", "добавить": "add",
+    "del": "remove", "remove": "remove", "rm": "remove", "удалить": "remove",
+    "убрать": "remove", "weight": "weight", "вес": "weight",
+}
+_STOPWORD_LOCKS: WeakKeyDictionary[ScopedStore, Lock] = WeakKeyDictionary()
+
+
+@dataclass(frozen=True, slots=True)
+class SettingsChange:
+    fields: tuple[tuple[str, str | int | None], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StopwordArgs:
+    operation: str
+    word: str = ""
+    score: int | None = None
+
+
+def small_number(raw: str, *, max_digits: int = 3) -> int:
+    if not re.fullmatch(rf"[0-9]{{1,{max_digits}}}", raw):
+        raise ValueError("invalid integer")
+    return int(raw)
+
+
+def parse_setting(name: str, raw: str) -> SettingsChange:
+    raw = " ".join(raw.lower().split())
+    if name in {"on", "off", "settings", "dellog"}:
+        if raw:
+            raise ValueError("unexpected arguments")
+        if name in {"on", "off"}:
+            return SettingsChange((("mode", "review" if name == "on" else "off"),))
+    if not raw:
+        return SettingsChange()
+    if name == "mode" and raw in MODES:
+        return SettingsChange((("mode", raw),))
+    if name == "threshold":
+        review, block = map(small_number, raw.split())
+        if 0 <= review < block <= 100:
+            return SettingsChange((("review_threshold", review), ("block_threshold", block)))
+    if name in {"muteduration", "banduration"}:
+        seconds = 0 if raw in OFF_DURATIONS else parse_duration(raw)
+        field = "mute_duration" if name == "muteduration" else "ban_duration"
+        return SettingsChange(((field, seconds),))
+    if name == "editpolicy" and raw in EDIT_POLICIES:
+        return SettingsChange((("edit_policy", EDIT_POLICIES[raw]),))
+    if name == "warnlimit":
+        small_number(raw)
+        limit = parse_warn_limit(raw)
+        if limit is not None:
+            return SettingsChange((("max_warnings", limit),))
+    if name == "warnaction":
+        action = parse_warn_action(raw)
+        return SettingsChange((
+            ("limit_action", action.action.value if action.action else None),
+            ("limit_duration", action.duration),
+        ))
+    raise ValueError("invalid setting")
+
+
+def parse_stopword(raw: str) -> StopwordArgs:
+    if not raw:
+        return StopwordArgs("list")
+    head, *rest = raw.split(maxsplit=1)
+    op = STOPWORD_OPS.get(head.lower())
+    if op == "list" and not rest:
+        return StopwordArgs(op)
+    if op in {"add", "remove"} and rest:
+        return StopwordArgs(op, rest[0])
+    if op == "weight":
+        return StopwordArgs(op, score=small_number(rest[0]) if rest else None)
+    raise ValueError("invalid stopword operation")
+
+
+def _term(seconds: int) -> str:
+    return f"{seconds} с" if seconds else "бессрочно"
+
+
+def _threshold(row: Chat) -> str:
+    return f"Пороги: проверка — {row.review_threshold}, блокировка — {row.block_threshold}."
+
+
+def _mode(row: Chat) -> str:
+    return {
+        "off": "Модерация выключена.", "review": "Модерация: ручная проверка.",
+        "auto": "Модерация: автоматическая в пределах доступных прав VK.",
+    }.get(row.mode, "Режим модерации неизвестен.")
+
+
+def _edit(row: Chat) -> str:
+    action = {"ignore": "игнорировать", "reanalyze": "проверять заново", "delete": "удалять"}
+    return f"Политика правок: {action.get(row.edit_policy, 'неизвестна')}. {EDIT_LIMITATION}"
+
+
+def _warn(row: Chat) -> str:
+    limit = row.limit_duration
+    action = {
+        "mute": f"локальный мут ({_term(limit or row.mute_duration)})",
+        "ban": f"локальный бан ({_term(limit or row.ban_duration)})",
+        "kick": "исключение из беседы",
+        None: "по умолчанию: локальный мут на лимите, локальный бан сверх лимита",
+    }.get(row.limit_action, "неизвестно")
+    return f"Лимит предупреждений: {row.max_warnings}. Действие: {action}."
+
+
+async def apply_setting(
+    name: str, change: SettingsChange, chat: ChatRef, store: ScopedStore,
+) -> str:
+    if name == "dellog":
+        return (
+            "Назначение журнала очищено."
+            if await store.set_log_chat(chat, None) else "Настройки беседы недоступны."
+        )
+    row = (
+        await store.update_chat(chat, **dict(change.fields))
+        if change.fields else await store.get_chat(chat)
+    )
+    if row is None:
+        return "Настройки беседы недоступны."
+    mute = f"Срок локального мута: {_term(row.mute_duration)}."
+    ban = f"Срок локального бана: {_term(row.ban_duration)}."
+    local = "Мут и бан в VK — локальные меры, зависящие от прав бота и наблюдаемости событий."
+    if name == "settings":
+        log = await store.resolve_log_chat(chat)
+        filters = await store.list_filters(chat)
+        whitelist = await store.list_whitelist(chat)
+        first = {
+            "none": "без дополнительных правил",
+            "review": "отправлять на проверку",
+            "block": "блокировать в пределах доступных прав",
+        }.get(row.first_message_action, "неизвестно")
+        return "\n".join((
+            _mode(row), _threshold(row), _edit(row), _warn(row), mute, ban, local,
+            f"Первое наблюдаемое сообщение участника: {first}.",
+            f"Назначение журнала: {log.native_peer_id if log else 'не задано'}.",
+            f"Включено фильтров: {sum(item.enabled for item in filters)}. "
+            f"Записей в белом списке: {len(whitelist)}.",
+        ))
+    if name in {"mode", "on", "off"}:
+        return f"{_mode(row)} {_threshold(row)}"
+    if name == "threshold":
+        return _threshold(row)
+    if name == "editpolicy":
+        return _edit(row)
+    if name in {"warnlimit", "warnaction"}:
+        return f"{_warn(row)} {local}"
+    return mute if name == "muteduration" else ban
+
+
+class _ScopedFilters:
+    """The two filter methods shared by StopwordService, bound to one ChatRef."""
+
+    def __init__(self, store: ScopedStore, chat: ChatRef) -> None:
+        self.store = store
+        self.chat = chat
+
+    async def get(self, chat_id: int, detector: str) -> ChatFilter | None:
+        if chat_id != self.chat.chat_id:
+            raise ValueError("unexpected chat")
+        return next((row for row in await self.store.list_filters(self.chat)
+                     if row.detector == detector), None)
+
+    async def upsert(
+        self, chat_id: int, detector: str, *, enabled: bool, weight: float,
+        threshold: int | None, options: dict,
+    ) -> ChatFilter:
+        if chat_id != self.chat.chat_id:
+            raise ValueError("unexpected chat")
+        return await self.store.set_filter(
+            self.chat, detector, enabled=enabled, weight=weight,
+            threshold=threshold, options=options,
+        )
+
+
+async def apply_stopword(args: StopwordArgs, chat: ChatRef, store: ScopedStore) -> tuple[str, ...]:
+    # Serialize read/modify/write for callers using the same store. The port
+    # does not offer a cross-connection compare-and-swap for filter options.
+    lock = _STOPWORD_LOCKS.setdefault(store, Lock())
+    async with lock:
+        service = StopwordService(_ScopedFilters(store, chat))  # type: ignore[arg-type]
+        cid = chat.chat_id
+        if args.operation == "add":
+            result = await service.add(cid, args.word)
+            return ({
+                AddStatus.ADDED: "Стоп-слово добавлено.",
+                AddStatus.DUPLICATE: "Стоп-слово уже в списке.",
+                AddStatus.LIMIT: "Достигнут предел списка стоп-слов.",
+            }[result.status],)
+        if args.operation == "remove":
+            removed = await service.remove(cid, args.word)
+            return ("Стоп-слово удалено." if removed else "Стоп-слово не найдено.",)
+        if args.score is not None:
+            await service.set_score(cid, args.score)
+        current = await service.get(cid)
+        weight = f"Вес стоп-слов: {current.score}."
+        if args.operation == "weight":
+            return (weight,)
+        return (weight, *current.words) if current.words else (f"Стоп-слов нет. {weight}",)
