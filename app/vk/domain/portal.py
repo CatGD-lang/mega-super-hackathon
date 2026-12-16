@@ -8,7 +8,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final, TypeVar
 
@@ -17,6 +17,7 @@ from app.db.vk_storage.scoped import ChatRef
 from app.services.portal import CONNECT_CODE_TTL, MAX_ORGS_PER_OWNER
 from app.utils.settings import DEFAULT_SITE_URL
 from app.vk.domain.buttons import ButtonSelection, Choice, _actor, _positive, is_dm
+from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.transport.events import CHAT_BASE, Event, IncomingMessage
 
 _START_CHOICES: Final = (
@@ -34,6 +35,13 @@ class PortalReply:
     text: str = field(repr=False)
     choices: tuple[Choice, ...] = ()
     sensitive: bool = False  # connect codes must not be queued in a persisted send body
+    _claim: InboxClaim | None = field(default=None, repr=False, compare=False)
+
+    def take_delivery(self, claim: InboxClaim) -> bool:
+        if self._claim is not claim:
+            return False
+        object.__setattr__(self, "_claim", None)
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,19 +136,33 @@ class PortalStore:
         choice = selection.take_portal(event)
         if choice is None:
             return None
+
         def apply_choice(conn: sqlite3.Connection) -> PortalReply | None:
             if self._chat_row(conn, chat) is None:
                 return None
-            if claim is not None and not SQLiteInbox.owns_in_transaction(
-                conn, self._clock(), claim,
+            now = self._clock()
+            if claim is not None and (
+                now >= claim.received_at + REPLY_TTL
+                or not SQLiteInbox.owns_in_transaction(conn, now, claim)
             ):
                 return None
+            reply = choose(conn, int(now))
+            if claim is None or reply is None or reply.choices:
+                return reply
+            if reply.sensitive:
+                completed = SQLiteInbox.finish_in_transaction(conn, now, claim)
+            else:
+                completed = ReplyQueue.complete_in_transaction(conn, now, claim, (reply.text,))
+            if not completed:
+                raise RuntimeError("VK portal lost its inbox claim inside the write transaction")
+            return replace(reply, _claim=claim) if reply.sensitive else None
+
+        def choose(conn: sqlite3.Connection, now: int) -> PortalReply | None:
             orgs = conn.execute(
                 "SELECT id, name FROM portal_orgs WHERE owner_platform = 'vk' "
                 "AND owner_telegram_id = ? ORDER BY created_at, id LIMIT ?",
                 (actor_id, MAX_ORGS_PER_OWNER),
             ).fetchall()
-            now = int(self._clock())
             if choice.action == "create":
                 return self._create_org(conn, actor_id, len(orgs), now)
             if choice.action == "code":

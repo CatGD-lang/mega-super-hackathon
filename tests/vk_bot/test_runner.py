@@ -327,6 +327,8 @@ async def test_dm_portal_delivers_only_to_author_without_persisting_code(
 
         async def call(method, params):
             workers.client.calls.append((method, params))
+            if method != "messages.sendMessageEventAnswer":
+                assert not await workers.inbox.owns_claim(claim)
             return {"is_allowed": 1} if method.endswith("Allowed") else 778
 
         workers.client.call = call
@@ -350,6 +352,32 @@ async def test_dm_portal_delivers_only_to_author_without_persisting_code(
         assert [method for method, _ in workers.client.calls].count(
             "messages.isMessagesFromGroupAllowed",
         ) == 1
+
+
+async def test_portal_create_rolls_back_if_confirmation_cannot_be_queued(tmp_path, monkeypatch):
+    async with runtime(tmp_path) as (path, workers):
+        install_router(path, workers)
+        await workers.handle(await ingest(workers, message(
+            native_peer_id=15, text="/start",
+        ), "start"))
+        await send_one(workers, [{"peer_id": 15, "message_id": 90, "conversation_message_id": 6}])
+        claim = await ingest(workers, message(
+            native_peer_id=15, cmid=7, text="1", reply=Quote(-7, "prompt", 15, 6),
+        ), "create")
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("could not enqueue")
+
+        monkeypatch.setattr(SQLiteOperations, "put_in_transaction", staticmethod(fail))
+        with pytest.raises(RuntimeError, match="could not enqueue"):
+            await workers.handle(claim)
+        assert await workers.inbox.owns_claim(claim)
+        conn = await connect(path)
+        try:
+            assert not await conn.execute_fetchall("SELECT 1 FROM portal_orgs")
+            assert not await conn.execute_fetchall("SELECT 1 FROM portal_members")
+        finally:
+            await conn.close()
 
 
 async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_path):

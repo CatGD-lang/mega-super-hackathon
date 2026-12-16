@@ -272,9 +272,9 @@ class Workers:
         ):
             await self.inbox.finish(claim, failed=True)
             return
-        # At-most-once: consume the input before letting a secret leave memory.
+        # At-most-once: the portal committed the code and consumed the input together.
         # If the process exits now, the user can request a fresh address-bound code.
-        if not await self.inbox.finish(claim):
+        if not reply.take_delivery(claim):
             return
         try:
             allowed = await self.client.call("messages.isMessagesFromGroupAllowed", {

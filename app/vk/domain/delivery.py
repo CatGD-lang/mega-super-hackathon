@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -90,6 +91,14 @@ class ReplyQueue(_SQLiteStore):
 
     async def complete(self, claim: InboxClaim, replies: Sequence[str | MenuReply]) -> bool:
         """Commit pending send intents together with the fenced inbox completion."""
+        return await self._run(lambda conn, now: self.complete_in_transaction(
+            conn, now, claim, replies,
+        ))
+
+    @staticmethod
+    def complete_in_transaction(
+        conn: sqlite3.Connection, now: float, claim: InboxClaim, replies: Sequence[str | MenuReply],
+    ) -> bool:
         event = claim.event
         if (
             not isinstance(event, (IncomingMessage, ButtonPress)) or event.bot_id != claim.group_id
@@ -105,32 +114,27 @@ class ReplyQueue(_SQLiteStore):
             else:
                 parts.extend((part, None) for part in split_text(reply))
 
-        def finish(conn, now):
-            if not SQLiteInbox.finish_in_transaction(conn, now, claim):
-                return False
-            deadline = claim.received_at + REPLY_TTL
-            if now >= deadline:
-                return True  # Never send stale command output after an outage.
-            for index, (part, menu) in enumerate(parts[:_MAX_PARTS]):
-                body = dict(message=part, dont_parse_links=1, disable_mentions=1)
-                if menu is not None:
-                    body["peer_ids"] = [claim.peer_id]
-                    if menu.keyboard is not None:
-                        body["keyboard"] = menu.keyboard
-                else:
-                    body["peer_id"] = claim.peer_id
-                if menu is None and isinstance(event, IncomingMessage) and event.cmid is not None:
-                    body["forward"] = json.dumps({"peer_id": claim.peer_id, "is_reply": 1,
-                                                  "conversation_message_ids": [event.cmid]})
-                SQLiteOperations.put_in_transaction(
-                    conn, now, claim.group_id,
-                    reply_key(claim, index),
-                    peer_id=claim.peer_id, method="messages.send", params=body,
-                    deadline=deadline, max_attempts=1,
-                )
-            return True
-
-        return await self._run(finish)
+        if not SQLiteInbox.finish_in_transaction(conn, now, claim):
+            return False
+        deadline = claim.received_at + REPLY_TTL
+        if now >= deadline:
+            return True  # Never send stale command output after an outage.
+        for index, (part, menu) in enumerate(parts[:_MAX_PARTS]):
+            body = dict(message=part, dont_parse_links=1, disable_mentions=1)
+            if menu is not None:
+                body["peer_ids"] = [claim.peer_id]
+                if menu.keyboard is not None:
+                    body["keyboard"] = menu.keyboard
+            else:
+                body["peer_id"] = claim.peer_id
+            if menu is None and isinstance(event, IncomingMessage) and event.cmid is not None:
+                body["forward"] = json.dumps({"peer_id": claim.peer_id, "is_reply": 1,
+                                              "conversation_message_ids": [event.cmid]})
+            SQLiteOperations.put_in_transaction(
+                conn, now, claim.group_id, reply_key(claim, index), peer_id=claim.peer_id,
+                method="messages.send", params=body, deadline=deadline, max_attempts=1,
+            )
+        return True
 
 
 async def neutral_ack(
