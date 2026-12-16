@@ -8,20 +8,21 @@ from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.scoped import ChatRef, ScopedStore
 from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.commands import ParsedCommand, dispatch_command, match_command, render_check
-from app.vk.domain.delivery import MenuReply
+from app.vk.domain.delivery import MenuReply, ReviewNotice
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
+from app.vk.domain.review import Reviews
 from app.vk.transport.events import ButtonPress, IncomingMessage
 
-Response = tuple[str | MenuReply, ...] | PortalReply
+Response = tuple[str | MenuReply, ...] | PortalReply | ReviewNotice
 
 
 class Router:
     def __init__(
         self, store: ScopedStore, directory: Directory, moderator: Moderator,
         portal: PortalStore, buttons: ButtonRegistry, *, shortname: str | None = None,
-        records: ModerationRecords | None = None,
+        records: ModerationRecords | None = None, reviews: Reviews | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -30,6 +31,7 @@ class Router:
         self._buttons = buttons
         self._shortname = shortname
         self._records = records
+        self._reviews = reviews
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -57,6 +59,10 @@ class Router:
             return ()
         selection = await self._buttons.resolve(event)
         if selection is not None:
+            if selection.review is not None:
+                if self._reviews is not None:
+                    await self._reviews.apply(claim, chat, selection)
+                return ()
             reply = await self._portal.apply(event, chat, selection, claim=claim)
             return self._prompt(event, reply) if reply is not None else ()
         if isinstance(event, ButtonPress):
@@ -69,6 +75,8 @@ class Router:
                 )
                 if self._records is not None and result.event_id is None:
                     await self._records.observe(claim, chat, complete=True)
+                if self._reviews is not None and result.review_event_id is not None:
+                    return await self._reviews.notice(event, chat, result.review_event_id) or ()
             return ()
 
         if (self._records is not None and chat.peer_kind == "conversation"

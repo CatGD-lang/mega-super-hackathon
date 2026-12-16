@@ -5,20 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.operations import SQLiteOperations, operation_key
+from app.db.vk_storage.review import REVIEW_REPLY_TTL
 from app.vk.transport.client import VkParam
 from app.vk.transport.errors import VkAuthError, VkError
 from app.vk.transport.events import ButtonPress, IncomingMessage
 
 _MAX_MESSAGE_UNITS = 4096
 _MAX_PARTS = 16
-REPLY_TTL = 90
+REPLY_TTL = REVIEW_REPLY_TTL
 _ACK_WINDOW = 60
 _ACK_BUDGET = 2
 
@@ -35,6 +36,14 @@ class MenuReply:
     text: str = field(repr=False)
     bind: Callable[[int], bool] = field(repr=False)
     keyboard: str | None = field(default=None, repr=False)
+    authorize: Callable[[], Awaitable[bool]] | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewNotice:
+    peer_id: int
+    event_id: int
+    menu: MenuReply = field(repr=False)
 
 
 def reply_key(claim: InboxClaim, index: int) -> str:

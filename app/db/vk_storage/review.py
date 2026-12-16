@@ -1,0 +1,126 @@
+"""Scoped, fenced SQLite transitions for local-only VK review decisions."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
+from app.db.vk_storage.moderation import _chat
+from app.db.vk_storage.operations import SQLiteOperations, operation_key
+from app.db.vk_storage.scoped import ChatRef
+from app.services.review import DEFAULT_REVIEW_TTL
+from app.services.strikes import DEFAULT_WARN_TTL
+from app.vk.transport.events import CHAT_BASE, ButtonPress, IncomingMessage
+
+LOCAL_CHOICES = {
+    "keep": "Проверка закрыта. Сообщение оставлено.",
+    "warn": "Предупреждение записано. Сообщение не удалено.",
+    "whitelist": "Участник добавлен в белый список исходной беседы.",
+}
+REVIEW_REPLY_TTL = 90
+
+
+class ReviewRecords(_SQLiteStore):
+    def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
+        super().__init__(path, clock=clock, busy_timeout_ms=5000)
+
+    @staticmethod
+    def _open(conn, now, source, destination, org_id, event_id):
+        src, dest = _chat(conn, source), _chat(conn, destination)
+        if (
+            src is None or dest is None or source.bot_id != destination.bot_id
+            or src["org_id"] != org_id or dest["org_id"] != org_id or org_id is None
+            or (src["log_channel_id"] or source.chat_id) != destination.chat_id
+        ):
+            return None
+        return conn.execute(
+            """SELECT * FROM events WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
+               AND org_id = ? AND id = ? AND action = 'review' AND created_at > ?""",
+            (source.bot_id, source.chat_id, org_id, event_id, now - DEFAULT_REVIEW_TTL),
+        ).fetchone()
+
+    async def open_author(
+        self, source: ChatRef, destination: ChatRef, org_id: int, event_id: int,
+    ) -> int | None:
+        def read(conn, now):
+            row = self._open(conn, now, source, destination, org_id, event_id)
+            return None if row is None else row["user_id"]
+
+        return await self._run(read, write=False)
+
+    async def settle(
+        self, claim: InboxClaim, source: ChatRef, destination: ChatRef, *,
+        org_id: int, event_id: int, actor: int, target: int, decision: str, menu_cmid: int,
+    ) -> bool:
+        event = claim.event
+        if (
+            decision not in LOCAL_CHOICES or not 0 < actor < CHAT_BASE
+            or not isinstance(event, (ButtonPress, IncomingMessage))
+            or event.native_author_id != actor or actor == target
+            or claim.group_id != destination.bot_id or event.bot_id != claim.group_id
+            or claim.peer_id != destination.native_peer_id or event.native_peer_id != claim.peer_id
+            or not 0 < menu_cmid < 2**63
+            or isinstance(event, ButtonPress) and event.cmid != menu_cmid
+            or isinstance(event, IncomingMessage) and (
+                event.reply is None or event.reply.native_peer_id != claim.peer_id
+                or event.reply.native_author_id != -claim.group_id or event.reply.cmid != menu_cmid
+            )
+        ):
+            return False
+
+        def write(conn: sqlite3.Connection, now: float) -> bool:
+            row = self._open(conn, now, source, destination, org_id, event_id)
+            deadline = claim.received_at + REVIEW_REPLY_TTL
+            if row is None or row["user_id"] != target or now >= deadline:
+                return False
+            if decision in {"warn", "whitelist"} and not 0 < target < CHAT_BASE:
+                return False
+            if decision == "warn" and conn.execute(
+                """SELECT 1 FROM immunities WHERE platform = 'vk' AND chat_id = ?
+                   AND user_id = ? AND "until" > ?""", (source.chat_id, target, int(now)),
+            ).fetchone() is not None:
+                return False
+            if not SQLiteInbox.finish_in_transaction(conn, now, claim):
+                return False
+            timestamp = int(now)
+            conn.execute(
+                "UPDATE events SET action = ? WHERE platform = 'vk' AND bot_id = ? "
+                "AND chat_id = ? AND org_id = ? AND id = ? AND action = 'review'",
+                (f"manual:{decision}", source.bot_id, source.chat_id, org_id, event_id),
+            )
+            if decision == "warn":
+                conn.execute(
+                    """INSERT INTO warnings(platform, chat_id, org_id, user_id, moderator_id,
+                                            rule_id, reason, created_at, expires_at)
+                       VALUES ('vk', ?, ?, ?, ?, ?, 'review', ?, ?)""",
+                    (source.chat_id, org_id, target, actor, row["rule_id"], timestamp,
+                     timestamp + DEFAULT_WARN_TTL),
+                )
+                conn.execute(
+                    """INSERT INTO punishments(platform, chat_id, org_id, user_id, kind, source,
+                                               moderator_id, reason, event_id, created_at)
+                       VALUES ('vk', ?, ?, ?, 'warn', 'manual', ?, 'review', ?, ?)""",
+                    (source.chat_id, org_id, target, actor, event_id, timestamp),
+                )
+            elif decision == "whitelist":
+                conn.execute(
+                    """INSERT INTO whitelist(platform, chat_id, user_id, added_by, reason,
+                                             created_at)
+                       VALUES ('vk', ?, ?, ?, 'review', ?)
+                       ON CONFLICT(platform, chat_id, user_id) DO NOTHING""",
+                    (source.chat_id, target, actor, timestamp),
+                )
+            # Confirmation contains no incident data and is enqueued only with the transition.
+            SQLiteOperations.put_in_transaction(
+                conn, now, claim.group_id,
+                operation_key("vk-review-reply", claim.delivery_key, decision, claim.peer_id),
+                peer_id=claim.peer_id, method="messages.send", deadline=deadline, max_attempts=1,
+                params={"peer_id": claim.peer_id, "message": LOCAL_CHOICES[decision],
+                        "disable_mentions": 1, "dont_parse_links": 1},
+            )
+            return True
+
+        return await self._run(write)

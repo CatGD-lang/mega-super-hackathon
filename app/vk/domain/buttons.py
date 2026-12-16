@@ -67,6 +67,7 @@ class ButtonSelection:
     review: ReviewTarget | None
     _event: IncomingMessage | ButtonPress = field(repr=False)
     _portal_taken: bool = field(default=False, init=False, repr=False, compare=False)
+    _review_authority: object | None = field(default=None, init=False, repr=False, compare=False)
 
     def take_portal(self, event: Event) -> Choice | None:
         """Transfer a resolved portal choice once, only for the same normalized event."""
@@ -125,6 +126,14 @@ class ButtonRegistry:
         self._menus: dict[tuple[int, int, ReviewTarget | None], _Menu] = {}
         self._inflight_reviews: set[ReviewTarget] = set()
         self._resolved_reviews: dict[ReviewTarget, float] = {}
+        self._review_authority = object()
+
+    def take_review(self, event: Event, selection: ButtonSelection) -> bool:
+        if (selection._event is not event
+                or selection._review_authority is not self._review_authority):
+            return False
+        object.__setattr__(selection, "_review_authority", None)
+        return True
 
     def _prune(self) -> None:
         now = self._clock()
@@ -136,13 +145,19 @@ class ButtonRegistry:
     def prepare(
         self, event: Event, choices: Sequence[Choice], *, review: ReviewTarget | None = None,
         actor_id: int | None = None, ttl: float | None = None, allow_callback: bool = True,
-        capabilities: ClientCapabilities | None = None,
+        capabilities: ClientCapabilities | None = None, shared_review: bool = False,
     ) -> PreparedMenu:
         """Prepare a prompt in event's peer, addressed to one identified human actor."""
-        actor_id = event.native_author_id if actor_id is None else actor_id
+        if shared_review:
+            if review is None or actor_id is not None or event.native_peer_id <= CHAT_BASE:
+                raise ValueError("Invalid shared review scope")
+            actor_id = 0  # shared presentation; actor must pass the fresh source-role check
+        else:
+            actor_id = event.native_author_id if actor_id is None else actor_id
         peer_id = event.native_peer_id
         if (
-            event.bot_id != self._bot_id or not _actor(actor_id) or not _positive(peer_id)
+            event.bot_id != self._bot_id or not (shared_review or _actor(actor_id))
+            or not _positive(peer_id)
             or (peer_id <= CHAT_BASE and peer_id != actor_id)
         ):
             raise ValueError("Invalid VK menu scope")
@@ -182,7 +197,7 @@ class ButtonRegistry:
             and "callback" in capabilities.button_actions
         ):
             mode = "callback"
-        elif capabilities.keyboard and "text" in capabilities.button_actions:
+        elif not shared_review and capabilities.keyboard and "text" in capabilities.button_actions:
             mode = "text"
         handles = tuple(secrets.token_urlsafe(16) for _ in choices) if mode != "number" else ()
         key = (actor_id, peer_id, review)
@@ -237,7 +252,8 @@ class ButtonRegistry:
         for key, menu in self._menus.items():
             if (
                 menu.cmid is not None and not menu.resolving and menu.mode == mode
-                and menu.actor_id == event.native_author_id and menu.peer_id == event.native_peer_id
+                and menu.actor_id in (0, event.native_author_id)
+                and menu.peer_id == event.native_peer_id
                 and (menu.review is None or menu.review not in self._inflight_reviews)
                 and (choice := self._match(menu, event, value)) is not None
             ):
@@ -263,6 +279,7 @@ class ButtonRegistry:
             # Collapse all presentation copies of this review within the runner.
             self._menus = {key: m for key, m in self._menus.items() if m.review != review}
             self._resolved_reviews[review] = self._clock() + DEFAULT_REVIEW_TTL
+            object.__setattr__(selected, "_review_authority", self._review_authority)
             return selected
         finally:
             self._inflight_reviews.discard(review)

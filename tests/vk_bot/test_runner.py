@@ -9,8 +9,10 @@ import pytest
 
 from app.db.database import connect, init_db
 from app.db.vk_storage.ingress import SQLiteInbox
+from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.operations import OperationStatus, SQLiteOperations, operation_key
-from app.db.vk_storage.scoped import ScopedStore
+from app.db.vk_storage.review import ReviewRecords
+from app.db.vk_storage.scoped import ScopedStore, UserRef
 from app.vk.config import ConfigError, VKConfig
 from app.vk.domain import commands
 from app.vk.domain.buttons import ButtonRegistry
@@ -19,6 +21,7 @@ from app.vk.domain.feed import FeedCapture
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalStore
+from app.vk.domain.review import Reviews
 from app.vk.domain.router import Router
 from app.vk.runner import RuntimePolicy, Workers, check_schema, run_vk
 from app.vk.transport.errors import VkAuthError, VkUnknownOutcome
@@ -306,3 +309,82 @@ async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_p
         _, payload = await send_one(workers, 822)
         assert payload["message"] == "На связи." and payload["peer_id"] == PEER
         assert (await workers.operations.get(7, "sanction")).status is OperationStatus.QUEUED
+
+
+@pytest.mark.parametrize("action,separate_log", [
+    ("keep", False), ("warn", True), ("whitelist", True),
+])
+async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, separate_log):
+    dest_peer = PEER + separate_log
+    case = {"keep": 0, "warn": 1, "whitelist": 2}[action]
+    policy = RuntimePolicy(frozenset({PEER, dest_peer}), True, True)
+    async with runtime(tmp_path, policy=policy) as (path, workers):
+        directory = Directory(workers.client, workers.store, clock=workers.clock)
+        records = ModerationRecords(path, clock=workers.clock)
+        reviews = Reviews(workers.store, directory, ReviewRecords(path, clock=workers.clock),
+                          peers=workers.policy.peers)
+        workers.handler = Router(
+            workers.store, directory, Moderator(workers.store, directory=directory, records=records,
+                                                clock=workers.clock),
+            PortalStore(path, bot_id=7, clock=workers.clock), reviews.buttons,
+            records=records, reviews=reviews,
+        )
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        destination = await workers.store.allocate_chat(dest_peer, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute("INSERT INTO portal_orgs VALUES (1, 17, 'org', 100, 'vk')")
+            await conn.execute("UPDATE chats SET org_id = 1 WHERE platform = 'vk'")
+            await conn.commit()
+        finally:
+            await conn.close()
+        if separate_log:
+            assert await workers.store.set_log_chat(source, destination)
+        await workers.store.update_chat(source, mode="review", first_message_action="review")
+        source_admin = False
+        provider_call = workers.client.call
+
+        async def call(method, params):
+            if method == "messages.getConversationMembers":
+                admin = source_admin if params["peer_id"] == PEER else True
+                return {"count": 3, "items": [
+                    {"member_id": 15, "is_admin": False, "is_owner": False},
+                    {"member_id": 17, "is_admin": admin, "is_owner": False},
+                    {"member_id": -7, "is_admin": True, "is_owner": False},
+                ]}
+            return await provider_call(method, params)
+
+        workers.client.call = call
+        caps = ClientCapabilities(True, True, ("callback",))
+        await workers.handle(await ingest(workers, message(capabilities=caps), "incident"))
+        incident, = await workers.store.recent_events(source)
+        assert incident.action == "review"
+        _, prompt = await send_one(workers, [{
+            "peer_id": dest_peer, "message_id": 900, "conversation_message_id": 20,
+        }])
+        assert "Инцидент" in prompt["message"] and prompt["peer_ids"] == [dest_peer]
+
+        def click(key):
+            if separate_log:
+                return message(native_peer_id=dest_peer, native_author_id=17, cmid=21,
+                               text=str(case + 1), reply=Quote(-7, "notice", dest_peer, 20))
+            button = json.loads(prompt["keyboard"])["buttons"][0][case]["action"]
+            return ButtonPress(bot_id=7, native_peer_id=PEER, native_author_id=17, cmid=20,
+                               event_id=key, payload_json=button["payload"])
+
+        workers.client.answer = 1
+        await workers.handle(await ingest(workers, click("denied"), "denied"))
+        assert (await workers.store.get_event(source, incident.id)).action == "review"
+        source_admin = True
+        await workers.handle(await ingest(workers, click("allowed"), "allowed"))
+        await workers.handle(await ingest(workers, click("replayed"), "replayed"))
+        assert (await workers.store.get_event(source, incident.id)).action == f"manual:{action}"
+        assert await workers.store.count_warnings(source, UserRef("vk", 15), now=100) == (
+            action == "warn"
+        )
+        assert await workers.store.is_whitelisted(source, UserRef("vk", 15)) == (
+            action == "whitelist"
+        )
+        _, confirmation = await send_one(workers, 901)
+        assert confirmation["peer_id"] == dest_peer
+        assert await workers.operations.claim(7, ttl_seconds=1) is None

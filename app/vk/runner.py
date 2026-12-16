@@ -20,17 +20,18 @@ import aiosqlite
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox
 from app.db.vk_storage.moderation import ModerationRecords
-from app.db.vk_storage.operations import OperationStatus, SQLiteOperations
+from app.db.vk_storage.operations import OperationStatus, SQLiteOperations, operation_key
+from app.db.vk_storage.review import ReviewRecords
 from app.db.vk_storage.scoped import ChatRef, PeerKind, ScopedStore
 from app.services.feed_delivery import FeedPublisher
 from app.utils.settings import DEFAULT_SITE_URL, ConfigError
 from app.vk.config import VKConfig
-from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.delivery import (
     REPLY_TTL,
     Client,
     MenuReply,
     ReplyQueue,
+    ReviewNotice,
     delivered_cmid,
     neutral_ack,
     reply_key,
@@ -40,6 +41,7 @@ from app.vk.domain.feed_actions import FeedActionConsumer
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
+from app.vk.domain.review import Reviews
 from app.vk.domain.router import Response, Router
 from app.vk.transport.capabilities import probe_readiness
 from app.vk.transport.client import VkClient
@@ -215,6 +217,8 @@ class Workers:
             response = await self.handler(claim, chat)
             if isinstance(response, PortalReply):
                 await self._send_sensitive(claim, response)
+            elif isinstance(response, ReviewNotice):
+                await self._queue_review_notice(claim, response)
             elif event.native_author_id > 0:
                 menu = response[0] if response and isinstance(response[0], MenuReply) else None
                 key = reply_key(claim, 0) if menu is not None else None
@@ -231,6 +235,26 @@ class Workers:
                 await self.inbox.finish(claim)
         else:
             await self.inbox.finish(claim)
+
+    async def _queue_review_notice(self, claim: InboxClaim, notice: ReviewNotice) -> None:
+        # A committed review is authoritative; this short-lived notification is best effort.
+        deadline = claim.received_at + REPLY_TTL
+        if notice.peer_id not in self.policy.peers or deadline <= self.clock():
+            return
+        key = operation_key("vk-review-notice", str(notice.event_id), "send", notice.peer_id)
+        self._menus[key] = (deadline, notice.menu)
+        params = dict(peer_ids=[notice.peer_id], message=notice.menu.text,
+                      dont_parse_links=1, disable_mentions=1)
+        if notice.menu.keyboard is not None:
+            params["keyboard"] = notice.menu.keyboard
+        try:
+            await self.operations.put(
+                self.group_id, key, peer_id=notice.peer_id, method="messages.send", params=params,
+                deadline=deadline, max_attempts=1,
+            )
+        except BaseException:
+            self._menus.pop(key, None)
+            raise
 
     async def _send_sensitive(self, claim: InboxClaim, reply: PortalReply) -> None:
         peer = claim.peer_id
@@ -301,6 +325,9 @@ class Workers:
             if stop.is_set():
                 await self.operations.release_claim(claim)
                 return
+            menu_entry = self._menus.get(op.operation_key)
+            if allowed and menu_entry is not None and menu_entry[1].authorize is not None:
+                allowed = await menu_entry[1].authorize()
             dispatch = await self.operations.begin_dispatch(claim)
             if dispatch is None:
                 continue
@@ -418,12 +445,14 @@ async def run_vk(
                 if policy.commands:
                     directory = Directory(client, store)
                     records = ModerationRecords(config.database_path)
+                    reviews = Reviews(store, directory, ReviewRecords(config.database_path),
+                                      peers=policy.peers)
                     handler = Router(
                         store, directory, Moderator(store, directory=directory, records=records),
                         PortalStore(config.database_path, bot_id=group_id,
                                     site_url=os.getenv("SITE_URL") or DEFAULT_SITE_URL),
-                        ButtonRegistry(bot_id=group_id), shortname=policy.shortname,
-                        records=records,
+                        reviews.buttons, shortname=policy.shortname, records=records,
+                        reviews=reviews,
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,
