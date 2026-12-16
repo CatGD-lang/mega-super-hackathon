@@ -580,6 +580,52 @@ async def test_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monkeypat
         assert [row.action for row in events] == (["staff:added"] if staff else [])
 
 
+async def test_statistics_and_review_pages_use_org_and_ttl_before_limiting(tmp_path):
+    async with runtime(tmp_path) as (path, workers):
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        other = await workers.store.allocate_chat(PEER + 1, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute(
+                "INSERT INTO portal_orgs(id, name, created_at, owner_telegram_id) "
+                "VALUES (9, 'destination', 1, 21)",
+            )
+            await conn.execute("UPDATE chats SET org_id=9 WHERE chat_id=?", (source.chat_id,))
+            await conn.executemany(
+                """INSERT INTO events(platform, bot_id, chat_id, org_id, verdict, action,
+                                      rule_id, created_at)
+                   VALUES ('vk', 7, ?, ?, ?, ?, 'manual', ?)""",
+                [(source.chat_id, 9, "allow", "none", 100)] * 510 + [
+                    (source.chat_id, 9, "review", "review", 89),
+                    (source.chat_id, 9, "review", "review", 90),  # at TTL cutoff
+                    (source.chat_id, 9, "review", "review", 91),
+                    (source.chat_id, 9, "block", "review", 92),
+                    (source.chat_id, 9, "review", "manual:keep", 93),
+                    (source.chat_id, None, "review", "review", 99),  # previous scope
+                    (other.chat_id, 9, "review", "review", 99),
+                ],
+            )
+            await conn.executemany(
+                """INSERT INTO warnings(platform, chat_id, org_id, user_id, created_at, expires_at)
+                   VALUES ('vk', ?, ?, 15, 10, ?)""",
+                [(source.chat_id, 9, 101), (source.chat_id, 9, 100), (source.chat_id, None, 101)],
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+        _, verdicts, warnings, reasons = await workers.store.chat_statistics(source, now=100)
+        assert verdicts == {"allow": 510, "review": 4, "block": 1}
+        assert warnings == 1 and reasons == [("manual", 515)]
+        count, page, entries = await workers.store.open_reviews(
+            source, page=1, page_size=1, after=90,
+        )
+        assert (count, page, [row.created_at for row in entries]) == (2, 1, [92])
+        count, page, entries = await workers.store.open_reviews(
+            source, page=99, page_size=1, after=90,
+        )
+        assert (count, page, [row.created_at for row in entries]) == (2, 2, [91])
+
+
 async def test_manual_warning_is_local_and_replay_safe(tmp_path, monkeypatch):
     async with runtime(tmp_path) as (path, workers):
         monkeypatch.setattr(commands, "monotonic", workers.clock)

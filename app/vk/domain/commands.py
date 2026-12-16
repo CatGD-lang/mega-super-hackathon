@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections import Counter, OrderedDict
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -27,6 +27,7 @@ from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, ScopeErro
 from app.middlewares.throttle import DEFAULT_INTERVAL, DEFAULT_MAX_KEYS
 from app.services.branding import DEFAULT_NAME, normalize_name
 from app.services.chat_rules import CLEAR_WORDS, normalize_text, render_rules_html
+from app.services.review import DEFAULT_REVIEW_TTL
 from app.services.staff import AUDITOR, MODERATOR, parse_role
 from app.texts import ru
 from app.utils.duration import parse_duration
@@ -51,7 +52,6 @@ MAX_USER = 2**52 - 1
 PAGE_SIZE = 10
 EXPORT_ROW_LIMIT = 5000
 REASON_MAX = 200
-RECENT_LIMIT = 500  # Scope port has no cursor/aggregate; label every bounded sample.
 _VERDICTS = {"allow": "разрешено", "review": "нужна проверка", "block": "блокировка"}
 HIDDEN = CommandSpec("change_name", access=Access.ADMIN, scope=Scope.PRIVATE, args="<имя>")
 _WORDS = {
@@ -508,32 +508,25 @@ def render_check(verdict: Verdict) -> Reply:
 
 
 async def _stats(chat: ChatRef, store: ScopedStore) -> Reply:
-    rows = await store.recent_events(chat, limit=RECENT_LIMIT)
-    verdicts = Counter(row.verdict for row in rows)
-    rules = Counter(row.rule_id for row in rows if row.rule_id)
+    mode, verdicts, warnings, rules = await store.chat_statistics(chat, now=int(time()))
+    label = {"off": "выключена", "review": "ручная проверка", "auto": "автоматическая"}
     return (
-        f"Статистика по последним {len(rows)} событиям (до {RECENT_LIMIT})",
-        *(f"{label.capitalize()}: {verdicts[key]}" for key, label in _VERDICTS.items()),
+        f"Модерация: {label.get(mode, 'неизвестно')}. Событий: {sum(verdicts.values())}.",
+        *(f"{label.capitalize()}: {verdicts.get(key, 0)}" for key, label in _VERDICTS.items()),
+        f"Активные предупреждения: {warnings}.",
         "Частые причины:",
-        *(f"{_reason(rule)} — {count}" for rule, count in rules.most_common(3)),
-        "Общий счётчик активных предупреждений недоступен.",
+        *(f"{_reason(rule)} — {count}" for rule, count in rules),
     )
 
 
 async def _queue(page: int, chat: ChatRef, store: ScopedStore) -> Reply:
-    recent = await store.recent_events(chat, limit=RECENT_LIMIT)
-    cases = [
-        item for item in recent
-        if item.verdict == "review" and not item.action.lower().startswith("manual:")
-    ]
-    window = f"последние {len(recent)} событий (до {RECENT_LIMIT})"
-    if not cases:
-        return (f"Нет открытых случаев в выборке: {window}.",)
-    pages = (len(cases) + PAGE_SIZE - 1) // PAGE_SIZE
-    page = max(1, min(pages, page))
-    start = (page - 1) * PAGE_SIZE
-    return (f"Очередь {page}/{pages} · {len(cases)} случаев · {window}",
-            *map(_entry, cases[start:start + PAGE_SIZE]))
+    count, page, cases = await store.open_reviews(
+        chat, page=page, page_size=PAGE_SIZE, after=time() - DEFAULT_REVIEW_TTL,
+    )
+    if not count:
+        return ("Нет открытых случаев в этой беседе.",)
+    pages = (count + PAGE_SIZE - 1) // PAGE_SIZE
+    return (f"Очередь {page}/{pages} · {count} случаев", *map(_entry, cases))
 
 
 async def _status(target: UserRef, chat: ChatRef, store: ScopedStore) -> Reply:

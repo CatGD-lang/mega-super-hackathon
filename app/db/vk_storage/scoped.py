@@ -595,6 +595,68 @@ class ScopedStore:
             ),
         )
 
+    async def open_reviews(
+        self, chat: ChatRef, *, page: int, page_size: int, after: float,
+    ) -> tuple[int, int, list[Event]]:
+        if not 1 <= page_size <= 100:
+            raise ValueError("Invalid VK review page size")
+
+        async def read(c: int) -> tuple[int, int, list[Event]]:
+            # One snapshot: old cases in a moved chat and elapsed cases are not actionable.
+            scope, args = self._events._scope(c, self._bot_id)
+            scope += " AND action = 'review' AND created_at > ?"
+            params = (*args, after)
+            await self._conn.execute("BEGIN")
+            try:
+                async with self._conn.execute(
+                    f"SELECT count(*) FROM events WHERE {scope}", params,
+                ) as cursor:
+                    count = (await cursor.fetchone())[0]
+                page_number = max(1, min((count + page_size - 1) // page_size, page))
+                async with self._conn.execute(
+                    f"SELECT {self._events._COLUMNS} FROM events WHERE {scope} "
+                    "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (*params, page_size, (page_number - 1) * page_size),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+                return count, page_number, [Event.from_row(row) for row in rows]
+            finally:
+                await self._conn.rollback()
+
+        return await self._run(chat, read)
+
+    async def chat_statistics(
+        self, chat: ChatRef, *, now: int,
+    ) -> tuple[str, dict[str, int], int, list[tuple[str, int]]]:
+        async def read(c: int) -> tuple[str, dict[str, int], int, list[tuple[str, int]]]:
+            scope, params = self._events._scope(c, self._bot_id)
+            await self._conn.execute("BEGIN")
+            try:
+                row = await self._chats.get(c)
+                if row is None:
+                    raise ScopeError("VK chat no longer exists")
+                async with self._conn.execute(
+                    f"SELECT verdict, count(*) FROM events WHERE {scope} GROUP BY verdict", params,
+                ) as cursor:
+                    counts = dict(map(tuple, await cursor.fetchall()))
+                async with self._conn.execute(
+                    """SELECT count(*) FROM warnings WHERE platform = 'vk' AND chat_id = ?
+                       AND org_id IS ? AND revoked_at IS NULL
+                       AND (expires_at IS NULL OR expires_at > ?)""", (c, row.org_id, now),
+                ) as cursor:
+                    warnings = (await cursor.fetchone())[0]
+                async with self._conn.execute(
+                    f"SELECT rule_id, count(*) AS n FROM events WHERE {scope} "
+                    "AND rule_id IS NOT NULL GROUP BY rule_id ORDER BY n DESC, rule_id LIMIT 3",
+                    params,
+                ) as cursor:
+                    rules = [(rule, count) for rule, count in await cursor.fetchall()]
+                return row.mode, counts, warnings, rules
+            finally:
+                await self._conn.rollback()
+
+        return await self._run(chat, read)
+
     async def mark_event_action(self, chat: ChatRef, event_id: int, action: str) -> bool:
         return await self._run(
             chat,
