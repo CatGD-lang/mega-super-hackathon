@@ -23,6 +23,7 @@ from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
+from app.vk.domain.roster import Roster
 from app.vk.domain.settings import ChatSettings, SettingsChange, StopwordArgs
 from app.vk.domain.warnings import Warnings
 from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
@@ -38,6 +39,7 @@ class Router:
         rules: ChatRules | None = None, rating: ChatRating | None = None,
         warnings: Warnings | None = None,
         chat_settings: ChatSettings | None = None,
+        roster: Roster | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -51,6 +53,7 @@ class Router:
         self._rating = rating
         self._warnings = warnings
         self._chat_settings = chat_settings
+        self._roster = roster
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -142,6 +145,14 @@ class Router:
         async def local_write(
             parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
         ) -> tuple[str, ...] | None:
+            if self._roster is not None and isinstance(parsed.args, TargetArgs) and (
+                parsed.name in {"staffadd", "staffdel"}
+                or parsed.name == "wl" and parsed.args.operation != "list"
+            ):
+                return await self._roster.change(
+                    claim, source, parsed.name, parsed.args,
+                    expected_org=settings.org_id, access=access,
+                )
             if self._chat_settings is not None and isinstance(parsed.args, SettingsChange):
                 if await self._chat_settings.change(
                     claim, source, parsed.name, parsed.args, expected_org=settings.org_id,

@@ -25,6 +25,7 @@ from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
+from app.vk.domain.roster import Roster
 from app.vk.domain.router import Router
 from app.vk.domain.settings import ChatSettings
 from app.vk.domain.warnings import Warnings
@@ -267,6 +268,7 @@ def install_router(path, workers):
         rating=ChatRating(path, bot_id=7, clock=workers.clock),
         warnings=Warnings(path, directory, clock=workers.clock),
         chat_settings=ChatSettings(path, clock=workers.clock),
+        roster=Roster(path, directory, clock=workers.clock),
     )
 
 
@@ -513,7 +515,9 @@ async def test_rating_uses_vk_history_and_checks_switch_before_parse(tmp_path, m
         assert "Использование" in await command("/rating malformed target", 6)
 
 
-@pytest.mark.parametrize("text", ["/off", "/stopword add Fixture"])
+@pytest.mark.parametrize("text", [
+    "/off", "/stopword add Fixture", "/staffadd 16 auditor", "/wl add -9",
+])
 @pytest.mark.parametrize("race", ["expired", "moved", "enqueue_failed", "none"])
 async def test_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monkeypatch, race, text):
     async with runtime(tmp_path) as (path, workers):
@@ -521,12 +525,15 @@ async def test_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monkeypat
         install_router(path, workers)
         source = await workers.store.allocate_chat(PEER, "conversation")
         await workers.store.update_chat(source, mode="auto")
+        calls = 0
 
         async def call(method, params):
+            nonlocal calls
+            calls += 1
             assert (method, params["peer_id"]) == ("messages.getConversationMembers", PEER)
-            if race == "expired":
+            if race == "expired" and calls == 1:
                 workers.clock.now += 45
-            if race == "moved":
+            if race == "moved" and calls == 1:
                 conn = await connect(path)
                 try:
                     await conn.execute(
@@ -539,7 +546,9 @@ async def test_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monkeypat
                     await conn.commit()
                 finally:
                     await conn.close()
-            return {"count": 1, "items": [{"member_id": 15, "is_admin": True}]}
+            return {"count": 2, "items": [
+                {"member_id": 15, "is_admin": True}, {"member_id": 16},
+            ]}
 
         workers.client.call = call
         claim = await ingest(workers, message(text=text))
@@ -562,6 +571,13 @@ async def test_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monkeypat
             assert [item.options["words"] for item in filters] == [["fixture"]]
         else:
             assert not filters
+        staff = await workers.store.get_staff_role(source, UserRef("vk", 16))
+        assert staff == ("auditor" if race == "none" and text.startswith("/staffadd") else None)
+        rows = await workers.store.list_whitelist(source)
+        expected = [-9] if race == "none" and text.startswith("/wl") else []
+        assert [row.user_id for row in rows] == expected
+        events = await workers.store.recent_events(source)
+        assert [row.action for row in events] == (["staff:added"] if staff else [])
 
 
 async def test_manual_warning_is_local_and_replay_safe(tmp_path, monkeypatch):
