@@ -11,6 +11,7 @@ from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.commands import (
     ParsedCommand,
     RatingSetting,
+    SanctionArgs,
     TargetArgs,
     dispatch_command,
     match_command,
@@ -22,6 +23,7 @@ from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
+from app.vk.domain.warnings import Warnings
 from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
 
 Response = tuple[str | MenuReply, ...] | PortalReply | ReviewNotice
@@ -33,6 +35,7 @@ class Router:
         portal: PortalStore, buttons: ButtonRegistry, *, shortname: str | None = None,
         records: ModerationRecords | None = None, reviews: Reviews | None = None,
         rules: ChatRules | None = None, rating: ChatRating | None = None,
+        warnings: Warnings | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -44,6 +47,7 @@ class Router:
         self._reviews = reviews
         self._rules = rules
         self._rating = rating
+        self._warnings = warnings
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -125,6 +129,11 @@ class Router:
                     return await self._rating.lookup(message, source, parsed.args)
                 if parsed.name == "ratingsettings" and isinstance(parsed.args, RatingSetting):
                     return await self._rating.configure(claim, source, parsed.args)
+            if self._warnings is not None and (
+                parsed.name == "warn" and isinstance(parsed.args, SanctionArgs)
+                or parsed.name == "unwarn" and isinstance(parsed.args, TargetArgs)
+            ):
+                return await self._warnings.apply(claim, source, parsed.args)
             return await self._preview(parsed, message, source)
 
         result = await dispatch_command(

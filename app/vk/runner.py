@@ -45,6 +45,7 @@ from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
 from app.vk.domain.router import Response, Router
+from app.vk.domain.warnings import Warnings
 from app.vk.transport.capabilities import probe_readiness
 from app.vk.transport.client import VkClient
 from app.vk.transport.errors import VkAuthError, VkError, VkFatalError, VkTransientError
@@ -465,6 +466,7 @@ async def run_vk(
                         reviews.buttons, shortname=policy.shortname, records=records,
                         reviews=reviews, rules=ChatRules(config.database_path),
                         rating=ChatRating(config.database_path, bot_id=group_id),
+                        warnings=Warnings(config.database_path, directory),
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,

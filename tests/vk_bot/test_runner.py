@@ -26,6 +26,7 @@ from app.vk.domain.portal import PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
 from app.vk.domain.router import Router
+from app.vk.domain.warnings import Warnings
 from app.vk.runner import RuntimePolicy, Workers, check_schema, run_vk
 from app.vk.transport.errors import VkAuthError, VkUnknownOutcome
 from app.vk.transport.events import (
@@ -263,6 +264,7 @@ def install_router(path, workers):
         records=ModerationRecords(path, clock=workers.clock),
         rules=ChatRules(path, clock=workers.clock),
         rating=ChatRating(path, bot_id=7, clock=workers.clock),
+        warnings=Warnings(path, directory, clock=workers.clock),
     )
 
 
@@ -507,6 +509,53 @@ async def test_rating_uses_vk_history_and_checks_switch_before_parse(tmp_path, m
         assert "не поддерживается" in await command("/ratingsettings join on", 4)
         assert "включён" in await command("/ratingsettings lookup on", 5)
         assert "Использование" in await command("/rating malformed target", 6)
+
+
+async def test_manual_warning_is_local_and_replay_safe(tmp_path, monkeypatch):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        await workers.store.update_chat(source, max_warnings=1)
+        provider_call = workers.client.call
+        protected = True
+
+        async def call(method, params):
+            if method == "messages.getConversationMembers":
+                assert params["peer_id"] == PEER
+                return {"count": 3, "items": [
+                    {"member_id": -7, "is_admin": True}, {"member_id": 15, "is_admin": True},
+                    {"member_id": 16, "is_admin": protected, "is_owner": False},
+                ]}
+            assert method == "messages.send"
+            return await provider_call(method, params)
+
+        workers.client.call = call
+
+        async def command(text, seq):
+            workers.clock.now += 3
+            claim = await ingest(workers, message(
+                text=text, cmid=seq, reply=Quote(16, "original", PEER, 5),
+            ), f"warn-command-{seq}")
+            await workers.handle(claim)
+            await workers.handle(claim)
+            _, answer = await send_one(workers, 701)
+            return answer["message"]
+
+        assert "не удалось" in (await command("/warn", 6)).lower()
+        protected = False
+        assert "применён только варн" in await command("/warn fixture reason", 7)
+        conn = await connect(path)
+        try:
+            assert [tuple(row) for row in await conn.execute_fetchall(
+                "SELECT user_id, message_id, action FROM events",
+            )] == [(16, 5, "manual:warn")]
+            assert "Снято активных предупреждений: 1" in await command("/unwarn", 8)
+            assert [tuple(row) for row in await conn.execute_fetchall(
+                "SELECT kind, revoked_at IS NOT NULL FROM punishments",
+            )] == [("warn", 1)]
+        finally:
+            await conn.close()
 
 
 async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_path):
