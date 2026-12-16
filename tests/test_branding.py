@@ -84,7 +84,7 @@ async def test_hidden_command_changes_all_site_pages_and_telegram(
             )).status_code == 304
 
             await dispatcher.feed_update(bot, update("/start", user_id=42))
-            assert f"<b>{escape(NAME)}</b>" in send.await_args.args[1].text
+            assert send.await_args.args[1].text.startswith(f"<b>{escape(NAME)}")
             await dispatcher.feed_update(bot, update("/help", user_id=43))
             assert "/change_name" not in send.await_args.args[1].text
 
