@@ -513,8 +513,9 @@ async def test_rating_uses_vk_history_and_checks_switch_before_parse(tmp_path, m
         assert "Использование" in await command("/rating malformed target", 6)
 
 
+@pytest.mark.parametrize("text", ["/off", "/stopword add Fixture"])
 @pytest.mark.parametrize("race", ["expired", "moved", "enqueue_failed", "none"])
-async def test_chat_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monkeypatch, race):
+async def test_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monkeypatch, race, text):
     async with runtime(tmp_path) as (path, workers):
         monkeypatch.setattr(commands, "monotonic", workers.clock)
         install_router(path, workers)
@@ -541,7 +542,7 @@ async def test_chat_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monk
             return {"count": 1, "items": [{"member_id": 15, "is_admin": True}]}
 
         workers.client.call = call
-        claim = await ingest(workers, message(text="/off"))
+        claim = await ingest(workers, message(text=text))
         if race == "enqueue_failed":
             def fail(*args, **kwargs):
                 raise RuntimeError("could not enqueue")
@@ -554,10 +555,13 @@ async def test_chat_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monk
             await workers.handle(claim)
         settings = await workers.store.get_chat(source)
         queued = await workers.operations.claim(7, ttl_seconds=1)
-        if race == "none":
-            assert settings.mode == "off" and queued is not None
+        filters = await workers.store.list_filters(source)
+        assert (queued is not None) == (race == "none")
+        assert settings.mode == ("off" if race == "none" and text == "/off" else "auto")
+        if race == "none" and text.startswith("/stopword"):
+            assert [item.options["words"] for item in filters] == [["fixture"]]
         else:
-            assert settings.mode == "auto" and queued is None
+            assert not filters
 
 
 async def test_manual_warning_is_local_and_replay_safe(tmp_path, monkeypatch):

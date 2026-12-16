@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import time
@@ -11,11 +12,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
+from app.analysis.stopwords import DETECTOR_NAME
 from app.db.contract.models import Chat, ChatFilter
-from app.db.vk_storage.ingress import InboxClaim, _SQLiteStore
+from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.moderation import _chat, _check_message
 from app.db.vk_storage.scoped import ChatRef, ScopedStore
-from app.services.stopwords import AddStatus, StopwordService
+from app.services.stopwords import (
+    AddStatus,
+    StopwordService,
+    plan_add,
+    plan_remove,
+    read_stopwords,
+    stopword_options,
+)
 from app.services.warn_settings import parse_warn_action, parse_warn_limit
 from app.utils.duration import parse_duration
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
@@ -46,6 +55,11 @@ _WRITABLE_FIELDS = {
     "warnaction": {"limit_action", "limit_duration"}, "dellog": {"log_channel_id"},
 }
 _STOPWORD_LOCKS: WeakKeyDictionary[ScopedStore, Lock] = WeakKeyDictionary()
+_ADD_TEXT = {
+    AddStatus.ADDED: "Стоп-слово добавлено.",
+    AddStatus.DUPLICATE: "Стоп-слово уже в списке.",
+    AddStatus.LIMIT: "Достигнут предел списка стоп-слов.",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +212,57 @@ class ChatSettings(_SQLiteStore):
         await self._run(write)
         return True
 
+    async def stopword(
+        self, claim: InboxClaim, chat: ChatRef, args: StopwordArgs, *, expected_org: int | None,
+    ) -> bool:
+        if args.operation not in {"add", "remove"} and args.score is None:
+            return False
+        if not _check_message(claim, chat) or not is_human(claim.event.native_author_id):
+            return True
+
+        def write(conn: sqlite3.Connection, now: float) -> None:
+            chat_row = _chat(conn, chat)
+            if (chat_row is None or chat_row["org_id"] != expected_org
+                    or now >= claim.received_at + REPLY_TTL
+                    or not SQLiteInbox.owns_in_transaction(conn, now, claim)):
+                return
+            data = conn.execute(
+                """SELECT chat_id, detector, enabled, weight, threshold, options_json
+                   FROM chat_filters WHERE platform = 'vk' AND chat_id = ? AND detector = ?""",
+                (chat.chat_id, DETECTOR_NAME),
+            ).fetchone()
+            row = ChatFilter.from_row(data) if data is not None else None
+            current = read_stopwords(row)
+            options = None
+            if args.operation == "add":
+                result = plan_add(current, args.word)
+                text = _ADD_TEXT[result.status]
+                if result.status is AddStatus.ADDED:
+                    options = stopword_options(row, (*current.words, result.word), current.score)
+            elif args.operation == "remove":
+                word = plan_remove(current, args.word)
+                text = "Стоп-слово удалено." if word else "Стоп-слово не найдено."
+                if word is not None:
+                    words = tuple(item for item in current.words if item != word)
+                    options = stopword_options(row, words, current.score)
+            else:
+                assert args.operation == "weight" and args.score is not None
+                options = stopword_options(row, current.words, args.score)
+                text = f"Вес стоп-слов: {args.score}."
+            committed = ReplyQueue.complete_in_transaction(conn, now, claim, (text,))
+            if committed and options is not None:
+                conn.execute(
+                    """INSERT INTO chat_filters(platform, chat_id, detector, options_json)
+                       VALUES ('vk', ?, ?, ?)
+                       ON CONFLICT(platform, chat_id, detector) DO UPDATE
+                       SET options_json = excluded.options_json""",
+                    (chat.chat_id, DETECTOR_NAME, json.dumps(options, ensure_ascii=False,
+                                                            sort_keys=True)),
+                )
+
+        await self._run(write)
+        return True
+
 
 async def apply_setting(
     name: str, change: SettingsChange, chat: ChatRef, store: ScopedStore,
@@ -268,11 +333,7 @@ async def apply_stopword(args: StopwordArgs, chat: ChatRef, store: ScopedStore) 
         cid = chat.chat_id
         if args.operation == "add":
             result = await service.add(cid, args.word)
-            return ({
-                AddStatus.ADDED: "Стоп-слово добавлено.",
-                AddStatus.DUPLICATE: "Стоп-слово уже в списке.",
-                AddStatus.LIMIT: "Достигнут предел списка стоп-слов.",
-            }[result.status],)
+            return (_ADD_TEXT[result.status],)
         if args.operation == "remove":
             removed = await service.remove(cid, args.word)
             return ("Стоп-слово удалено." if removed else "Стоп-слово не найдено.",)

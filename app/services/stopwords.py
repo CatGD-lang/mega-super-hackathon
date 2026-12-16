@@ -45,7 +45,7 @@ class StopwordList:
     score: int = DEFAULT_SCORE
 
 
-def _read(row: ChatFilter | None) -> StopwordList:
+def read_stopwords(row: ChatFilter | None) -> StopwordList:
     if row is None:
         return StopwordList()
     raw_words = row.options.get("words")
@@ -56,6 +56,30 @@ def _read(row: ChatFilter | None) -> StopwordList:
     return StopwordList(words=words, score=score)
 
 
+def plan_add(current: StopwordList, raw: str) -> AddResult:
+    word = normalize_stopword(raw)
+    if word in current.words:
+        return AddResult(AddStatus.DUPLICATE, word)
+    if len(current.words) >= MAX_WORDS:
+        return AddResult(AddStatus.LIMIT, word)
+    return AddResult(AddStatus.ADDED, word)
+
+
+def plan_remove(current: StopwordList, raw: str) -> str | None:
+    try:
+        word = normalize_stopword(raw)
+    except StopwordError:
+        return None
+    return word if word in current.words else None
+
+
+def stopword_options(row: ChatFilter | None, words: tuple[str, ...], score: int) -> dict:
+    if not MIN_SCORE <= score <= MAX_SCORE:
+        raise ValueError(f"вес вне {MIN_SCORE}..{MAX_SCORE}: {score}")
+    options = dict(row.options) if row is not None else {}
+    return {**options, "words": list(words), "score": score}
+
+
 class StopwordService:
     """Чтение и изменение стоп-слов одного чата."""
 
@@ -63,39 +87,33 @@ class StopwordService:
         self.filters = filters
 
     async def get(self, chat_id: int) -> StopwordList:
-        return _read(await self.filters.get(chat_id, DETECTOR_NAME))
+        return read_stopwords(await self.filters.get(chat_id, DETECTOR_NAME))
 
     async def detector_for(self, chat_id: int) -> StopwordsDetector | None:
         """Детектор чата; ``None``, если слов нет (конвейер ничего не добавляет)."""
         row = await self.filters.get(chat_id, DETECTOR_NAME)
         if row is not None and not row.enabled:
             return None
-        current = _read(row)
+        current = read_stopwords(row)
         if not current.words:
             return None
         return build_detector(current.words, current.score)
 
     async def add(self, chat_id: int, raw: str) -> AddResult:
         """Добавить слово; ``StopwordError`` — слово не годится."""
-        word = normalize_stopword(raw)
         row = await self.filters.get(chat_id, DETECTOR_NAME)
-        current = _read(row)
-        if word in current.words:
-            return AddResult(AddStatus.DUPLICATE, word)
-        if len(current.words) >= MAX_WORDS:
-            return AddResult(AddStatus.LIMIT, word)
-        await self._save(chat_id, row, (*current.words, word), current.score)
-        return AddResult(AddStatus.ADDED, word)
+        current = read_stopwords(row)
+        result = plan_add(current, raw)
+        if result.status is AddStatus.ADDED:
+            await self._save(chat_id, row, (*current.words, result.word), current.score)
+        return result
 
     async def remove(self, chat_id: int, raw: str) -> str | None:
         """Убрать слово; вернуть нормализованную форму, если оно было в списке."""
-        try:
-            word = normalize_stopword(raw)
-        except StopwordError:
-            return None
         row = await self.filters.get(chat_id, DETECTOR_NAME)
-        current = _read(row)
-        if word not in current.words:
+        current = read_stopwords(row)
+        word = plan_remove(current, raw)
+        if word is None:
             return None
         remaining = tuple(w for w in current.words if w != word)
         await self._save(chat_id, row, remaining, current.score)
@@ -106,7 +124,7 @@ class StopwordService:
         if not MIN_SCORE <= score <= MAX_SCORE:
             raise ValueError(f"вес вне {MIN_SCORE}..{MAX_SCORE}: {score}")
         row = await self.filters.get(chat_id, DETECTOR_NAME)
-        await self._save(chat_id, row, _read(row).words, score)
+        await self._save(chat_id, row, read_stopwords(row).words, score)
 
     async def _save(
         self,
@@ -115,14 +133,11 @@ class StopwordService:
         words: tuple[str, ...],
         score: int,
     ) -> None:
-        options = dict(row.options) if row is not None else {}
-        options["words"] = list(words)
-        options["score"] = score
         await self.filters.upsert(
             chat_id,
             DETECTOR_NAME,
             enabled=row.enabled if row is not None else True,
             weight=row.weight if row is not None else 1.0,
             threshold=row.threshold if row is not None else None,
-            options=options,
+            options=stopword_options(row, words, score),
         )

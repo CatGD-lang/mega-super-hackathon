@@ -23,7 +23,7 @@ from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
-from app.vk.domain.settings import ChatSettings, SettingsChange
+from app.vk.domain.settings import ChatSettings, SettingsChange, StopwordArgs
 from app.vk.domain.warnings import Warnings
 from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
 
@@ -145,6 +145,11 @@ class Router:
             if self._chat_settings is not None and isinstance(parsed.args, SettingsChange):
                 if await self._chat_settings.change(
                     claim, source, parsed.name, parsed.args, expected_org=settings.org_id,
+                ):
+                    return ()
+            if self._chat_settings is not None and isinstance(parsed.args, StopwordArgs):
+                if await self._chat_settings.stopword(
+                    claim, source, parsed.args, expected_org=settings.org_id,
                 ):
                     return ()
             return None
