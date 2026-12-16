@@ -553,3 +553,6 @@ async def test_lastlog_empty_and_usage(db: aiosqlite.Connection) -> None:
 
     await cmd_lastlog(message, CommandObject(args="abc"), FakeBot(), repos)  # type: ignore[arg-type]
     assert message.answers[-1] == ru.LASTLOG_USAGE
+
+    await cmd_lastlog(message, CommandObject(args="²"), FakeBot(), repos)  # type: ignore[arg-type]
+    assert message.answers == [ru.LASTLOG_EMPTY, ru.LASTLOG_USAGE, ru.LASTLOG_USAGE]

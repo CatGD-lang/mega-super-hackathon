@@ -632,7 +632,7 @@ async def cmd_lastlog(
         return
 
     raw = (command.args or "").strip()
-    if raw and not raw.isdigit():
+    if raw and not raw.isdecimal():
         await message.answer(ru.LASTLOG_USAGE)
         return
     limit = max(1, min(int(raw), LASTLOG_MAX)) if raw else LASTLOG_DEFAULT
