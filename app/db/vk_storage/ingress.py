@@ -326,11 +326,17 @@ class SQLiteInbox(_SQLiteStore):
         ))
 
     async def owns_claim(self, claim: InboxClaim) -> bool:
-        return await self._run(lambda conn, now: conn.execute(
+        return await self._run(
+            lambda conn, now: self.owns_in_transaction(conn, now, claim), write=False,
+        )
+
+    @staticmethod
+    def owns_in_transaction(conn: sqlite3.Connection, now: float, claim: InboxClaim) -> bool:
+        return conn.execute(
             """SELECT 1 FROM vk_inbox WHERE group_id = ? AND peer_id = ? AND delivery_key = ?
                AND status = 'claimed' AND claim_token = ? AND claim_expires_at > ?""",
             (claim.group_id, claim.peer_id, claim.delivery_key, claim.token, now),
-        ).fetchone() is not None, write=False)
+        ).fetchone() is not None
 
     @staticmethod
     def _claim_update(conn, now, claim, values_sql, params) -> bool:

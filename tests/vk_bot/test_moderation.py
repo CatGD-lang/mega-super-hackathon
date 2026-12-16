@@ -203,3 +203,34 @@ async def test_moderation_records_are_fenced_across_restart(setup, tmp_path, cra
     events = await store.recent_events(chat)
     assert len(events) == await store.count_warnings(chat, ACTOR, now=int(now)) == 1
     assert await store.get_incident_text(chat, events[0].id, now=int(now)) == MESSAGE.text
+
+
+async def test_first_observed_is_scoped_and_committed_with_review(setup, tmp_path):
+    store, chat = setup
+    await store.update_chat(chat, mode="review", first_message_action="review")
+    peer2 = await store.allocate_chat(PEER + 1, "conversation")
+    path = tmp_path / "vk.db"
+    inbox = SQLiteInbox(path, clock=lambda: NOW)
+    records = ModerationRecords(path, clock=lambda: NOW)
+    lease = await inbox.acquire(chat.bot_id, ttl_seconds=100)
+    cursor = (await inbox.poll_state(lease)).cursor
+    next_message = replace(MESSAGE, cmid=8, text="later")
+    foreign_peer = replace(MESSAGE, native_peer_id=PEER + 1)
+    assert await inbox.commit(lease, PollCommit(cursor, "1", (
+        Delivery("one", PEER, MESSAGE), Delivery("two", PEER, next_message),
+        Delivery("three", PEER + 1, foreign_peer),
+    ))) is CommitResult.COMMITTED
+
+    moderator = Moderator(store, Analyzer(), directory=Directory(), records=records)
+    first = await inbox.claim(chat.bot_id, ttl_seconds=10)
+    assert await records.first_observed(first, chat)
+    result = await moderator.handle(first.event, chat, delivery_key=first.delivery_key, claim=first)
+    assert result.review_event_id and not result.warning_recorded
+    assert await store.get_user(chat, ACTOR) is not None
+    assert not await inbox.owns_claim(first)
+    second = await inbox.claim(chat.bot_id, ttl_seconds=10)
+    assert not await records.first_observed(second, chat)
+    assert not await records.observe(second, peer2, complete=True)
+    assert await records.observe(second, chat, complete=True)
+    third = await inbox.claim(chat.bot_id, ttl_seconds=10)
+    assert await records.first_observed(third, peer2)

@@ -183,6 +183,9 @@ class Moderator:
             return ModerationOutcome(skipped="scope")
         if settings is None or not settings.enabled:
             return ModerationOutcome(skipped="chat_disabled")
+        if self._records is not None:
+            assert claim is not None
+            first_observed = await self._records.first_observed(claim, chat)
         if settings.mode not in {"review", "auto"}:
             return ModerationOutcome(skipped="mode_off")
         key = (chat.chat_id, delivery_key)
@@ -242,11 +245,14 @@ class Moderator:
             return ModerationOutcome(plan, skipped=plan.skipped)
         if await self._store.get_chat(chat) != settings:
             return ModerationOutcome(skipped="settings_changed")
-        return await self._record(event, chat, settings, user, plan, delivery_key, now, claim)
+        return await self._record(
+            event, chat, settings, user, plan, delivery_key, now, claim, first_observed,
+        )
 
     async def _record(
         self, event: IncomingMessage, chat: ChatRef, settings: Chat, user: UserRef,
         plan: ModerationPlan, delivery_key: str, now: int, claim: InboxClaim | None,
+        first_observed: bool,
     ) -> ModerationOutcome:
         verdict = plan.verdict
         cmid = event.cmid
@@ -261,6 +267,7 @@ class Moderator:
         if self._records is not None and claim is not None:
             event_id = await self._records.record(
                 claim, chat, settings, verdict, findings=findings, action=action,
+                first_observed=first_observed,
                 warning=(plan.strike.reason, self._warn_ttl) if warning_recorded else None,
             )
             if event_id is None:

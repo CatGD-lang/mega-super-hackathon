@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.commands import Access
 from app.db.vk_storage.ingress import InboxClaim
+from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.scoped import ChatRef, ScopedStore
 from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.commands import ParsedCommand, dispatch_command, match_command, render_check
@@ -20,6 +21,7 @@ class Router:
     def __init__(
         self, store: ScopedStore, directory: Directory, moderator: Moderator,
         portal: PortalStore, buttons: ButtonRegistry, *, shortname: str | None = None,
+        records: ModerationRecords | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -27,6 +29,7 @@ class Router:
         self._portal = portal
         self._buttons = buttons
         self._shortname = shortname
+        self._records = records
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -54,15 +57,22 @@ class Router:
             return ()
         selection = await self._buttons.resolve(event)
         if selection is not None:
-            reply = await self._portal.apply(event, chat, selection)
+            reply = await self._portal.apply(event, chat, selection, claim=claim)
             return self._prompt(event, reply) if reply is not None else ()
         if isinstance(event, ButtonPress):
             return ()
         match = match_command(event.text, self._shortname)
         if match is None:
             if chat.peer_kind == "conversation":
-                await self._moderator.handle(event, chat, delivery_key=claim.delivery_key,
-                                             claim=claim)
+                result = await self._moderator.handle(
+                    event, chat, delivery_key=claim.delivery_key, claim=claim,
+                )
+                if self._records is not None and result.event_id is None:
+                    await self._records.observe(claim, chat, complete=True)
+            return ()
+
+        if (self._records is not None and chat.peer_kind == "conversation"
+                and not await self._records.observe(claim, chat, complete=False)):
             return ()
 
         # For public commands, do not spend VK quota fetching a role they do not use.

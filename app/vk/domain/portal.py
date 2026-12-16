@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, TypeVar
 
+from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox
 from app.db.vk_storage.scoped import ChatRef
 from app.services.portal import CONNECT_CODE_TTL, MAX_ORGS_PER_OWNER
 from app.utils.settings import DEFAULT_SITE_URL
@@ -85,7 +86,7 @@ class PortalStore:
     def _chat_row(self, conn: sqlite3.Connection, chat: ChatRef) -> sqlite3.Row | None:
         return conn.execute(
             "SELECT org_id, added_by FROM chats WHERE platform = 'vk' AND bot_id = ? "
-            "AND chat_id = ? AND native_peer_id = ? AND peer_kind = ?",
+            "AND chat_id = ? AND native_peer_id = ? AND peer_kind = ? AND enabled = 1",
             (self._bot_id, chat.chat_id, chat.native_peer_id, chat.peer_kind),
         ).fetchone()
 
@@ -110,12 +111,17 @@ class PortalStore:
         )
 
     async def apply(
-        self, event: Event, chat: ChatRef, selection: ButtonSelection,
+        self, event: Event, chat: ChatRef, selection: ButtonSelection, *,
+        claim: InboxClaim | None = None,
     ) -> PortalReply | None:
         """Revalidate scope and owner; return content only after the transaction commits."""
         if (
             chat.peer_kind != "dm" or not self._chat_in_event(event, chat)
             or not is_dm(event, self._bot_id)
+            or claim is not None and (
+                claim.event is not event or claim.group_id != chat.bot_id
+                or claim.peer_id != chat.native_peer_id
+            )
         ):
             return None
         actor_id = event.native_author_id
@@ -124,6 +130,10 @@ class PortalStore:
             return None
         def apply_choice(conn: sqlite3.Connection) -> PortalReply | None:
             if self._chat_row(conn, chat) is None:
+                return None
+            if claim is not None and not SQLiteInbox.owns_in_transaction(
+                conn, self._clock(), claim,
+            ):
                 return None
             orgs = conn.execute(
                 "SELECT id, name FROM portal_orgs WHERE owner_platform = 'vk' "

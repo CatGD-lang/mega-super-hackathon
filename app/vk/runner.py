@@ -417,12 +417,13 @@ async def run_vk(
                 handler = None
                 if policy.commands:
                     directory = Directory(client, store)
+                    records = ModerationRecords(config.database_path)
                     handler = Router(
-                        store, directory, Moderator(store, directory=directory,
-                                                   records=ModerationRecords(config.database_path)),
+                        store, directory, Moderator(store, directory=directory, records=records),
                         PortalStore(config.database_path, bot_id=group_id,
                                     site_url=os.getenv("SITE_URL") or DEFAULT_SITE_URL),
                         ButtonRegistry(bot_id=group_id), shortname=policy.shortname,
+                        records=records,
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,

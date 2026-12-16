@@ -13,7 +13,7 @@ from app.db.contract.models import Chat
 from app.db.incident_text_store import clip_text, should_store_text
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.scoped import ChatRef
-from app.vk.transport.events import IncomingMessage
+from app.vk.transport.events import CHAT_BASE, IncomingMessage
 
 
 def _chat(conn: sqlite3.Connection, chat: ChatRef) -> sqlite3.Row | None:
@@ -26,28 +26,79 @@ def _chat(conn: sqlite3.Connection, chat: ChatRef) -> sqlite3.Row | None:
     ).fetchone()
 
 
+def _check_message(claim: InboxClaim, chat: ChatRef) -> bool:
+    event = claim.event
+    return (
+        isinstance(event, IncomingMessage) and claim.group_id == chat.bot_id == event.bot_id
+        and claim.peer_id == chat.native_peer_id == event.native_peer_id
+        and (event.chat_id is None or chat.chat_id == event.chat_id)
+    )
+
+
+def _first(conn: sqlite3.Connection, chat: ChatRef, author: int) -> bool:
+    return 0 < author < CHAT_BASE and conn.execute(
+        "SELECT 1 FROM seen_users WHERE platform = 'vk' AND chat_id = ? AND user_id = ?",
+        (chat.chat_id, author),
+    ).fetchone() is None
+
+
+def _remember(conn: sqlite3.Connection, now: float, chat: ChatRef, author: int) -> None:
+    if 0 < author < CHAT_BASE:
+        # This is an observed author, not proof of a join, adder or current role.
+        conn.execute(
+            """INSERT INTO seen_users(platform, chat_id, user_id, first_seen, last_seen)
+               VALUES ('vk', ?, ?, ?, ?)
+               ON CONFLICT(platform, chat_id, user_id) DO UPDATE
+               SET last_seen = MAX(last_seen, excluded.last_seen)""",
+            (chat.chat_id, author, int(now), int(now)),
+        )
+
+
 class ModerationRecords(_SQLiteStore):
     def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
         super().__init__(path, clock=clock, busy_timeout_ms=5000)
 
+    async def first_observed(self, claim: InboxClaim, chat: ChatRef) -> bool:
+        return _check_message(claim, chat) and await self._run(
+            lambda conn, now: _chat(conn, chat) is not None
+            and SQLiteInbox.owns_in_transaction(conn, now, claim)
+            and _first(conn, chat, claim.event.native_author_id), write=False,
+        )
+
+    async def observe(self, claim: InboxClaim, chat: ChatRef, *, complete: bool) -> bool:
+        """Remember an original author before a command or finish a non-incident atomically."""
+        if not _check_message(claim, chat):
+            return False
+
+        def write(conn: sqlite3.Connection, now: float) -> bool:
+            if _chat(conn, chat) is None:
+                return False
+            check = (SQLiteInbox.finish_in_transaction if complete
+                     else SQLiteInbox.owns_in_transaction)
+            if not check(conn, now, claim):
+                return False
+            _remember(conn, now, chat, claim.event.native_author_id)
+            return True
+
+        return await self._run(write)
+
     async def record(
         self, claim: InboxClaim, chat: ChatRef, expected: Chat, verdict: Verdict, *,
-        findings: list[dict], action: str, warning: tuple[str, int] | None = None,
+        findings: list[dict], action: str, first_observed: bool,
+        warning: tuple[str, int] | None = None,
     ) -> int | None:
         event = claim.event
-        if (
-            not isinstance(event, IncomingMessage) or claim.group_id != chat.bot_id
-            or claim.peer_id != chat.native_peer_id or event.bot_id != claim.group_id
-            or event.native_peer_id != claim.peer_id
-        ):
+        if not _check_message(claim, chat):
             return None
 
         def write(conn: sqlite3.Connection, now: float) -> int | None:
             row = _chat(conn, chat)
-            if row is None or Chat.from_row(row) != expected:
+            if (row is None or Chat.from_row(row) != expected
+                    or _first(conn, chat, event.native_author_id) != first_observed):
                 return None
             if not SQLiteInbox.finish_in_transaction(conn, now, claim):
                 return None
+            _remember(conn, now, chat, event.native_author_id)
             timestamp = int(now)
             rule = verdict.top_finding.rule_id if verdict.top_finding else None
             cmid = event.cmid if type(event.cmid) is int and 0 < event.cmid < 2**63 else None
