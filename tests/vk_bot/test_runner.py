@@ -26,6 +26,7 @@ from app.vk.domain.portal import PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
 from app.vk.domain.router import Router
+from app.vk.domain.settings import ChatSettings
 from app.vk.domain.warnings import Warnings
 from app.vk.runner import RuntimePolicy, Workers, check_schema, run_vk
 from app.vk.transport.errors import VkAuthError, VkUnknownOutcome
@@ -265,6 +266,7 @@ def install_router(path, workers):
         rules=ChatRules(path, clock=workers.clock),
         rating=ChatRating(path, bot_id=7, clock=workers.clock),
         warnings=Warnings(path, directory, clock=workers.clock),
+        chat_settings=ChatSettings(path, clock=workers.clock),
     )
 
 
@@ -509,6 +511,53 @@ async def test_rating_uses_vk_history_and_checks_switch_before_parse(tmp_path, m
         assert "не поддерживается" in await command("/ratingsettings join on", 4)
         assert "включён" in await command("/ratingsettings lookup on", 5)
         assert "Использование" in await command("/rating malformed target", 6)
+
+
+@pytest.mark.parametrize("race", ["expired", "moved", "enqueue_failed", "none"])
+async def test_chat_setting_requires_fresh_scope_and_atomic_reply(tmp_path, monkeypatch, race):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        await workers.store.update_chat(source, mode="auto")
+
+        async def call(method, params):
+            assert (method, params["peer_id"]) == ("messages.getConversationMembers", PEER)
+            if race == "expired":
+                workers.clock.now += 45
+            if race == "moved":
+                conn = await connect(path)
+                try:
+                    await conn.execute(
+                        "INSERT INTO portal_orgs(id, name, created_at, owner_telegram_id) "
+                        "VALUES (9, 'destination', 1, 21)",
+                    )
+                    await conn.execute(
+                        "UPDATE chats SET org_id=9 WHERE chat_id=?", (source.chat_id,),
+                    )
+                    await conn.commit()
+                finally:
+                    await conn.close()
+            return {"count": 1, "items": [{"member_id": 15, "is_admin": True}]}
+
+        workers.client.call = call
+        claim = await ingest(workers, message(text="/off"))
+        if race == "enqueue_failed":
+            def fail(*args, **kwargs):
+                raise RuntimeError("could not enqueue")
+
+            monkeypatch.setattr(SQLiteOperations, "put_in_transaction", staticmethod(fail))
+            with pytest.raises(RuntimeError, match="could not enqueue"):
+                await workers.handle(claim)
+            assert await workers.inbox.owns_claim(claim)
+        else:
+            await workers.handle(claim)
+        settings = await workers.store.get_chat(source)
+        queued = await workers.operations.claim(7, ttl_seconds=1)
+        if race == "none":
+            assert settings.mode == "off" and queued is not None
+        else:
+            assert settings.mode == "auto" and queued is None
 
 
 async def test_manual_warning_is_local_and_replay_safe(tmp_path, monkeypatch):

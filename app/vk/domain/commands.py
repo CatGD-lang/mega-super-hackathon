@@ -680,6 +680,7 @@ async def dispatch_command(
     event: IncomingMessage, chat: ChatRef, store: ScopedStore, *, access: Access,
     shortname: str | None = None, portal_start: PortalStart | None = None,
     command_effect: CommandEffect | None = None, rating_lookup: RatingLookup | None = None,
+    local_write: CommandEffect | None = None,
 ) -> Reply | None:
     """None hands off to detection; an empty tuple consumes without a text reply.
 
@@ -758,7 +759,9 @@ async def dispatch_command(
             await command_effect(parsed, event, chat)
         return render_plain((_entry(row), f"Причина: {_reason(row.rule_id)}."))
     try:
-        reply = await _local(parsed, event, chat, store)
+        reply = await local_write(parsed, event, chat) if local_write is not None else None
+        if reply is None:
+            reply = await _local(parsed, event, chat, store)
     except ScopeError:
         return ()
     except ValueError:

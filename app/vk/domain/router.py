@@ -23,6 +23,7 @@ from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
+from app.vk.domain.settings import ChatSettings, SettingsChange
 from app.vk.domain.warnings import Warnings
 from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
 
@@ -36,6 +37,7 @@ class Router:
         records: ModerationRecords | None = None, reviews: Reviews | None = None,
         rules: ChatRules | None = None, rating: ChatRating | None = None,
         warnings: Warnings | None = None,
+        chat_settings: ChatSettings | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -48,6 +50,7 @@ class Router:
         self._rules = rules
         self._rating = rating
         self._warnings = warnings
+        self._chat_settings = chat_settings
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -136,10 +139,21 @@ class Router:
                 return await self._warnings.apply(claim, source, parsed.args)
             return await self._preview(parsed, message, source)
 
+        async def local_write(
+            parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
+        ) -> tuple[str, ...] | None:
+            if self._chat_settings is not None and isinstance(parsed.args, SettingsChange):
+                if await self._chat_settings.change(
+                    claim, source, parsed.name, parsed.args, expected_org=settings.org_id,
+                ):
+                    return ()
+            return None
+
         result = await dispatch_command(
             event, chat, self._store, access=access, shortname=self._shortname,
             portal_start=portal_start, command_effect=command_effect,
             rating_lookup=self._rating.lookup_enabled if self._rating is not None else None,
+            local_write=local_write,
         )
         return self._prompt(event, portal_reply) if portal_reply is not None else (result or ())
 

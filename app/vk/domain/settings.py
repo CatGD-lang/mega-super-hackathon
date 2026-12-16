@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+import time
 from asyncio import Lock
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from weakref import WeakKeyDictionary
 
 from app.db.contract.models import Chat, ChatFilter
+from app.db.vk_storage.ingress import InboxClaim, _SQLiteStore
+from app.db.vk_storage.moderation import _chat, _check_message
 from app.db.vk_storage.scoped import ChatRef, ScopedStore
 from app.services.stopwords import AddStatus, StopwordService
 from app.services.warn_settings import parse_warn_action, parse_warn_limit
 from app.utils.duration import parse_duration
+from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
+from app.vk.domain.membership import is_human
 
 MODES = frozenset({"off", "review", "auto"})
 OFF_DURATIONS = frozenset({"0", "off", "нет", "бессрочно", "навсегда"})
@@ -20,6 +28,7 @@ EDIT_POLICIES = {
     "reanalyze": "reanalyze", "проверять": "reanalyze", "delete": "delete", "удалять": "delete",
 }
 EDIT_LIMITATION = "Полная доставка входящих правок в VK не подтверждена."
+_LOCAL_EFFECTS = "Мут и бан в VK — локальные меры, зависящие от прав бота и наблюдаемости событий."
 SETTINGS_COMMANDS = frozenset({
     "settings", "mode", "on", "off", "threshold", "muteduration", "banduration",
     "editpolicy", "warnlimit", "warnaction", "dellog",
@@ -28,6 +37,13 @@ STOPWORD_OPS = {
     "list": "list", "список": "list", "add": "add", "добавить": "add",
     "del": "remove", "remove": "remove", "rm": "remove", "удалить": "remove",
     "убрать": "remove", "weight": "weight", "вес": "weight",
+}
+_WRITABLE_FIELDS = {
+    "mode": {"mode"}, "on": {"mode"}, "off": {"mode"},
+    "threshold": {"review_threshold", "block_threshold"},
+    "muteduration": {"mute_duration"}, "banduration": {"ban_duration"},
+    "editpolicy": {"edit_policy"}, "warnlimit": {"max_warnings"},
+    "warnaction": {"limit_action", "limit_duration"}, "dellog": {"log_channel_id"},
 }
 _STOPWORD_LOCKS: WeakKeyDictionary[ScopedStore, Lock] = WeakKeyDictionary()
 
@@ -130,6 +146,59 @@ def _warn(row: Chat) -> str:
     return f"Лимит предупреждений: {row.max_warnings}. Действие: {action}."
 
 
+def _render_setting(name: str, row: Chat) -> str:
+    if name == "dellog":
+        return "Назначение журнала очищено."
+    if name in {"mode", "on", "off"}:
+        return f"{_mode(row)} {_threshold(row)}"
+    if name == "threshold":
+        return _threshold(row)
+    if name == "editpolicy":
+        return _edit(row)
+    if name in {"warnlimit", "warnaction"}:
+        return f"{_warn(row)} {_LOCAL_EFFECTS}"
+    if name == "muteduration":
+        return f"Срок локального мута: {_term(row.mute_duration)}."
+    return f"Срок локального бана: {_term(row.ban_duration)}."
+
+
+class ChatSettings(_SQLiteStore):
+    def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
+        super().__init__(path, clock=clock, busy_timeout_ms=5000)
+
+    async def change(
+        self, claim: InboxClaim, chat: ChatRef, name: str, change: SettingsChange,
+        *, expected_org: int | None,
+    ) -> bool:
+        if not change.fields and name != "dellog":
+            return False  # Getters use the normal scoped repository path.
+        if not _check_message(claim, chat) or not is_human(claim.event.native_author_id):
+            return True
+        fields = {"log_channel_id": None} if name == "dellog" else dict(change.fields)
+        if fields.keys() != _WRITABLE_FIELDS.get(name):
+            raise ValueError("Invalid VK settings fields")
+        assignments = ", ".join(f"{field} = ?" for field in fields)
+
+        def write(conn: sqlite3.Connection, now: float) -> None:
+            row = _chat(conn, chat)
+            if (row is None or row["org_id"] != expected_org
+                    or now >= claim.received_at + REPLY_TTL):
+                return
+            effective = Chat.from_row({**dict(row), **fields})
+            if not ReplyQueue.complete_in_transaction(
+                conn, now, claim, (_render_setting(name, effective),),
+            ):
+                return
+            conn.execute(
+                f"UPDATE chats SET {assignments}, updated_at = ? WHERE platform = 'vk' "
+                "AND bot_id = ? AND chat_id = ? AND native_peer_id = ?",
+                (*fields.values(), int(now), chat.bot_id, chat.chat_id, chat.native_peer_id),
+            )
+
+        await self._run(write)
+        return True
+
+
 async def apply_setting(
     name: str, change: SettingsChange, chat: ChatRef, store: ScopedStore,
 ) -> str:
@@ -146,7 +215,6 @@ async def apply_setting(
         return "Настройки беседы недоступны."
     mute = f"Срок локального мута: {_term(row.mute_duration)}."
     ban = f"Срок локального бана: {_term(row.ban_duration)}."
-    local = "Мут и бан в VK — локальные меры, зависящие от прав бота и наблюдаемости событий."
     if name == "settings":
         log = await store.resolve_log_chat(chat)
         filters = await store.list_filters(chat)
@@ -157,21 +225,13 @@ async def apply_setting(
             "block": "блокировать в пределах доступных прав",
         }.get(row.first_message_action, "неизвестно")
         return "\n".join((
-            _mode(row), _threshold(row), _edit(row), _warn(row), mute, ban, local,
+            _mode(row), _threshold(row), _edit(row), _warn(row), mute, ban, _LOCAL_EFFECTS,
             f"Первое наблюдаемое сообщение участника: {first}.",
             f"Назначение журнала: {log.native_peer_id if log else 'не задано'}.",
             f"Включено фильтров: {sum(item.enabled for item in filters)}. "
             f"Записей в белом списке: {len(whitelist)}.",
         ))
-    if name in {"mode", "on", "off"}:
-        return f"{_mode(row)} {_threshold(row)}"
-    if name == "threshold":
-        return _threshold(row)
-    if name == "editpolicy":
-        return _edit(row)
-    if name in {"warnlimit", "warnaction"}:
-        return f"{_warn(row)} {local}"
-    return mute if name == "muteduration" else ban
+    return _render_setting(name, row)
 
 
 class _ScopedFilters:
