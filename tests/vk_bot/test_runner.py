@@ -24,6 +24,7 @@ from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalStore
 from app.vk.domain.rating import ChatRating
+from app.vk.domain.reports import Reports
 from app.vk.domain.review import Reviews
 from app.vk.domain.roster import Roster
 from app.vk.domain.router import Router
@@ -261,14 +262,18 @@ def install_router(path, workers):
     directory = Directory(workers.client, workers.store, clock=workers.clock)
     moderator = Moderator(workers.store, clock=workers.clock)
     portal = PortalStore(path, bot_id=7, clock=workers.clock)
+    reviews = Reviews(workers.store, directory, ReviewRecords(path, clock=workers.clock),
+                      peers=workers.policy.peers)
     workers.handler = Router(
         workers.store, directory, moderator, portal, ButtonRegistry(bot_id=7),
+        reviews=reviews,
         records=ModerationRecords(path, clock=workers.clock),
         rules=ChatRules(path, clock=workers.clock),
         rating=ChatRating(path, bot_id=7, clock=workers.clock),
         warnings=Warnings(path, directory, clock=workers.clock),
         chat_settings=ChatSettings(path, clock=workers.clock),
         roster=Roster(path, directory, clock=workers.clock),
+        reports=Reports(path, directory, clock=workers.clock),
     )
 
 
@@ -624,6 +629,85 @@ async def test_statistics_and_review_pages_use_org_and_ttl_before_limiting(tmp_p
             source, page=99, page_size=1, after=90,
         )
         assert (count, page, [row.created_at for row in entries]) == (2, 2, [91])
+
+
+@pytest.mark.parametrize("mode", ["ok", "staff", "admin", "self", "moved", "enqueue_failed"])
+async def test_report_is_private_fenced_and_deduplicated(tmp_path, monkeypatch, mode):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute("INSERT INTO portal_orgs VALUES (9, 15, 'org', 100, 'vk')")
+            await conn.execute("UPDATE chats SET org_id=9 WHERE chat_id=?", (source.chat_id,))
+            if mode == "staff":
+                await conn.execute(
+                    "INSERT INTO staff(platform, chat_id, user_id, role, created_at) "
+                    "VALUES ('vk', ?, 16, 'auditor', 1)", (source.chat_id,),
+                )
+            await conn.commit()
+            if mode == "enqueue_failed":
+                await conn.execute(
+                    "CREATE TRIGGER fail_reply BEFORE INSERT ON vk_operations "
+                    "BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+                )
+                await conn.commit()
+
+            async def call(method, params):
+                assert (method, params["peer_id"]) == ("messages.getConversationMembers", PEER)
+                if mode == "moved":
+                    await conn.execute("UPDATE chats SET org_id=NULL WHERE chat_id=?",
+                                       (source.chat_id,))
+                    await conn.commit()
+                return {"count": 1, "items": [
+                    {"member_id": 16, "is_admin": mode == "admin", "is_owner": False},
+                ]}
+
+            workers.client.call = call
+            quote = Quote(15 if mode == "self" else 16, "fixture private excerpt", PEER, 3)
+            original = message(text="/report  fixture   private reason", reply=quote)
+            claim = await ingest(workers, original)
+            if mode == "enqueue_failed":
+                with pytest.raises(Exception, match="fixture"):
+                    await workers.handle(claim)
+                assert await workers.inbox.owns_claim(claim)
+            else:
+                await workers.handle(claim)
+                assert not await workers.inbox.owns_claim(claim)
+
+            if mode == "ok":
+                workers.clock.now += 3
+                await workers.handle(await ingest(workers, replace(original, cmid=6), "duplicate"))
+                workers.clock.now += 3
+                new = replace(original, cmid=7, reply=replace(quote, cmid=4))
+                await workers.handle(await ingest(workers, new, "cooldown"))
+                [row] = await workers.store.recent_events(source)
+                assert (row.user_id, row.message_id, row.action) == (16, 3, "review")
+                reports = await conn.execute_fetchall("SELECT event_id, reporter_id FROM reports")
+                assert list(map(tuple, reports)) == [(row.id, 15)]
+                texts = await conn.execute_fetchall("SELECT text FROM incident_texts")
+                assert [row[0].splitlines() for row in texts] == [
+                    ["fixture private reason", "fixture private excerpt"],
+                ]
+                for key, text in [("fixture", "Жалоба принята"), ("duplicate", "уже жаловались"),
+                                  ("cooldown", "новую жалобу можно через")]:
+                    payloads = await conn.execute_fetchall(
+                        "SELECT params_json FROM vk_operations "
+                        "WHERE group_id=7 AND operation_key=?",
+                        (operation_key("inbox-reply", key, "0", PEER),),
+                    )
+                    assert len(payloads) == 1 and text in json.loads(payloads[0][0])["message"]
+                assert await workers.operations.get(
+                    7, operation_key("vk-review-notice", str(row.id), "send", PEER),
+                ) is not None
+            else:
+                assert not await conn.execute_fetchall("SELECT 1 FROM reports")
+                assert not await conn.execute_fetchall("SELECT 1 FROM events")
+            for row in await conn.execute_fetchall("SELECT * FROM vk_operations"):
+                assert "fixture private" not in repr(tuple(row))
+        finally:
+            await conn.close()
 
 
 async def test_manual_warning_is_local_and_replay_safe(tmp_path, monkeypatch):

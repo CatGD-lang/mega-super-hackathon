@@ -41,18 +41,23 @@ class Reviews:
             return None
         target = ReviewTarget(source, settings.org_id, event_id)
 
-        async def open_review() -> bool:
+        async def current_author() -> int | None:
             return await self._records.open_author(
                 source, destination, target.org_id, event_id,
-            ) is not None
+            )
 
-        if not await open_review():
+        author = await current_author()
+        if author is None:
             return None
+
+        async def open_review() -> bool:
+            return await current_author() == author
+
         same_peer = destination == source
         display = event if same_peer else replace(
             event, native_peer_id=destination.native_peer_id, cmid=None,
         )
-        choices = (_KEEP, _WARN, _WHITELIST) if 0 < event.native_author_id < CHAT_BASE else (
+        choices = (_KEEP, _WARN, _WHITELIST) if 0 < author < CHAT_BASE else (
             _KEEP,
         )
         menu = self.buttons.prepare(

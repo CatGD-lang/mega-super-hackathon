@@ -9,6 +9,7 @@ from app.db.vk_storage.scoped import ChatRef, ScopedStore
 from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.commands import (
+    MessageArgs,
     ParsedCommand,
     RatingSetting,
     SanctionArgs,
@@ -22,6 +23,7 @@ from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
+from app.vk.domain.reports import Reports
 from app.vk.domain.review import Reviews
 from app.vk.domain.roster import Roster
 from app.vk.domain.settings import ChatSettings, SettingsChange, StopwordArgs
@@ -40,6 +42,7 @@ class Router:
         warnings: Warnings | None = None,
         chat_settings: ChatSettings | None = None,
         roster: Roster | None = None,
+        reports: Reports | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -54,6 +57,7 @@ class Router:
         self._warnings = warnings
         self._chat_settings = chat_settings
         self._roster = roster
+        self._reports = reports
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -114,6 +118,7 @@ class Router:
         if match.spec.name == "help" or match.spec.access > Access.ALL:
             access = await self._directory.access(event, chat)
         portal_reply = None
+        report_id = None
 
         async def portal_start(message: IncomingMessage, source: ChatRef) -> tuple[str, ...]:
             nonlocal portal_reply
@@ -123,6 +128,13 @@ class Router:
         async def command_effect(
             parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
         ) -> tuple[str, ...] | None:
+            nonlocal report_id
+            if self._reports is not None and parsed.name == "report":
+                assert isinstance(parsed.args, MessageArgs)
+                report_id, response = await self._reports.submit(
+                    claim, source, parsed.args, expected_org=settings.org_id,
+                )
+                return response
             if self._rules is not None:
                 if parsed.name == "rules":
                     return await self._rules.get(source, claim.group_id)
@@ -171,7 +183,11 @@ class Router:
             rating_lookup=self._rating.lookup_enabled if self._rating is not None else None,
             local_write=local_write,
         )
-        return self._prompt(event, portal_reply) if portal_reply is not None else (result or ())
+        if portal_reply is not None:
+            return self._prompt(event, portal_reply)
+        if report_id is not None and self._reviews is not None:
+            return await self._reviews.notice(event, chat, report_id) or ()
+        return result or ()
 
     async def _service(self, claim: InboxClaim, chat: ChatRef, event: ServiceAction) -> None:
         assert self._records is not None

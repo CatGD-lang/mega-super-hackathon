@@ -43,6 +43,7 @@ from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
+from app.vk.domain.reports import Reports
 from app.vk.domain.review import Reviews
 from app.vk.domain.roster import Roster
 from app.vk.domain.router import Response, Router
@@ -471,6 +472,7 @@ async def run_vk(
                         warnings=Warnings(config.database_path, directory),
                         chat_settings=ChatSettings(config.database_path),
                         roster=Roster(config.database_path, directory),
+                        reports=Reports(config.database_path, directory),
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,
