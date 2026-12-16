@@ -1,28 +1,15 @@
-"""Происхождение событий модерации: доверенный ``Bot.id`` и цель удаления.
+"""Происхождение событий: доверенный bot ID и точная цель удаления.
 
-PostgreSQL хранит ``events.bot_id`` (миграция ``001_event_bot_id``): сайт
-удаляет сообщение ровно тем ботом, который получил апдейт. Общий DTO
-``Event`` не расширяем: историческим строкам provenance не нужен, а
-SQLite-схема этой колонки не имеет. Поэтому здесь отдельный минимальный DTO
-и узкие хелперы:
-
-* :func:`trusted_bot_id` — берёт ``id`` только у переданного aiogram ``Bot``
-  (его кладёт диспетчер), никогда из payload апдейта;
-* :func:`record_event` — пишет событие через ``events.add``; ``bot_id``
-  передаётся только бэкенду, который его принимает (PostgreSQL), SQLite
-  продолжает работать без изменений;
-* :func:`read_delete_target` — точное чтение цели удаления по
-  ``(created_at, id, org_id)``; бэкенд без provenance (SQLite) даёт ``None``.
-
-Время — unix-секунды. ``created_at`` входит в ключ партиционирования
-``events``, поэтому чтение обязано фильтровать и его, а не только ``id``.
+Общий DTO ``Event`` не меняется. В PostgreSQL ``created_at`` входит в ключ
+партиционирования; SQLite VK дополнительно требует совпадения текущего чата
+и снимка организации. Исторический TG-вызов не запрашивает VK provenance.
 """
 
 from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +22,8 @@ class DeleteTarget:
     chat_id: int
     message_id: int
     bot_id: int
+    platform: Literal["telegram", "vk"] = "telegram"
+    native_peer_id: int | None = None
 
 
 def positive_bot_id(value: object) -> int | None:
@@ -61,7 +50,7 @@ def trusted_bot_id(bot: object | None) -> int | None:
 
 
 def _accepts_bot_id(events: object) -> bool:
-    """Принимает ли ``events.add`` keyword ``bot_id`` (PostgreSQL — да, SQLite — нет)."""
+    """Принимает ли этот backend keyword ``bot_id``."""
     add = getattr(events, "add", None)
     if add is None:
         return False
@@ -93,7 +82,7 @@ async def read_delete_target(
     event_id: int,
     org_id: int,
 ) -> DeleteTarget | None:
-    """Прочитать цель удаления; бэкенд без provenance (SQLite) возвращает ``None``."""
+    """Прочитать TG-цель удаления; бэкенд без фасета возвращает ``None``."""
     reader = getattr(events, "delete_target", None)
     if reader is None:
         return None

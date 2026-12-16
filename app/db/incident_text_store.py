@@ -10,12 +10,10 @@
 Модуль даёт три вещи:
 
 * :class:`IncidentTextFacet` — протокол, от которого зависят сервисы. Он не
-  импортирует драйвер: SQLite-обёртка подтягивает ``app.services.queue``
-  лениво, а PG-реализация живёт в ``app.db.pg.incident_texts``;
+  импортирует драйвер; PG-реализация живёт в ``app.db.pg.incident_texts``;
 * :func:`should_store_text` / :func:`clip_text` / :func:`retention_seconds` —
   единственные правила хранения, обрезки и срока для обоих бэкендов;
-* :class:`SqliteIncidentTextStore` — обёртка над уже существующим
-  ``app.services.queue.IncidentTextStore``: готовый SQL не переписываем;
+* :class:`SqliteIncidentTextStore` — platform-scoped SQLite-реализация;
 * :func:`store_incident_text` — хук конвейера: сохраняет текст, если политика
   разрешает, и никогда не роняет модерацию.
 
@@ -28,9 +26,12 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from app.analysis.base import Verdict, VerdictAction
+
+if TYPE_CHECKING:
+    from app.db.repositories import Platform
 
 logger = logging.getLogger(__name__)
 
@@ -100,13 +101,7 @@ class IncidentTextFacet(Protocol):
 
 
 class SqliteIncidentTextStore:
-    """SQLite-реализация фасета: тонкая обёртка над сервисным стором.
-
-    Свой SQL не дублируем: ``app.services.queue.IncidentTextStore`` уже читает
-    настройку ретеншена из ``settings``, чистит просроченное перед обращением
-    и делает upsert по ``event_id``. Импорт ленивый — модуль протокола не
-    должен требовать ``aiosqlite`` у PG-бэкенда.
-    """
+    """SQLite-реализация фасета; VK дополнительно ограничен своим ботом."""
 
     def __init__(
         self,
@@ -114,23 +109,92 @@ class SqliteIncidentTextStore:
         *,
         retention_days: int | None = None,
         clock: Callable[[], float] = time.time,
+        platform: Platform = "telegram",
+        bot_id: int | None = None,
     ) -> None:
-        from app.services.queue import IncidentTextStore as _ServiceIncidentTextStore
-
+        if platform not in ("telegram", "vk"):
+            raise ValueError("неизвестная платформа")
+        if platform == "vk" and (type(bot_id) is not int or bot_id <= 0):
+            raise ValueError("для VK требуется bot_id")
         self.conn = conn
-        self._inner = _ServiceIncidentTextStore(conn, retention_days=retention_days, clock=clock)
+        self._retention_days = retention_days
+        self._clock = clock
+        self._platform = platform
+        self._bot_id = bot_id
+
+    def _now(self, now: int | None) -> int:
+        return int(self._clock()) if now is None else now
 
     async def save(self, event_id: int, chat_id: int, text: str, *, now: int | None = None) -> bool:
-        return await self._inner.save(event_id, chat_id, text, now=now)
+        body = clip_text(text)
+        if not body:
+            return False
+        now = self._now(now)
+        await self.purge(now=now)
+        async with self.conn.execute(
+            """
+            INSERT INTO incident_texts(platform, event_id, chat_id, text, created_at)
+            SELECT e.platform, e.id, e.chat_id, ?, ? FROM events e
+            WHERE e.platform = ? AND e.id = ? AND (
+                e.platform = 'telegram' OR (e.bot_id = ? AND e.chat_id = ? AND EXISTS (
+                    SELECT 1 FROM chats c WHERE c.platform = e.platform AND c.chat_id = e.chat_id
+                       AND c.bot_id = e.bot_id AND c.org_id IS e.org_id
+                )))
+            ON CONFLICT(platform, event_id) DO UPDATE SET
+                text = excluded.text, created_at = excluded.created_at
+            """,
+            (body, now, self._platform, event_id, self._bot_id, chat_id),
+        ) as cur:
+            changed = cur.rowcount
+        await self.conn.commit()
+        return bool(changed)
 
     async def get(self, event_id: int, *, now: int | None = None) -> str | None:
-        return await self._inner.get(event_id, now=now)
+        return await self._get(event_id, now=now)
+
+    async def _get(
+        self, event_id: int, *, chat_id: int | None = None, now: int | None = None
+    ) -> str | None:
+        await self.purge(now=now)
+        async with self.conn.execute(
+            """
+            SELECT t.text FROM incident_texts t
+            JOIN events e ON e.platform = t.platform AND e.id = t.event_id
+            WHERE t.platform = ? AND t.event_id = ? AND (
+                t.platform = 'telegram' OR (e.bot_id = ? AND t.chat_id = e.chat_id AND EXISTS (
+                    SELECT 1 FROM chats c WHERE c.platform = e.platform AND c.chat_id = e.chat_id
+                       AND c.bot_id = e.bot_id AND c.org_id IS e.org_id
+                       AND (? IS NULL OR c.chat_id = ?)
+                )))
+            """,
+            (self._platform, event_id, self._bot_id, chat_id, chat_id),
+        ) as cur:
+            row = await cur.fetchone()
+        return str(row[0]) if row else None
 
     async def purge(self, *, now: int | None = None) -> int:
-        return await self._inner.purge(now=now)
+        border = self._now(now) - await self.retention()
+        async with self.conn.execute(
+            """
+            DELETE FROM incident_texts WHERE platform = ? AND created_at < ? AND (
+                platform = 'telegram' OR event_id IN (
+                    SELECT id FROM events WHERE platform = 'vk' AND bot_id = ?
+                ))
+            """,
+            (self._platform, border, self._bot_id),
+        ) as cur:
+            changed = cur.rowcount
+        await self.conn.commit()
+        return int(changed)
 
     async def retention(self) -> int:
-        return await self._inner.retention()
+        if self._retention_days is not None:
+            return retention_seconds(self._retention_days)
+        async with self.conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (RETENTION_SETTING,)
+        ) as cur:
+            row = await cur.fetchone()
+        return retention_seconds(row[0] if row else None)
 
 
 async def store_incident_text(
