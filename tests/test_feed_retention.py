@@ -70,6 +70,7 @@ async def test_retention_upgrade_caps_existing_history(tmp_path):
             "026_portal_avatars",
             "027_vk_scope",
             "028_vk_ingress",
+            "029_vk_report_scope",
         ]
         async with db.execute(
             "SELECT id, status, claim_token, attempts, punishment_id FROM feed_actions"

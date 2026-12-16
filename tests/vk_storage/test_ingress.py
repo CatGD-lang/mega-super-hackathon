@@ -42,7 +42,7 @@ def delivery(key, *, group=1, peer=23):
 async def test_migration_uses_main_runner(db):
     assert await init_db(db) == []
     versions = await db.execute_fetchall("SELECT version FROM schema_migrations")
-    assert {"027_vk_scope", "028_vk_ingress"} <= {row[0] for row in versions}
+    assert {"027_vk_scope", "028_vk_ingress", "029_vk_report_scope"} <= {row[0] for row in versions}
     tables = await db.execute_fetchall("SELECT name FROM sqlite_schema WHERE type='table'")
     assert {"vk_poll_cursor", "vk_inbox", "vk_operations"} <= {row[0] for row in tables}
     assert [row[0] for row in await db.execute_fetchall("PRAGMA integrity_check")] == ["ok"]
@@ -61,7 +61,7 @@ async def test_migration_upgrade_from_026_preserves_existing_data(tmp_path):
         assert (await init_db(conn, old_migrations))[-1] == "026_portal_avatars"
         await conn.execute("INSERT INTO settings VALUES ('fixture', 'old', 100)")
         await conn.commit()
-        assert await init_db(conn) == ["027_vk_scope", "028_vk_ingress"]
+        assert await init_db(conn) == ["027_vk_scope", "028_vk_ingress", "029_vk_report_scope"]
         assert await init_db(conn) == []
         rows = await conn.execute_fetchall("SELECT value FROM settings WHERE key='fixture'")
         assert [row[0] for row in rows] == ["old"]
@@ -70,6 +70,49 @@ async def test_migration_upgrade_from_026_preserves_existing_data(tmp_path):
         await conn.close()
     inbox = SQLiteInbox(path)
     assert (await inbox.acquire(1, ttl_seconds=10)).epoch == 1
+
+
+async def test_report_upgrade_preserves_tg_unique_and_uses_vk_event_snapshot(tmp_path):
+    old_migrations = tmp_path / "prior"
+    old_migrations.mkdir()
+    for migration in MIGRATIONS_DIR.glob("*.sql"):
+        if migration.name[:3] <= "028":
+            copyfile(migration, old_migrations / migration.name)
+    conn = await connect(tmp_path / "report.db")
+    vk_chat = -4503599627370496
+    try:
+        await init_db(conn, old_migrations)
+        await conn.execute(
+            "INSERT INTO events(id, platform, bot_id, chat_id, org_id, message_id, user_id, "
+            "verdict, score, findings_json, action, created_at) "
+            "VALUES (100, 'vk', 7, ?, 19, 3, 16, 'review', 0, '[]', 'review', 10)",
+            (vk_chat,),
+        )
+        await conn.execute("INSERT INTO reports VALUES (1, -101, 3, 15, 16, NULL, 10, 'telegram')")
+        await conn.execute(
+            "INSERT INTO reports VALUES (2, ?, 3, 15, 16, 100, 10, 'vk'), "
+            "(3, ?, 4, 17, 16, 100, 10, 'vk'), (300, -101, 4, 15, 16, NULL, 10, 'telegram')",
+            (vk_chat, vk_chat),
+        )
+        await conn.execute("DELETE FROM reports WHERE id=300")
+        await conn.commit()
+        assert await init_db(conn) == ["029_vk_report_scope"]
+        assert await init_db(conn) == []
+        rows = await conn.execute_fetchall("SELECT id, org_id, platform FROM reports ORDER BY id")
+        assert list(map(tuple, rows)) == [(1, None, "telegram"), (2, 19, "vk"), (3, None, "vk")]
+        await conn.execute(
+            "INSERT OR IGNORE INTO reports(chat_id, message_id, reporter_id, target_id, created_at)"
+            " VALUES (-101, 3, 18, 19, 20)",
+        )
+        inserted = await conn.execute_fetchall(
+            "INSERT INTO reports(chat_id, message_id, reporter_id, target_id, created_at) "
+            "VALUES (-101, 5, 18, 19, 20) RETURNING id, platform",
+        )
+        assert tuple(inserted[0]) == (302, "telegram")  # OR IGNORE still consumes an ID
+        assert (await conn.execute_fetchall("SELECT count(*) FROM reports"))[0][0] == 4
+        assert await conn.execute_fetchall("PRAGMA foreign_key_check") == []
+    finally:
+        await conn.close()
 
 
 async def test_competing_leases_fenced_by_epoch_expiry_and_cursor_cas(db, tmp_path):

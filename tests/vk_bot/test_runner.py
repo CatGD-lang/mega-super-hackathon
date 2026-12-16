@@ -763,6 +763,49 @@ async def test_report_is_private_fenced_and_deduplicated(tmp_path, monkeypatch, 
             await conn.close()
 
 
+async def test_report_dedup_window_is_per_reporter_and_current_org(tmp_path, monkeypatch):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute("INSERT INTO portal_orgs VALUES (9, 15, 'first', 100, 'vk'), "
+                               "(10, 15, 'second', 100, 'vk')")
+            await conn.execute("UPDATE chats SET org_id=9 WHERE chat_id=?", (source.chat_id,))
+            await conn.commit()
+
+            async def call(method, params):
+                assert (method, params["peer_id"]) == ("messages.getConversationMembers", PEER)
+                return {"count": 1, "items": [
+                    {"member_id": 16, "is_admin": False, "is_owner": False},
+                ]}
+
+            workers.client.call = call
+            quote = Quote(16, "text", PEER, 3)
+
+            async def report(cmid, actor):
+                await workers.handle(await ingest(workers, message(
+                    text="/report", native_author_id=actor, cmid=cmid, reply=quote,
+                ), f"report-{cmid}"))
+
+            await report(5, 15)
+            await report(6, 17)  # same CMID, another reporter
+            await conn.execute("UPDATE chats SET org_id=10 WHERE chat_id=?", (source.chat_id,))
+            await conn.commit()
+            workers.clock.now += 3
+            await report(7, 15)  # same CMID and author, but no history from the other org
+            workers.clock.now += 60
+            await report(8, 15)  # exact window boundary
+            rows = await conn.execute_fetchall(
+                "SELECT org_id, reporter_id, message_id FROM reports ORDER BY id",
+            )
+            assert list(map(tuple, rows)) == [(9, 15, 3), (9, 17, 3), (10, 15, 3), (10, 15, 3)]
+            assert len(await workers.store.recent_events(source)) == 2
+        finally:
+            await conn.close()
+
+
 @pytest.mark.parametrize("mode", ["ok", "denied", "moved", "lost_role", "expired", "unknown"])
 async def test_case_content_is_ephemeral_and_only_in_callers_dm(tmp_path, monkeypatch, mode):
     async with runtime(tmp_path) as (path, workers):

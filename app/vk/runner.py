@@ -67,7 +67,7 @@ _CLAIM_TTL = 45
 _HANDLER_TIMEOUT = 15
 _SHUTDOWN_GRACE = 8
 _IDLE_INTERVAL = 0.25
-_SCHEMA = frozenset({"027_vk_scope", "028_vk_ingress"})
+_SCHEMA = frozenset({"027_vk_scope", "028_vk_ingress", "029_vk_report_scope"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +119,9 @@ async def check_schema(path: Path) -> None:
         async with conn.execute("SELECT version FROM schema_migrations") as cur:
             versions = {row[0] for row in await cur.fetchall()}
         if not _SCHEMA <= versions:
-            raise ConfigError("Не применены миграции SQLite VK 027/028")
+            raise ConfigError("Не применены миграции SQLite VK 027–029")
+        async with conn.execute("SELECT org_id FROM reports LIMIT 0"):
+            pass
         for table in ("vk_poll_cursor", "vk_inbox", "vk_operations"):
             async with conn.execute(f"SELECT 1 FROM {table} LIMIT 0"):
                 pass

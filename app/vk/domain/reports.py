@@ -61,17 +61,19 @@ class Reports(_SQLiteStore):
                 return None
             stamp = int(now)
             prior = conn.execute(
-                "SELECT 1 FROM reports WHERE platform = 'vk' AND chat_id = ? AND message_id = ?",
-                (chat.chat_id, message.message_id),
+                "SELECT 1 FROM reports WHERE platform = 'vk' AND chat_id = ? AND org_id = ? "
+                "AND reporter_id = ? AND created_at > ? AND message_id = ?",
+                (chat.chat_id, expected_org, reporter, stamp - REPORT_COOLDOWN, message.message_id),
             ).fetchone()
             if prior is not None:
                 ReplyQueue.complete_in_transaction(
-                    conn, now, claim, ("На сообщение уже жаловались.",),
+                    conn, now, claim, ("Вы уже жаловались на это сообщение.",),
                 )
                 return None
             last = conn.execute(
                 "SELECT MAX(created_at) FROM reports WHERE platform = 'vk' "
-                "AND chat_id = ? AND reporter_id = ?", (chat.chat_id, reporter),
+                "AND chat_id = ? AND org_id = ? AND reporter_id = ?",
+                (chat.chat_id, expected_org, reporter),
             ).fetchone()[0]
             if last is not None and (remaining := last + REPORT_COOLDOWN - stamp) > 0:
                 ReplyQueue.complete_in_transaction(
@@ -91,8 +93,9 @@ class Reports(_SQLiteStore):
             ).fetchone()[0]
             conn.execute(
                 """INSERT INTO reports(platform, chat_id, message_id, reporter_id, target_id,
-                                       event_id, created_at) VALUES ('vk', ?, ?, ?, ?, ?, ?)""",
-                (chat.chat_id, message.message_id, reporter, target, event_id, stamp),
+                                       event_id, created_at, org_id)
+                   VALUES ('vk', ?, ?, ?, ?, ?, ?, ?)""",
+                (chat.chat_id, message.message_id, reporter, target, event_id, stamp, expected_org),
             )
             # Keep reporter/context out of both peer replies and the durable send journal.
             excerpt = " ".join(quote.text.split())[:EXCERPT_MAX]
