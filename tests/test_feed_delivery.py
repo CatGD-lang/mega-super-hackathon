@@ -33,7 +33,7 @@ async def test_webhook_and_stream_scope(tmp_path, monkeypatch, secret):
                 "INSERT INTO chats(chat_id, org_id, created_at, updated_at) VALUES (?,?,?,?)",
                 (chat, owner, now, now),
             )
-            await db.execute("INSERT INTO message_feed_groups VALUES (?)", (chat,))
+            await db.execute("INSERT INTO message_feed_groups(chat_id) VALUES (?)", (chat,))
             await db.execute(
                 "INSERT INTO message_feed(chat_id, message_id, org_id, created_at, text) "
                 "VALUES (?, 10, ?, ?, ?)", (chat, owner, now, str(chat)),

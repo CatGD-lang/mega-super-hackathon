@@ -213,7 +213,7 @@ class SqliteQueueStore:
     )
     EVENT_COLUMNS = (
         "id, chat_id, message_id, user_id, verdict, score, findings_json, action, rule_id, "
-        "created_at, auto_delete_confirmed_at, bot_id"
+        "created_at, auto_delete_confirmed_at"
     )
 
     def __init__(

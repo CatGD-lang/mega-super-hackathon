@@ -162,7 +162,7 @@ class FilterRepository(_PlatformRepository):
                 int(bool(enabled)),
                 weight,
                 threshold,
-                json.dumps(options or {}, ensure_ascii=False),
+                json.dumps(options or {}, ensure_ascii=False, sort_keys=True),
             ),
         )
         await self.conn.commit()

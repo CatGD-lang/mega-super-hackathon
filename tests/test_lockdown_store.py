@@ -17,7 +17,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
-import aiosqlite
 import pytest
 import pytest_asyncio
 from aiogram import Bot, Dispatcher, Router
@@ -28,6 +27,7 @@ from aiogram.types import Chat, Message, Update, User
 from asyncpg import PostgresError
 
 from app.commands import Access
+from app.db.database import connect, init_db
 from app.db.pg.moderation import PgStore
 from app.handlers.lockdown import cmd_kickall, on_startup
 from app.middlewares.context import ContextMiddleware
@@ -55,28 +55,12 @@ requires_pg = pytest.mark.skipif(
 CHAT = -1001
 CHAT2 = -1002
 
-#: DDL как в ``migrations/007_lockdown.sql`` (поля и PK совпадают).
-_DDL = """
-CREATE TABLE IF NOT EXISTS lockdowns (
-    chat_id          INTEGER NOT NULL,
-    kind             TEXT    NOT NULL CHECK (kind IN ('ro', 'raid')),
-    until            INTEGER,
-    permissions_json TEXT,
-    kicked           INTEGER NOT NULL DEFAULT 0,
-    created_by       INTEGER,
-    created_at       INTEGER NOT NULL,
-    PRIMARY KEY (chat_id, kind)
-)
-"""
-
-
 @pytest_asyncio.fixture
 async def sqlite_store() -> AsyncIterator[SqliteLockdownStore]:
-    """Свежая SQLite-таблица ``lockdowns`` под каждый тест."""
-    conn = await aiosqlite.connect(":memory:")
-    await conn.execute(_DDL)
-    await conn.commit()
+    """Свежая SQLite со штатной схемой под каждый тест."""
+    conn = await connect(":memory:")
     try:
+        await init_db(conn)
         yield SqliteLockdownStore(conn)
     finally:
         await conn.close()

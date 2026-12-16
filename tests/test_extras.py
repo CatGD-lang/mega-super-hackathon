@@ -686,18 +686,15 @@ async def test_me_uses_chat_warn_limit(repos: Repositories) -> None:
 
 
 async def test_me_works_on_database_without_manual_tables(tmp_path) -> None:
-    """Старая БД (001+002): без seen_users и punishments команда не падает."""
-    import shutil
+    """Недоступность каталогов seen_users и punishments не ломает `/me`."""
+    from app.db.database import connect, init_db
 
-    from app.db.database import MIGRATIONS_DIR, connect, init_db
-
-    old = tmp_path / "old"
-    old.mkdir()
-    for name in ("001_init.sql", "002_pending_deletes.sql"):
-        shutil.copy(MIGRATIONS_DIR / name, old / name)
     conn = await connect(tmp_path / "old.db")
     try:
-        await init_db(conn, old)
+        await init_db(conn)
+        await conn.execute("DROP TABLE seen_users")
+        await conn.execute("DROP TABLE punishments")
+        await conn.commit()
         old_repos = Repositories.from_connection(conn)
         message = FakeMessage()
 

@@ -28,18 +28,30 @@ async def old_db(tmp_path: Path) -> AsyncIterator[aiosqlite.Connection]:
         shutil.copy(MIGRATIONS_DIR / name, old_dir / name)
 
     conn = await connect(tmp_path / "old.db")
-    assert await init_db(conn, old_dir) == ["001_init", "002_pending_deletes"]
-
-    repos = Repositories.from_connection(conn)
-    await repos.chats.get_or_create(CHAT_ID, title="Старый чат", now=NOW)
-    await repos.chats.update(CHAT_ID, max_warnings=5, mute_duration=1800, now=NOW)
-    await repos.whitelist.add(CHAT_ID, 7, added_by=1, reason="свой", now=NOW)
-    await repos.warnings.add(CHAT_ID, 8, rule_id="spam", reason="старый варн", now=NOW)
-    await repos.events.add(
-        CHAT_ID, verdict="block", user_id=8, score=80, action="delete+warn", now=NOW
-    )
-    await repos.pending_deletes.add(CHAT_ID, 55, delete_at=NOW + 60, now=NOW)
     try:
+        assert await init_db(conn, old_dir) == ["001_init", "002_pending_deletes"]
+        await conn.execute(
+            "INSERT INTO chats(chat_id, title, max_warnings, mute_duration, "
+            "created_at, updated_at) "
+            "VALUES (?, 'Старый чат', 5, 1800, ?, ?)", (CHAT_ID, NOW, NOW),
+        )
+        await conn.execute(
+            "INSERT INTO whitelist(chat_id, user_id, added_by, reason, created_at) "
+            "VALUES (?, 7, 1, 'свой', ?)", (CHAT_ID, NOW),
+        )
+        await conn.execute(
+            "INSERT INTO warnings(chat_id, user_id, rule_id, reason, created_at) "
+            "VALUES (?, 8, 'spam', 'старый варн', ?)", (CHAT_ID, NOW),
+        )
+        await conn.execute(
+            "INSERT INTO events(chat_id, user_id, verdict, score, action, created_at) "
+            "VALUES (?, 8, 'block', 80, 'delete+warn', ?)", (CHAT_ID, NOW),
+        )
+        await conn.execute(
+            "INSERT INTO pending_deletes(chat_id, message_id, delete_at, created_at) "
+            "VALUES (?, 55, ?, ?)", (CHAT_ID, NOW + 60, NOW),
+        )
+        await conn.commit()
         yield conn
     finally:
         await conn.close()
@@ -155,7 +167,8 @@ async def test_deleting_event_keeps_punishment(old_db: aiosqlite.Connection) -> 
 
 async def test_upgrade_is_safe_when_columns_already_exist(old_db: aiosqlite.Connection) -> None:
     """БД восстановлена из копии: колонки 004 есть, записи в schema_migrations нет."""
-    await old_db.execute("ALTER TABLE chats ADD COLUMN limit_action TEXT")
+    script = (MIGRATIONS_DIR / "004_warn_settings.sql").read_text(encoding="utf-8")
+    await old_db.executescript(script)
     await old_db.commit()
 
     applied = await init_db(old_db)
@@ -165,6 +178,7 @@ async def test_upgrade_is_safe_when_columns_already_exist(old_db: aiosqlite.Conn
     repos = Repositories.from_connection(old_db)
     chat = await repos.chats.get(CHAT_ID)
     assert chat is not None and chat.max_warnings == 5
+    assert (chat.limit_action, chat.limit_duration) == (None, 0)
 
 
 async def test_003_is_idempotent_on_a_copy_with_tables(old_db: aiosqlite.Connection) -> None:
