@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from app.db.vk_storage.ingress import _SQLiteStore
+from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.scoped import ChatRef
 from app.services.feed_policy import RETENTION_SECONDS
 from app.vk.transport.events import IncomingMessage
@@ -35,10 +36,13 @@ class FeedCapture(_SQLiteStore):
         self._peers = peers
         self._publisher = publisher
 
-    async def capture(self, chat: ChatRef, event: IncomingMessage) -> FeedNotice | None:
+    async def capture(self, chat: ChatRef, claim: InboxClaim) -> FeedNotice | None:
+        """Publish the original before command handling; replay cannot rewrite it."""
+        event = claim.event
         if (
             type(event) is not IncomingMessage or chat.platform != "vk"
             or chat.bot_id != self._bot_id or event.bot_id != self._bot_id
+            or claim.group_id != self._bot_id or claim.peer_id != event.native_peer_id
             or chat.peer_kind != "conversation" or chat.native_peer_id != event.native_peer_id
             or event.native_peer_id not in self._peers or event.native_author_id <= 0
             or event.cmid is None or event.occurred_at is None
@@ -49,8 +53,9 @@ class FeedCapture(_SQLiteStore):
             reply = None
         has_media = bool(event.media_refs)
 
-        def insert(conn, now):
-            if not now - RETENTION_SECONDS < event.occurred_at <= now + 60:
+        def insert(conn: sqlite3.Connection, now: float) -> FeedNotice | None:
+            if (not now - RETENTION_SECONDS < event.occurred_at <= now + 60
+                    or not SQLiteInbox.owns_in_transaction(conn, now, claim)):
                 return None
             row = conn.execute(
                 """INSERT INTO message_feed(
@@ -78,3 +83,20 @@ class FeedCapture(_SQLiteStore):
         if notice is not None and self._publisher is not None:
             self._publisher.publish(notice.chat_id, notice.org_id, notice.message_id, 0)
         return notice
+
+    async def prune(self, *, limit: int = 500) -> int:
+        """Bound the VK-only maintenance transaction even when TG is not running."""
+        if type(limit) is not int or not 1 <= limit <= 5000:
+            raise ValueError("Invalid VK feed prune limit")
+
+        def delete(conn: sqlite3.Connection, now: float) -> int:
+            return sum(conn.execute(
+                f"""DELETE FROM {table} WHERE rowid IN (
+                       SELECT f.rowid FROM {table} f JOIN chats c USING (platform, chat_id)
+                       WHERE f.platform = 'vk' AND f.created_at <= ? AND c.bot_id = ?
+                       ORDER BY f.created_at, f.rowid LIMIT ?
+                    )""",
+                (int(now) - RETENTION_SECONDS, self._bot_id, limit),
+            ).rowcount for table in ("message_feed_edits", "message_feed"))
+
+        return await self._run(delete)

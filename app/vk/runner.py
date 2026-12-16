@@ -219,7 +219,7 @@ class Workers:
             await self.inbox.finish(claim)
             return
         if isinstance(event, IncomingMessage):
-            await self.feed.capture(chat, event)
+            await self.feed.capture(chat, claim)
         if (
             self.policy.commands and self.handler is not None
             and claim.received_at + REPLY_TTL > self.clock()
@@ -376,6 +376,7 @@ class Workers:
             now = self.clock()
             self._menus = {key: value for key, value in self._menus.items() if value[0] > now}
             await self.inbox.prune(self.group_id)
+            await self.feed.prune()
             await self.operations.reap(self.group_id)
             await self.operations.prune(self.group_id)
             await _pause(stop, 60)

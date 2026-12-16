@@ -13,6 +13,7 @@ from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.operations import OperationStatus, SQLiteOperations, operation_key
 from app.db.vk_storage.review import ReviewRecords
 from app.db.vk_storage.scoped import ScopedStore, UserRef
+from app.services.feed_policy import RETENTION_SECONDS
 from app.vk.config import ConfigError, VKConfig
 from app.vk.domain import commands
 from app.vk.domain.buttons import ButtonRegistry
@@ -162,6 +163,14 @@ async def test_reply_is_atomically_deduplicated_and_never_blindly_retried(
 async def test_feed_capture_checks_same_scope_and_publishes_once(tmp_path):
     async with runtime(tmp_path, policy=RuntimePolicy(frozenset({PEER}))) as (path, workers):
         chat = await workers.store.allocate_chat(PEER, "conversation")
+        sent = []
+
+        class Publisher:
+            def publish(self, *args):
+                sent.append(args)
+
+        workers.feed = FeedCapture(path, bot_id=7, peers=frozenset({PEER}),
+                                   publisher=Publisher(), clock=workers.clock)
         conn = await connect(path)
         try:
             await conn.execute(
@@ -176,16 +185,35 @@ async def test_feed_capture_checks_same_scope_and_publishes_once(tmp_path):
             await conn.commit()
             event = message(reply=Quote(12, "foreign quote", PEER + 1, 5))
             claim = await ingest(workers, event)
+            workers.clock.now += 45
+            assert await workers.feed.capture(chat, claim) is None
+            claim = await workers.inbox.claim(7, ttl_seconds=45)
+            assert await workers.feed.capture(chat, claim) is not None
+            # Crash after capture, before the event is handled: no duplicate publication.
+            assert await workers.inbox.release_claim(claim)
+            claim = await workers.inbox.claim(7, ttl_seconds=45)
             await workers.handle(claim)
-            assert await workers.feed.capture(chat, event) is None
-            assert await workers.feed.capture(chat, replace(event, bot_id=8)) is None
+            assert await workers.feed.capture(chat, claim) is None
+            assert sent == [(chat.chat_id, 9, 5, 0)]
+            foreign = await ingest(workers, replace(event, bot_id=8, cmid=6))
+            assert await workers.feed.capture(chat, foreign) is None
             no_timestamp = replace(event, cmid=7, occurred_at=None)
-            assert await workers.feed.capture(chat, no_timestamp) is None
+            claim = await ingest(workers, no_timestamp, "no-ts")
+            assert await workers.feed.capture(chat, claim) is None
             row, = await conn.execute_fetchall(
                 "SELECT platform, org_id, message_id, native_message_id, reply_to_message_id "
                 "FROM message_feed",
             )
             assert tuple(row) == ("vk", 9, 5, 192, None)
+            await conn.execute(
+                "INSERT INTO message_feed(chat_id, message_id, org_id, created_at, text) "
+                "VALUES (-100, 5, 9, 100, 'TG')",
+            )
+            await conn.commit()
+            workers.clock.now = 100 + RETENTION_SECONDS
+            assert await workers.feed.prune() == 1
+            remaining, = await conn.execute_fetchall("SELECT platform FROM message_feed")
+            assert remaining[0] == "telegram"
         finally:
             await conn.close()
 

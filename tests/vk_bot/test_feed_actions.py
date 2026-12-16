@@ -5,7 +5,7 @@ import pytest
 from app.db.database import connect
 from app.vk.domain.feed_actions import ActionResult, FeedActionConsumer
 
-from .test_runner import PEER, message, runtime
+from .test_runner import PEER, ingest, message, runtime
 
 
 async def setup(conn, workers):
@@ -27,7 +27,7 @@ async def setup(conn, workers):
         "platform) VALUES ('fixture-digest', 18, 9, 1, 200, 'vk')",
     )
     await conn.commit()
-    assert await workers.feed.capture(chat, message()) is not None
+    assert await workers.feed.capture(chat, await ingest(workers, message())) is not None
     await conn.execute(
         "INSERT INTO feed_actions(id, platform, bot_id, actor_platform, chat_id, message_id, "
         "org_id, actor_telegram_id, action, target_user_id, session_digest, created_at, "
