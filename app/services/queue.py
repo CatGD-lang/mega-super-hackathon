@@ -559,7 +559,7 @@ def parse_period(args: str | None) -> int:
     value = (args or "").strip().lower()
     if not value:
         return EXPORT_DEFAULT
-    if value.isdigit():
+    if value.isdecimal():
         if len(value) > 4 or int(value) < 1:
             raise PeriodError(tx.EXPORT_TOO_LONG.format(max_days=EXPORT_MAX_DAYS))
         seconds = int(value) * DAY

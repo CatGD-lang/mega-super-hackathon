@@ -511,10 +511,31 @@ async def test_case_errors_and_other_chat(db: aiosqlite.Connection) -> None:
 # --- экспорт -----------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("handler", "argument", "expected"),
+    [
+        (cmd_queue, "²", tx.QUEUE_BAD_PAGE),
+        (cmd_case, "#²", tx.CASE_USAGE),
+        (cmd_export, "²", tx.EXPORT_USAGE.format(max_days=90)),
+    ],
+)
+async def test_queue_commands_reject_non_decimal_digits(
+    db: aiosqlite.Connection, handler: Any, argument: str, expected: str
+) -> None:
+    bot = FakeBot()
+    message = FakeMessage()
+
+    await handler(message, bot, make_repos(db), command(argument), access=Access.ADMIN)
+
+    assert message.answers == [expected]
+    assert not bot.sent and not bot.documents
+
+
 def test_parse_period() -> None:
     assert parse_period(None) == 7 * DAY
     assert parse_period("7d") == 7 * DAY
     assert parse_period("14") == 14 * DAY
+    assert parse_period("١٤") == 14 * DAY
     assert parse_period("2w") == 14 * DAY
     assert parse_period("90д") == 90 * DAY
     for bad in ("91d", "100", "0", "abc", "13w"):

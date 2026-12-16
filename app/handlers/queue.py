@@ -70,7 +70,7 @@ async def cmd_queue(
     ):
         return
     raw = _first_arg(command)
-    if raw and not raw.isdigit():
+    if raw and not raw.isdecimal():
         await message.answer(tx.QUEUE_BAD_PAGE)
         return
     page = int(raw[:6]) if raw else 1
@@ -93,7 +93,7 @@ async def cmd_case(
     if not await ensure_allowed(message, bot, get_spec("case"), access):
         return
     raw = _first_arg(command).lstrip("#")
-    if not raw.isdigit() or len(raw) > 18:
+    if not raw.isdecimal() or len(raw) > 18:
         await message.answer(tx.CASE_USAGE)
         return
     service = QueueService(store=queue_store_for(repos))
