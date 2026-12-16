@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from html import escape
 from types import SimpleNamespace
 from typing import Any
 
@@ -464,15 +465,15 @@ async def test_dm_needs_reply(db: aiosqlite.Connection) -> None:
 async def test_dm_reports_telegram_refusal(db: aiosqlite.Connection) -> None:
     repos = Repositories.from_connection(db)
     bot = FakeBot()
+    error = "Bad Request: message can't be deleted"
     bot.delete_errors = [
-        TelegramBadRequest(method=None, message="Bad Request: message can't be deleted")  # type: ignore[arg-type]
+        TelegramBadRequest(method=None, message=error)  # type: ignore[arg-type]
     ]
     message = FakeMessage("/dm", reply_user=user())
 
     await run(cmd_dm, message, repos, bot)
 
-    assert len(message.answers) == 1
-    assert message.answers[0].startswith("Telegram отклонил команду")
+    assert message.answers == [ru.MANUAL_TG_ERROR.format(error=escape(error))]
     assert len(bot.of("delete_message")) == 1
 
 
