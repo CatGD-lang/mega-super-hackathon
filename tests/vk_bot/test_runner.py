@@ -22,6 +22,7 @@ from app.vk.domain.feed import FeedCapture
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalStore
+from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
 from app.vk.domain.router import Router
 from app.vk.runner import RuntimePolicy, Workers, check_schema, run_vk
@@ -233,6 +234,7 @@ def install_router(path, workers):
         workers.store, directory, moderator, portal, ButtonRegistry(bot_id=7),
         records=ModerationRecords(path, clock=workers.clock),
         rules=ChatRules(path, clock=workers.clock),
+        rating=ChatRating(path, bot_id=7, clock=workers.clock),
     )
 
 
@@ -430,6 +432,53 @@ async def test_rules_public_read_and_fenced_moderator_write(tmp_path, monkeypatc
         assert await workers.operations.claim(7, ttl_seconds=1) is None
         source = await workers.store.resolve_chat(PEER)
         assert await ChatRules(path).get(source, 7) == ("Правила беседы ещё не заданы.",)
+
+
+async def test_rating_uses_vk_history_and_checks_switch_before_parse(tmp_path, monkeypatch):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        other = await ScopedStore.open(path, bot_id=8)
+        try:
+            foreign = await other.allocate_chat(PEER, "conversation")
+        finally:
+            await other.close()
+        conn = await connect(path)
+        try:
+            await conn.executemany(
+                """INSERT INTO punishments(platform,chat_id,user_id,kind,source,created_at)
+                   VALUES (?,?,15,?,'manual',?)""",
+                [("telegram", -1001, "ban", 92), ("vk", source.chat_id, "warn", 93),
+                 ("vk", foreign.chat_id, "kick", 94)],
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+        provider_call = workers.client.call
+
+        async def call(method, params):
+            if method == "messages.getConversationMembers":
+                return {"count": 1, "items": [{"member_id": 15, "is_admin": True}]}
+            return await provider_call(method, params)
+
+        workers.client.call = call
+
+        async def command(text, seq):
+            workers.clock.now += 3
+            claim = await ingest(workers, message(text=text, cmid=seq), f"rating-{seq}")
+            await workers.handle(claim)
+            assert not await workers.inbox.owns_claim(claim)
+            _, answer = await send_one(workers, 701)
+            return answer["message"]
+
+        answer = await command("/rating 15", 1)
+        assert "В этой беседе: 3/100" in answer and "По беседам VK: 6.75/100" in answer
+        assert "выключен" in await command("/ratingsettings lookup off", 2)
+        assert "выключен" in await command("/rating malformed target", 3)
+        assert "не поддерживается" in await command("/ratingsettings join on", 4)
+        assert "включён" in await command("/ratingsettings lookup on", 5)
+        assert "Использование" in await command("/rating malformed target", 6)
 
 
 async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_path):

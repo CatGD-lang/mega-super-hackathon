@@ -8,11 +8,19 @@ from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.scoped import ChatRef, ScopedStore
 from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.chat_rules import ChatRules
-from app.vk.domain.commands import ParsedCommand, dispatch_command, match_command, render_check
+from app.vk.domain.commands import (
+    ParsedCommand,
+    RatingSetting,
+    TargetArgs,
+    dispatch_command,
+    match_command,
+    render_check,
+)
 from app.vk.domain.delivery import MenuReply, ReviewNotice
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
+from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
 from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
 
@@ -24,7 +32,7 @@ class Router:
         self, store: ScopedStore, directory: Directory, moderator: Moderator,
         portal: PortalStore, buttons: ButtonRegistry, *, shortname: str | None = None,
         records: ModerationRecords | None = None, reviews: Reviews | None = None,
-        rules: ChatRules | None = None,
+        rules: ChatRules | None = None, rating: ChatRating | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -35,6 +43,7 @@ class Router:
         self._records = records
         self._reviews = reviews
         self._rules = rules
+        self._rating = rating
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -111,11 +120,17 @@ class Router:
                     assert parsed.args is None or isinstance(parsed.args, str)
                     await self._rules.change(claim, source, parsed.args)
                     return ()
+            if self._rating is not None:
+                if parsed.name == "rating" and isinstance(parsed.args, TargetArgs):
+                    return await self._rating.lookup(message, source, parsed.args)
+                if parsed.name == "ratingsettings" and isinstance(parsed.args, RatingSetting):
+                    return await self._rating.configure(claim, source, parsed.args)
             return await self._preview(parsed, message, source)
 
         result = await dispatch_command(
             event, chat, self._store, access=access, shortname=self._shortname,
             portal_start=portal_start, command_effect=command_effect,
+            rating_lookup=self._rating.lookup_enabled if self._rating is not None else None,
         )
         return self._prompt(event, portal_reply) if portal_reply is not None else (result or ())
 

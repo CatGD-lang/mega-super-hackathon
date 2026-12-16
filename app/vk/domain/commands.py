@@ -149,6 +149,7 @@ class ParsedCommand:
 
 PortalStart = Callable[[IncomingMessage, ChatRef], Awaitable[Reply | None]]
 CommandEffect = Callable[[ParsedCommand, IncomingMessage, ChatRef], Awaitable[Reply | None]]
+RatingLookup = Callable[[IncomingMessage, ChatRef], Awaitable[bool | None]]
 
 
 def match_command(text: str, shortname: str | None = None) -> CommandMatch | None:
@@ -678,15 +679,14 @@ async def _local(
 async def dispatch_command(
     event: IncomingMessage, chat: ChatRef, store: ScopedStore, *, access: Access,
     shortname: str | None = None, portal_start: PortalStart | None = None,
-    command_effect: CommandEffect | None = None,
+    command_effect: CommandEffect | None = None, rating_lookup: RatingLookup | None = None,
 ) -> Reply | None:
     """None hands off to detection; an empty tuple consumes without a text reply.
 
     Hooks return plain text for the originating peer, or None if not wired.
     Effect hooks independently verify target, capabilities and authorisation;
     never return private incident text or export content to the source peer.
-    Rating additionally needs async rating_lookup_enabled(event, chat), checked
-    before parsing the target. Without this preflight rating fails closed.
+    Rating additionally needs a lookup preflight before parsing the target.
     The hidden rename hook additionally needs async authorize_owner(event, chat).
     """
     match = match_command(event.text, shortname)
@@ -725,7 +725,7 @@ async def dispatch_command(
         if not callable(authorize) or await authorize(event, chat) is not True:
             return (ACCESS_DENIED,)
     if spec.name == "rating":
-        lookup_enabled = getattr(command_effect, "rating_lookup_enabled", None)
+        lookup_enabled = rating_lookup or getattr(command_effect, "rating_lookup_enabled", None)
         enabled = await lookup_enabled(event, chat) if callable(lookup_enabled) else None
         if enabled is False:
             return ("Запрос рейтинга в этой беседе выключен.",)

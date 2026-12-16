@@ -42,6 +42,7 @@ from app.vk.domain.feed_actions import FeedActionConsumer
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
+from app.vk.domain.rating import ChatRating
 from app.vk.domain.review import Reviews
 from app.vk.domain.router import Response, Router
 from app.vk.transport.capabilities import probe_readiness
@@ -462,6 +463,7 @@ async def run_vk(
                                     site_url=os.getenv("SITE_URL") or DEFAULT_SITE_URL),
                         reviews.buttons, shortname=policy.shortname, records=records,
                         reviews=reviews, rules=ChatRules(config.database_path),
+                        rating=ChatRating(config.database_path, bot_id=group_id),
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,
