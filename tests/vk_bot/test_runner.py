@@ -16,6 +16,7 @@ from app.db.vk_storage.scoped import ScopedStore, UserRef
 from app.vk.config import ConfigError, VKConfig
 from app.vk.domain import commands
 from app.vk.domain.buttons import ButtonRegistry
+from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import ReplyQueue, neutral_ack, split_text
 from app.vk.domain.feed import FeedCapture
 from app.vk.domain.membership import Directory
@@ -231,6 +232,7 @@ def install_router(path, workers):
     workers.handler = Router(
         workers.store, directory, moderator, portal, ButtonRegistry(bot_id=7),
         records=ModerationRecords(path, clock=workers.clock),
+        rules=ChatRules(path, clock=workers.clock),
     )
 
 
@@ -378,6 +380,56 @@ async def test_portal_create_rolls_back_if_confirmation_cannot_be_queued(tmp_pat
             assert not await conn.execute_fetchall("SELECT 1 FROM portal_members")
         finally:
             await conn.close()
+
+
+async def test_rules_public_read_and_fenced_moderator_write(tmp_path, monkeypatch):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        admin, expire = False, False
+        provider_call = workers.client.call
+
+        async def call(method, params):
+            if method == "messages.getConversationMembers":
+                assert params["peer_id"] == PEER
+                if expire:
+                    workers.clock.now += 45
+                return {"count": 1, "items": [
+                    {"member_id": 15, "is_admin": admin, "is_owner": False},
+                ]}
+            return await provider_call(method, params)
+
+        workers.client.call = call
+        content = '/setrules <b>Текст</b> и <a href="https://example.com/a">ссылка</a>'
+
+        async def command(text, seq):
+            workers.clock.now += 3
+            claim = await ingest(workers, message(text=text, cmid=seq), f"cmd-{seq}")
+            await workers.handle(claim)
+            return claim
+
+        await command(content, 1)
+        _, error = await send_one(workers, 701)
+        assert "нет прав" in error["message"]
+        admin = True
+        claim = await command(content, 2)
+        assert not await workers.inbox.owns_claim(claim)
+        _, saved = await send_one(workers, 702)
+        assert "сохранены" in saved["message"]
+        admin = False
+        await command("/rules", 3)
+        _, rules = await send_one(workers, 703)
+        assert "Текст и ссылка (https://example.com/a)" in rules["message"]
+        assert "<b>" not in rules["message"]
+        admin = True
+        await command("/setrules clear", 4)
+        _, cleared = await send_one(workers, 704)
+        assert "очищены" in cleared["message"]
+        expire = True
+        await command(content, 5)
+        assert await workers.operations.claim(7, ttl_seconds=1) is None
+        source = await workers.store.resolve_chat(PEER)
+        assert await ChatRules(path).get(source, 7) == ("Правила беседы ещё не заданы.",)
 
 
 async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_path):

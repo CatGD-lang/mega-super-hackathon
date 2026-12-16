@@ -26,6 +26,7 @@ from app.db.vk_storage.scoped import ChatRef, PeerKind, ScopedStore
 from app.services.feed_delivery import FeedPublisher
 from app.utils.settings import DEFAULT_SITE_URL, ConfigError
 from app.vk.config import VKConfig
+from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import (
     REPLY_TTL,
     Client,
@@ -460,7 +461,7 @@ async def run_vk(
                         PortalStore(config.database_path, bot_id=group_id,
                                     site_url=os.getenv("SITE_URL") or DEFAULT_SITE_URL),
                         reviews.buttons, shortname=policy.shortname, records=records,
-                        reviews=reviews,
+                        reviews=reviews, rules=ChatRules(config.database_path),
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,

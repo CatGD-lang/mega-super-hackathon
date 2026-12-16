@@ -7,6 +7,7 @@ from app.db.vk_storage.ingress import InboxClaim
 from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.scoped import ChatRef, ScopedStore
 from app.vk.domain.buttons import ButtonRegistry
+from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.commands import ParsedCommand, dispatch_command, match_command, render_check
 from app.vk.domain.delivery import MenuReply, ReviewNotice
 from app.vk.domain.membership import Directory
@@ -23,6 +24,7 @@ class Router:
         self, store: ScopedStore, directory: Directory, moderator: Moderator,
         portal: PortalStore, buttons: ButtonRegistry, *, shortname: str | None = None,
         records: ModerationRecords | None = None, reviews: Reviews | None = None,
+        rules: ChatRules | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -32,6 +34,7 @@ class Router:
         self._shortname = shortname
         self._records = records
         self._reviews = reviews
+        self._rules = rules
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -98,9 +101,21 @@ class Router:
             portal_reply = await self._portal.start(message, source)
             return ()
 
+        async def command_effect(
+            parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
+        ) -> tuple[str, ...] | None:
+            if self._rules is not None:
+                if parsed.name == "rules":
+                    return await self._rules.get(source, claim.group_id)
+                if parsed.name == "setrules":
+                    assert parsed.args is None or isinstance(parsed.args, str)
+                    await self._rules.change(claim, source, parsed.args)
+                    return ()
+            return await self._preview(parsed, message, source)
+
         result = await dispatch_command(
             event, chat, self._store, access=access, shortname=self._shortname,
-            portal_start=portal_start, command_effect=self._preview,
+            portal_start=portal_start, command_effect=command_effect,
         )
         return self._prompt(event, portal_reply) if portal_reply is not None else (result or ())
 
