@@ -290,7 +290,8 @@ async def test_staffdel_by_id_only_in_this_chat(db: aiosqlite.Connection) -> Non
 
     result = await run(cmd_staffdel, FakeMessage("/staffdel 123456789"), db)
 
-    assert "не числится" in result.texts[0]
+    mention = '<a href="tg://user?id=123456789">123456789</a>'
+    assert result.texts == [ru.STAFF_NOT_FOUND.format(who=mention)]
     assert await StaffRepository(db).get_role(OTHER_CHAT, 123456789) == AUDITOR
 
 
