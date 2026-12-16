@@ -1,0 +1,83 @@
+"""Route normalized deliveries without trusting user payloads as authority."""
+
+from __future__ import annotations
+
+from app.commands import Access
+from app.db.vk_storage.ingress import InboxClaim
+from app.db.vk_storage.scoped import ChatRef, ScopedStore
+from app.vk.domain.buttons import ButtonRegistry
+from app.vk.domain.commands import ParsedCommand, dispatch_command, match_command, render_check
+from app.vk.domain.delivery import MenuReply
+from app.vk.domain.membership import Directory
+from app.vk.domain.moderation import Moderator
+from app.vk.domain.portal import PortalReply, PortalStore
+from app.vk.transport.events import ButtonPress, IncomingMessage
+
+Response = tuple[str | MenuReply, ...] | PortalReply
+
+
+class Router:
+    def __init__(
+        self, store: ScopedStore, directory: Directory, moderator: Moderator,
+        portal: PortalStore, buttons: ButtonRegistry, *, shortname: str | None = None,
+    ) -> None:
+        self._store = store
+        self._directory = directory
+        self._moderator = moderator
+        self._portal = portal
+        self._buttons = buttons
+        self._shortname = shortname
+
+    def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
+        if reply.peer_id != event.native_peer_id:
+            return ()
+        if reply.sensitive:
+            return reply
+        if not reply.choices:
+            return (reply.text,)
+        menu = self._buttons.prepare(event, reply.choices)
+        return (MenuReply(reply.text + menu.text_suffix, menu.bind, menu.keyboard_json),)
+
+    async def _preview(
+        self, parsed: ParsedCommand, event: IncomingMessage, chat: ChatRef,
+    ) -> tuple[str, ...] | None:
+        if parsed.name == "check" and isinstance(parsed.args, str):
+            return render_check(await self._moderator.preview(parsed.args, chat=chat))
+        return None
+
+    async def __call__(self, claim: InboxClaim, chat: ChatRef) -> Response:
+        event = claim.event
+        if not isinstance(event, (IncomingMessage, ButtonPress)):
+            return ()
+        settings = await self._store.get_chat(chat)
+        if settings is None or not settings.enabled:
+            return ()
+        selection = await self._buttons.resolve(event)
+        if selection is not None:
+            reply = await self._portal.apply(event, chat, selection)
+            return self._prompt(event, reply) if reply is not None else ()
+        if isinstance(event, ButtonPress):
+            return ()
+        match = match_command(event.text, self._shortname)
+        if match is None:
+            if chat.peer_kind == "conversation":
+                await self._moderator.handle(event, chat, delivery_key=claim.delivery_key,
+                                             claim=claim)
+            return ()
+
+        # For public commands, do not spend VK quota fetching a role they do not use.
+        access = Access.ALL
+        if match.spec.name == "help" or match.spec.access > Access.ALL:
+            access = await self._directory.access(event, chat)
+        portal_reply = None
+
+        async def portal_start(message: IncomingMessage, source: ChatRef) -> tuple[str, ...]:
+            nonlocal portal_reply
+            portal_reply = await self._portal.start(message, source)
+            return ()
+
+        result = await dispatch_command(
+            event, chat, self._store, access=access, shortname=self._shortname,
+            portal_start=portal_start, command_effect=self._preview,
+        )
+        return self._prompt(event, portal_reply) if portal_reply is not None else (result or ())

@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -17,8 +18,9 @@ from app.vk.transport.events import ButtonPress, IncomingMessage
 
 _MAX_MESSAGE_UNITS = 4096
 _MAX_PARTS = 16
-_REPLY_TTL = 90
-_ACK_WINDOW = 2
+REPLY_TTL = 90
+_ACK_WINDOW = 60
+_ACK_BUDGET = 2
 
 
 class Client(Protocol):
@@ -26,6 +28,30 @@ class Client(Protocol):
     def auth_code(self) -> int | None: ...
 
     async def call(self, method: str, params: Mapping[str, VkParam]) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class MenuReply:
+    text: str = field(repr=False)
+    bind: Callable[[int], bool] = field(repr=False)
+    keyboard: str | None = field(default=None, repr=False)
+
+
+def reply_key(claim: InboxClaim, index: int) -> str:
+    return operation_key("inbox-reply", claim.delivery_key, str(index), claim.peer_id)
+
+
+def delivered_cmid(result: object, peer_id: int) -> int | None:
+    if not isinstance(result, list) or len(result) != 1 or not isinstance(row := result[0], dict):
+        return None
+    cmid = row.get("conversation_message_id")
+    message_id = row.get("message_id")
+    if (
+        type(row.get("peer_id")) is int and row["peer_id"] == peer_id and "error" not in row
+        and type(message_id) is int and message_id > 0 and type(cmid) is int and cmid > 0
+    ):
+        return cmid
+    return None
 
 
 def split_text(text: str) -> tuple[str, ...]:
@@ -53,7 +79,7 @@ class ReplyQueue(_SQLiteStore):
     def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
         super().__init__(path, clock=clock, busy_timeout_ms=5000)
 
-    async def complete(self, claim: InboxClaim, replies: Sequence[str]) -> bool:
+    async def complete(self, claim: InboxClaim, replies: Sequence[str | MenuReply]) -> bool:
         """Commit pending send intents together with the fenced inbox completion."""
         event = claim.event
         if (
@@ -61,23 +87,35 @@ class ReplyQueue(_SQLiteStore):
             or event.native_peer_id != claim.peer_id or event.native_author_id <= 0
         ):
             raise ValueError("Invalid VK reply scope")
-        parts = [part for text in replies[:_MAX_PARTS] for part in split_text(text)][:_MAX_PARTS]
+        parts: list[tuple[str, MenuReply | None]] = []
+        for reply in replies[:_MAX_PARTS]:
+            if isinstance(reply, MenuReply):
+                if split_text(reply.text) != (reply.text,) or len(replies) != 1:
+                    raise ValueError("VK menu must fit one message")
+                parts.append((reply.text, reply))
+            else:
+                parts.extend((part, None) for part in split_text(reply))
 
         def finish(conn, now):
             if not SQLiteInbox.finish_in_transaction(conn, now, claim):
                 return False
-            deadline = claim.received_at + _REPLY_TTL
+            deadline = claim.received_at + REPLY_TTL
             if now >= deadline:
                 return True  # Never send stale command output after an outage.
-            for index, part in enumerate(parts):
-                body = dict(peer_id=claim.peer_id, message=part, dont_parse_links=1,
-                            disable_mentions=1)
-                if isinstance(event, IncomingMessage) and event.cmid is not None:
+            for index, (part, menu) in enumerate(parts[:_MAX_PARTS]):
+                body = dict(message=part, dont_parse_links=1, disable_mentions=1)
+                if menu is not None:
+                    body["peer_ids"] = [claim.peer_id]
+                    if menu.keyboard is not None:
+                        body["keyboard"] = menu.keyboard
+                else:
+                    body["peer_id"] = claim.peer_id
+                if menu is None and isinstance(event, IncomingMessage) and event.cmid is not None:
                     body["forward"] = json.dumps({"peer_id": claim.peer_id, "is_reply": 1,
                                                   "conversation_message_ids": [event.cmid]})
                 SQLiteOperations.put_in_transaction(
                     conn, now, claim.group_id,
-                    operation_key("inbox-reply", claim.delivery_key, str(index), claim.peer_id),
+                    reply_key(claim, index),
                     peer_id=claim.peer_id, method="messages.send", params=body,
                     deadline=deadline, max_attempts=1,
                 )
@@ -100,7 +138,7 @@ async def neutral_ack(
     try:
         response = await asyncio.wait_for(client.call("messages.sendMessageEventAnswer", {
             "peer_id": claim.peer_id, "user_id": event.native_author_id, "event_id": event.event_id,
-        }), timeout=remaining)
+        }), timeout=min(remaining, _ACK_BUDGET))
     except VkAuthError:
         raise
     except (VkError, asyncio.TimeoutError):

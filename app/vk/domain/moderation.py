@@ -14,6 +14,8 @@ from app.analysis.normalize import normalize_text
 from app.analysis.rules import load_ruleset
 from app.analysis.stopwords import DETECTOR_NAME
 from app.db.contract.models import Chat
+from app.db.vk_storage.ingress import InboxClaim
+from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, ScopeError, UserRef
 from app.services.dedup import DedupCache
 from app.services.stopwords import StopwordService
@@ -107,9 +109,8 @@ class _ScopedFilters:
 class Moderator:
     """Call for ordinary delivered messages, only after recognition/routing of commands.
 
-    The runner supplies the durable inbox key, and (optionally) a trusted atomic
-    first-seen observation. Local event/warning writes are not atomic with inbox
-    completion: a bounded in-process cache helps reentrancy, not crash dedup.
+    The runner supplies the fenced inbox claim and a scoped record writer.
+    The TTL cache is advisory and never replaces durable fencing.
     """
 
     def __init__(
@@ -117,6 +118,7 @@ class Moderator:
         directory: Directory | None = None, executor: SanctionExecutor | None = None,
         dedup: DedupCache | None = None, warn_ttl: int = DEFAULT_WARN_TTL,
         clock: Callable[[], float] = time.time,
+        records: ModerationRecords | None = None,
     ) -> None:
         if type(warn_ttl) is not int or warn_ttl <= 0:
             raise ValueError("Invalid VK warning TTL")
@@ -127,6 +129,7 @@ class Moderator:
         self._dedup = dedup if dedup is not None else DedupCache()
         self._clock = clock
         self._warn_ttl = warn_ttl
+        self._records = records
         self._recent: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._inflight: set[tuple[int, str]] = set()
 
@@ -155,6 +158,7 @@ class Moderator:
 
     async def handle(
         self, event: Event, chat: ChatRef, *, delivery_key: str, first_observed: bool = False,
+        claim: InboxClaim | None = None,
     ) -> ModerationOutcome:
         if not isinstance(event, IncomingMessage):
             return ModerationOutcome(skipped="unsupported_event")
@@ -168,6 +172,9 @@ class Moderator:
         if (
             not isinstance(delivery_key, str) or not 1 <= len(delivery_key) <= 256
             or not delivery_key.isprintable()
+            or self._records is not None and (
+                claim is None or claim.event is not event or claim.delivery_key != delivery_key
+            )
         ):
             raise ValueError("Invalid VK delivery key")
         try:
@@ -184,7 +191,7 @@ class Moderator:
         self._inflight.add(key)
         try:
             outcome = await self._handle_message(
-                event, chat, settings, delivery_key, first_observed,
+                event, chat, settings, delivery_key, first_observed, claim,
             )
         finally:
             self._inflight.remove(key)
@@ -195,7 +202,7 @@ class Moderator:
 
     async def _handle_message(
         self, event: IncomingMessage, chat: ChatRef, settings: Chat, delivery_key: str,
-        first_observed: bool,
+        first_observed: bool, claim: InboxClaim | None,
     ) -> ModerationOutcome:
         user = UserRef("vk", event.native_author_id)
         human = is_human(user.user_id)
@@ -235,37 +242,46 @@ class Moderator:
             return ModerationOutcome(plan, skipped=plan.skipped)
         if await self._store.get_chat(chat) != settings:
             return ModerationOutcome(skipped="settings_changed")
-        return await self._record(event, chat, settings, user, plan, delivery_key, now)
+        return await self._record(event, chat, settings, user, plan, delivery_key, now, claim)
 
     async def _record(
         self, event: IncomingMessage, chat: ChatRef, settings: Chat, user: UserRef,
-        plan: ModerationPlan, delivery_key: str, now: int,
+        plan: ModerationPlan, delivery_key: str, now: int, claim: InboxClaim | None,
     ) -> ModerationOutcome:
         verdict = plan.verdict
         cmid = event.cmid
         message = MessageRef(chat, cmid) if cmid is not None and _valid_cmid(cmid) else None
         rule = verdict.top_finding
-        event_id = await self._store.add_event(
-            chat, message=message, user=user, verdict=verdict.action.value, score=verdict.score,
-            findings=[{"rule_id": f.rule_id, "title": f.title, "category": f.category.value,
-                       "severity": f.severity.value, "score": f.score,
-                       "action_hint": f.action_hint.value, "sensitive": f.sensitive}
-                      for f in verdict.findings],
-            action="review_no_punish" if verdict.no_punish else "review" if plan.review else "none",
-            rule_id=rule.rule_id if rule else None,
-            now=now,
-        )
-        await self._store.save_incident_text(chat, event_id, event.text, verdict, now=now)
+        findings = [{"rule_id": f.rule_id, "title": f.title, "category": f.category.value,
+                     "severity": f.severity.value, "score": f.score,
+                     "action_hint": f.action_hint.value, "sensitive": f.sensitive}
+                    for f in verdict.findings]
+        action = "review_no_punish" if verdict.no_punish else "review" if plan.review else "none"
         warning_recorded = plan.strike.punishment is not Punishment.NONE
-        if warning_recorded:
-            await self._store.add_warning(
-                chat, user, rule_id=rule.rule_id if rule else None, reason=plan.strike.reason,
-                ttl_seconds=self._warn_ttl, now=now,
+        if self._records is not None and claim is not None:
+            event_id = await self._records.record(
+                claim, chat, settings, verdict, findings=findings, action=action,
+                warning=(plan.strike.reason, self._warn_ttl) if warning_recorded else None,
             )
+            if event_id is None:
+                return ModerationOutcome(skipped="fenced")
+        else:
+            event_id = await self._store.add_event(
+                chat, message=message, user=user, verdict=verdict.action.value, score=verdict.score,
+                findings=findings, action=action, rule_id=rule.rule_id if rule else None, now=now,
+            )
+            await self._store.save_incident_text(chat, event_id, event.text, verdict, now=now)
+            if warning_recorded:
+                await self._store.add_warning(
+                    chat, user, rule_id=rule.rule_id if rule else None, reason=plan.strike.reason,
+                    ttl_seconds=self._warn_ttl, now=now,
+                )
         deletion = None
         if plan.delete:
             deletion = EffectResult(EffectStatus.UNSUPPORTED)
-            if message is not None and self._executor is not None:
+            # The live runtime only uses the transactional path. An external intent
+            # cannot be added after fenced completion until both share the transaction.
+            if message is not None and self._executor is not None and self._records is None:
                 deletion = await self._executor.enqueue_delete(
                     message, user, source_id=delivery_key, expected_org_id=settings.org_id,
                     expected_mode=settings.mode,

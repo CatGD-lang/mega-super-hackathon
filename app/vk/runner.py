@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
+import re
+import secrets
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -16,13 +19,28 @@ import aiohttp
 import aiosqlite
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox
+from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.operations import OperationStatus, SQLiteOperations
 from app.db.vk_storage.scoped import ChatRef, PeerKind, ScopedStore
 from app.services.feed_delivery import FeedPublisher
-from app.utils.settings import ConfigError
+from app.utils.settings import DEFAULT_SITE_URL, ConfigError
 from app.vk.config import VKConfig
-from app.vk.domain.delivery import Client, ReplyQueue, neutral_ack
+from app.vk.domain.buttons import ButtonRegistry
+from app.vk.domain.delivery import (
+    REPLY_TTL,
+    Client,
+    MenuReply,
+    ReplyQueue,
+    delivered_cmid,
+    neutral_ack,
+    reply_key,
+)
 from app.vk.domain.feed import FeedCapture
+from app.vk.domain.feed_actions import FeedActionConsumer
+from app.vk.domain.membership import Directory
+from app.vk.domain.moderation import Moderator
+from app.vk.domain.portal import PortalReply, PortalStore
+from app.vk.domain.router import Response, Router
 from app.vk.transport.capabilities import probe_readiness
 from app.vk.transport.client import VkClient
 from app.vk.transport.errors import VkAuthError, VkError, VkFatalError, VkTransientError
@@ -45,6 +63,7 @@ class RuntimePolicy:
     peers: frozenset[int] = frozenset()
     direct_messages: bool = False
     commands: bool = False
+    shortname: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> RuntimePolicy:
@@ -62,15 +81,18 @@ class RuntimePolicy:
                 raise ConfigError(f"{key}: ожидается true/false")
             return value == "true"
 
+        shortname = env.get("SHIELD_VK_SHORTNAME", "").strip()
+        if shortname and not re.fullmatch(r"[A-Za-z0-9_.]{1,64}", shortname):
+            raise ConfigError("SHIELD_VK_SHORTNAME: ожидается короткое имя сообщества")
         return cls(frozenset(map(int, parts)), flag("SHIELD_VK_DIRECT_MESSAGES"),
-                   flag("SHIELD_VK_COMMANDS"))
+                   flag("SHIELD_VK_COMMANDS"), shortname or None)
 
 
 class Poller(Protocol):
     async def step(self) -> PollOutcome: ...
 
 
-Handler = Callable[[InboxClaim, ChatRef], Awaitable[tuple[str, ...]]]
+Handler = Callable[[InboxClaim, ChatRef], Awaitable[Response]]
 
 
 async def check_schema(path: Path) -> None:
@@ -102,7 +124,8 @@ class Workers:
     def __init__(
         self, *, store: ScopedStore, inbox: SQLiteInbox, operations: SQLiteOperations,
         replies: ReplyQueue, feed: FeedCapture, client: Client, policy: RuntimePolicy,
-        handler: Handler | None = None, clock: Callable[[], float] = time.time,
+        handler: Handler | None = None, feed_actions: FeedActionConsumer | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
         self.inbox = inbox
@@ -112,7 +135,9 @@ class Workers:
         self.client = client
         self.policy = policy
         self.handler = handler
+        self.feed_actions = feed_actions
         self.clock = clock
+        self._menus: dict[str, tuple[float, MenuReply]] = {}
 
     @property
     def group_id(self) -> int:
@@ -159,10 +184,12 @@ class Workers:
         event = claim.event
         if claim.group_id != self.group_id or self.client.auth_code is not None:
             return
+        if not await self.inbox.owns_claim(claim):
+            return
         kind = self._peer_kind(claim)
         if (
-            kind is None or event.native_author_id <= 0
-            or not isinstance(event, (IncomingMessage, ButtonPress))
+            kind is None or not isinstance(event, (IncomingMessage, ButtonPress))
+            or isinstance(event, ButtonPress) and event.native_author_id <= 0
         ):
             await self.inbox.finish(claim)
             return
@@ -183,12 +210,56 @@ class Workers:
             await self.feed.capture(chat, event)
         if (
             self.policy.commands and self.handler is not None
-            and claim.received_at + 90 > self.clock()
+            and claim.received_at + REPLY_TTL > self.clock()
         ):
             response = await self.handler(claim, chat)
-            await self.replies.complete(claim, response)
+            if isinstance(response, PortalReply):
+                await self._send_sensitive(claim, response)
+            elif event.native_author_id > 0:
+                menu = response[0] if response and isinstance(response[0], MenuReply) else None
+                key = reply_key(claim, 0) if menu is not None else None
+                if menu is not None:
+                    self._menus[key] = (claim.received_at + REPLY_TTL, menu)
+                try:
+                    committed = await self.replies.complete(claim, response)
+                except BaseException:
+                    self._menus.pop(key, None)
+                    raise
+                if not committed:
+                    self._menus.pop(key, None)
+            else:
+                await self.inbox.finish(claim)
         else:
             await self.inbox.finish(claim)
+
+    async def _send_sensitive(self, claim: InboxClaim, reply: PortalReply) -> None:
+        peer = claim.peer_id
+        if (
+            not reply.sensitive or reply.choices or self._peer_kind(claim) != "dm"
+            or reply.peer_id != peer or claim.received_at + REPLY_TTL <= self.clock()
+        ):
+            await self.inbox.finish(claim, failed=True)
+            return
+        # At-most-once: consume the input before letting a secret leave memory.
+        # If the process exits now, the user can request a fresh address-bound code.
+        if not await self.inbox.finish(claim):
+            return
+        try:
+            allowed = await self.client.call("messages.isMessagesFromGroupAllowed", {
+                "group_id": self.group_id, "user_id": peer,
+            })
+            if (
+                isinstance(allowed, dict) and type(allowed.get("is_allowed")) is int
+                and allowed["is_allowed"] == 1 and claim.received_at + REPLY_TTL > self.clock()
+            ):
+                await self.client.call("messages.send", {
+                    "peer_id": peer, "message": reply.text, "dont_parse_links": 1,
+                    "disable_mentions": 1, "random_id": secrets.randbelow(2**31 - 1) + 1,
+                })
+        except VkAuthError:
+            raise
+        except VkError:
+            logger.warning("VK: private portal delivery not confirmed")
 
     async def process(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -214,13 +285,16 @@ class Workers:
         while not stop.is_set():
             if self.client.auth_code is not None:
                 raise VkAuthError(self.client.auth_code)
-            claim = await self.operations.claim(self.group_id, ttl_seconds=_CLAIM_TTL)
+            claim = await self.operations.claim(
+                self.group_id, ttl_seconds=_CLAIM_TTL, method="messages.send",
+            )
             if claim is None:
                 await _pause(stop, _IDLE_INTERVAL)
                 continue
             op = claim.operation
             chat = await self.store.resolve_chat(op.peer_id) if op.peer_id > 0 else None
-            allowed = chat is not None and (
+            settings = await self.store.get_chat(chat) if chat is not None else None
+            allowed = settings is not None and settings.enabled and (
                 chat.peer_kind == "conversation" and op.peer_id in self.policy.peers
                 or chat.peer_kind == "dm" and self.policy.direct_messages
             )
@@ -231,9 +305,16 @@ class Workers:
             if dispatch is None:
                 continue
             outcome = OperationStatus.FAILED
-            if allowed and op.method == "messages.send" and self.policy.commands:
+            params = dispatch.params
+            menu_entry = self._menus.pop(op.operation_key, None)
+            is_menu = "peer_ids" in params
+            cmid = None
+            if (
+                allowed and self.policy.commands
+                and (not is_menu or menu_entry is not None and menu_entry[0] > self.clock())
+            ):
                 try:
-                    result = await self.client.call(op.method, dispatch.params)
+                    result = await self.client.call(op.method, params)
                 except VkFatalError as error:
                     if isinstance(error, VkAuthError):
                         await self.operations.finish(dispatch.claim, outcome=outcome)
@@ -241,19 +322,35 @@ class Workers:
                 except VkError:
                     outcome = OperationStatus.UNKNOWN
                 else:
-                    outcome = (
-                        OperationStatus.SUCCEEDED if type(result) is int and result > 0
-                        else OperationStatus.UNKNOWN
-                    )
+                    if is_menu and menu_entry is not None:
+                        cmid = delivered_cmid(result, op.peer_id)
+                        outcome = (OperationStatus.SUCCEEDED if cmid is not None
+                                   else OperationStatus.UNKNOWN)
+                    else:
+                        outcome = (OperationStatus.SUCCEEDED if type(result) is int and result > 0
+                                   else OperationStatus.UNKNOWN)
             if not await self.operations.finish(dispatch.claim, outcome=outcome):
                 logger.warning("VK: operation completion was fenced")
+            elif cmid is not None and menu_entry is not None and menu_entry[0] > self.clock():
+                menu_entry[1].bind(cmid)
 
     async def maintain(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
+            now = self.clock()
+            self._menus = {key: value for key, value in self._menus.items() if value[0] > now}
             await self.inbox.prune(self.group_id)
             await self.operations.reap(self.group_id)
             await self.operations.prune(self.group_id)
             await _pause(stop, 60)
+
+    async def consume_feed_actions(self, stop: asyncio.Event) -> None:
+        if self.feed_actions is None:
+            return
+        while not stop.is_set():
+            if self.client.auth_code is not None:
+                raise VkAuthError(self.client.auth_code)
+            if not await self.feed_actions.run_once():
+                await _pause(stop, _IDLE_INTERVAL)
 
 
 async def _supervise(
@@ -264,6 +361,8 @@ async def _supervise(
     jobs = {asyncio.create_task(workers.process(stop)), asyncio.create_task(workers.maintain(stop))}
     if workers.policy.commands:
         jobs.add(asyncio.create_task(workers.send(stop)))
+    if workers.feed_actions is not None:
+        jobs.add(asyncio.create_task(workers.consume_feed_actions(stop)))
     signal = asyncio.create_task(stop.wait())
     tasks = {poll, leader, signal, *jobs}
     try:
@@ -314,11 +413,25 @@ async def run_vk(
                 logger.error("VK: another Long Poll leader is active")
                 return 1
             try:
+                operations = SQLiteOperations(config.database_path)
+                handler = None
+                if policy.commands:
+                    directory = Directory(client, store)
+                    handler = Router(
+                        store, directory, Moderator(store, directory=directory,
+                                                   records=ModerationRecords(config.database_path)),
+                        PortalStore(config.database_path, bot_id=group_id,
+                                    site_url=os.getenv("SITE_URL") or DEFAULT_SITE_URL),
+                        ButtonRegistry(bot_id=group_id), shortname=policy.shortname,
+                    )
                 workers = Workers(
-                    store=store, inbox=inbox, operations=SQLiteOperations(config.database_path),
+                    store=store, inbox=inbox, operations=operations,
                     replies=ReplyQueue(config.database_path), client=client, policy=policy,
                     feed=FeedCapture(config.database_path, bot_id=group_id, peers=policy.peers,
-                                     publisher=publisher),
+                                      publisher=publisher),
+                    handler=handler, feed_actions=FeedActionConsumer(
+                        config.database_path, bot_id=group_id, peers=policy.peers,
+                    ),
                 )
                 async with LongPoll(client, inbox, lease) as poller:
                     await _supervise(workers, poller, lease, stop)

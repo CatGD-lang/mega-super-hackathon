@@ -325,6 +325,13 @@ class SQLiteInbox(_SQLiteStore):
             conn, now, claim, "status = 'pending', claim_token = NULL, claim_expires_at = NULL", (),
         ))
 
+    async def owns_claim(self, claim: InboxClaim) -> bool:
+        return await self._run(lambda conn, now: conn.execute(
+            """SELECT 1 FROM vk_inbox WHERE group_id = ? AND peer_id = ? AND delivery_key = ?
+               AND status = 'claimed' AND claim_token = ? AND claim_expires_at > ?""",
+            (claim.group_id, claim.peer_id, claim.delivery_key, claim.token, now),
+        ).fetchone() is not None, write=False)
+
     @staticmethod
     def _claim_update(conn, now, claim, values_sql, params) -> bool:
         return bool(conn.execute(

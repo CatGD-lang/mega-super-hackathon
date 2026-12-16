@@ -4,12 +4,15 @@ import pytest
 
 from app.analysis.base import ActionHint, Category, Finding, Severity, VerdictAction, aggregate
 from app.db.database import connect, init_db
+from app.db.vk_storage.ingress import SQLiteInbox
+from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.scoped import ScopedStore, UserRef
 from app.services.strikes import Punishment
 from app.vk.domain.effects import EffectStatus
 from app.vk.domain.membership import Member
 from app.vk.domain.moderation import Moderator
-from app.vk.transport.events import IncomingEdit, IncomingMessage, MediaRef
+from app.vk.transport.events import Delivery, IncomingEdit, IncomingMessage, MediaRef
+from app.vk.transport.inbox import CommitResult, PollCommit
 
 PEER = 2_000_000_042
 ACTOR = UserRef("vk", 18)
@@ -160,3 +163,43 @@ async def test_preview_uses_scoped_stopwords_and_does_not_record(setup):
     assert (await moderator.preview("example", chat=chat)).action is VerdictAction.BLOCK
     assert (await moderator.preview("example", chat=peer)).action is VerdictAction.ALLOW
     assert not await store.recent_events(chat)
+
+
+@pytest.mark.parametrize("crash_after_commit", [True, False])
+async def test_moderation_records_are_fenced_across_restart(setup, tmp_path, crash_after_commit):
+    store, chat = setup
+    now = float(NOW)
+
+    def clock():
+        return now
+
+    path = tmp_path / "vk.db"
+    inbox = SQLiteInbox(path, clock=clock)
+    records = ModerationRecords(path, clock=clock)
+    lease = await inbox.acquire(chat.bot_id, ttl_seconds=100)
+    cursor = (await inbox.poll_state(lease)).cursor
+    delivery = Delivery("delivery", PEER, MESSAGE)
+    assert await inbox.commit(lease, PollCommit(cursor, "1", (delivery,))) is CommitResult.COMMITTED
+    old_claim = await inbox.claim(chat.bot_id, ttl_seconds=5)
+
+    def restart():
+        return Moderator(store, Analyzer(BLOCK), directory=Directory(), records=records,
+                         clock=clock)
+
+    async def handle(claim):
+        return await restart().handle(
+            claim.event, chat, delivery_key=claim.delivery_key, claim=claim,
+        )
+
+    if crash_after_commit:
+        assert (await handle(old_claim)).warning_recorded
+    now += 6
+    assert (await handle(old_claim)).skipped == "fenced"
+    new_claim = await inbox.claim(chat.bot_id, ttl_seconds=5)
+    if crash_after_commit:
+        assert new_claim is None
+    else:
+        assert new_claim is not None and (await handle(new_claim)).warning_recorded
+    events = await store.recent_events(chat)
+    assert len(events) == await store.count_warnings(chat, ACTOR, now=int(now)) == 1
+    assert await store.get_incident_text(chat, events[0].id, now=int(now)) == MESSAGE.text

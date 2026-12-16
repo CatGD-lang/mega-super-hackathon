@@ -258,9 +258,14 @@ class SQLiteOperations(_SQLiteStore):
         _scope(group_id)
         return await self._run(lambda conn, now: self._reap(conn, now, group_id))
 
-    async def claim(self, group_id: int, *, ttl_seconds: float) -> OperationClaim | None:
+    async def claim(
+        self, group_id: int, *, ttl_seconds: float, method: str | None = None,
+    ) -> OperationClaim | None:
+        """Reserve only work owned by this consumer when a method is specified."""
         _scope(group_id)
         _positive(ttl_seconds)
+        if method is not None and method not in _PARAMS:
+            raise ValueError("Unsupported VK operation method")
 
         def work(conn: sqlite3.Connection, now: float) -> OperationClaim | None:
             self._reap(conn, now, group_id)
@@ -269,9 +274,10 @@ class SQLiteOperations(_SQLiteStore):
                 """UPDATE vk_operations SET status = 'claimed',
                        claim_token = ?, claim_expires_at = min(?, deadline)
                    WHERE rowid = (SELECT rowid FROM vk_operations
-                       WHERE group_id = ? AND status = 'queued' AND not_before <= ? AND deadline > ?
+                        WHERE group_id = ? AND status = 'queued' AND not_before <= ?
+                          AND deadline > ? AND (? IS NULL OR method = ?)
                        ORDER BY not_before, rowid LIMIT 1) RETURNING *""",
-                (token, now + ttl_seconds, group_id, now, now),
+                 (token, now + ttl_seconds, group_id, now, now, method, method),
             ).fetchone()
             return OperationClaim(_operation(row), token, row["claim_expires_at"]) if row else None
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
@@ -11,11 +12,24 @@ from app.db.vk_storage.ingress import SQLiteInbox
 from app.db.vk_storage.operations import OperationStatus, SQLiteOperations, operation_key
 from app.db.vk_storage.scoped import ScopedStore
 from app.vk.config import ConfigError, VKConfig
+from app.vk.domain import commands
+from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.delivery import ReplyQueue, neutral_ack, split_text
 from app.vk.domain.feed import FeedCapture
+from app.vk.domain.membership import Directory
+from app.vk.domain.moderation import Moderator
+from app.vk.domain.portal import PortalStore
+from app.vk.domain.router import Router
 from app.vk.runner import RuntimePolicy, Workers, check_schema, run_vk
 from app.vk.transport.errors import VkAuthError, VkUnknownOutcome
-from app.vk.transport.events import CHAT_BASE, ButtonPress, Delivery, IncomingMessage, Quote
+from app.vk.transport.events import (
+    CHAT_BASE,
+    ButtonPress,
+    ClientCapabilities,
+    Delivery,
+    IncomingMessage,
+    Quote,
+)
 from app.vk.transport.inbox import CommitResult, PollCommit
 
 PEER = CHAT_BASE + 12
@@ -183,7 +197,7 @@ async def test_ack_is_neutral_expiring_and_respects_auth_revocation(tmp_path):
         client.error = VkAuthError(5)
         with pytest.raises(VkAuthError):
             await neutral_ack(client, claim, clock=workers.clock)
-        workers.clock.now += 3
+        workers.clock.now += 60
         assert not await neutral_ack(client, claim, clock=workers.clock)
         assert len(client.calls) == 2
 
@@ -193,3 +207,102 @@ def test_split_text_does_not_split_astral_characters():
     parts = split_text(text)
     assert "".join(parts) == text
     assert all(len(part.encode("utf-16-le")) <= 8192 for part in parts)
+
+
+async def send_one(workers, result):
+    stop = asyncio.Event()
+    workers.client.answer, workers.client.stop = result, stop
+    try:
+        await asyncio.wait_for(workers.send(stop), timeout=2)
+    finally:
+        workers.client.stop = None
+    return workers.client.calls[-1]
+
+
+def install_router(path, workers):
+    directory = Directory(workers.client, workers.store, clock=workers.clock)
+    moderator = Moderator(workers.store, clock=workers.clock)
+    portal = PortalStore(path, bot_id=7, clock=workers.clock)
+    workers.handler = Router(workers.store, directory, moderator, portal, ButtonRegistry(bot_id=7))
+
+
+@pytest.mark.parametrize("callback", [True, False])
+async def test_dm_portal_delivers_only_to_author_without_persisting_code(
+    tmp_path, monkeypatch, callback,
+):
+    peer = 15
+    caps = ClientCapabilities(True, True, ("callback",)) if callback else ClientCapabilities()
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+
+        async def start(incoming_cmid, prompt_cmid, key):
+            claim = await ingest(workers, message(
+                native_peer_id=peer, cmid=incoming_cmid, text="/start", capabilities=caps,
+            ), key=key)
+            await workers.handle(claim)
+            method, payload = await send_one(workers, [{
+                "peer_id": peer, "message_id": 991, "conversation_message_id": prompt_cmid,
+            }])
+            assert method == "messages.send" and payload["peer_ids"] == [peer]
+            return payload
+
+        def choose(prompt, prompt_cmid, index, key):
+            if callback:
+                button = json.loads(prompt["keyboard"])["buttons"][0][index]["action"]
+                return ButtonPress(bot_id=7, native_peer_id=peer, native_author_id=peer,
+                                   cmid=prompt_cmid, event_id=key, payload_json=button["payload"])
+            assert "Ответьте на это сообщение номером" in prompt["message"]
+            return message(native_peer_id=peer, cmid=prompt_cmid + 1, text=str(index + 1),
+                           reply=Quote(-7, "prompt", peer, prompt_cmid))
+
+        prompt = await start(3, 4, "first-menu")
+        create = choose(prompt, 4, 0, "create")
+        workers.client.answer = 1
+        await workers.handle(await ingest(workers, create, "create"))
+        _, created = await send_one(workers, 777)
+        assert "Организация создана" in created["message"]
+        workers.clock.now += 3
+        prompt = await start(6, 7, "next-menu")
+        code = choose(prompt, 7, 1, "code")
+        operations_before = len(workers.client.calls)
+
+        async def call(method, params):
+            workers.client.calls.append((method, params))
+            return {"is_allowed": 1} if method.endswith("Allowed") else 778
+
+        workers.client.call = call
+        claim = await ingest(workers, code, "code")
+        await workers.handle(claim)
+        methods = workers.client.calls[operations_before:]
+        assert [method for method, _ in methods] == (
+            ["messages.sendMessageEventAnswer"] if callback else []
+        ) + ["messages.isMessagesFromGroupAllowed", "messages.send"]
+        assert methods[-1][1]["peer_id"] == peer
+        conn = await connect(path)
+        try:
+            stored, = await conn.execute_fetchall("SELECT code, telegram_id FROM portal_codes")
+            assert stored[1] == peer and stored[0] in methods[-1][1]["message"]
+            rows = await conn.execute_fetchall("SELECT params_json FROM vk_operations")
+            assert all(stored[0] not in (row[0] or "") for row in rows)
+            assert not await conn.execute_fetchall("SELECT 1 FROM message_feed")
+        finally:
+            await conn.close()
+        await workers.handle(claim)
+        assert [method for method, _ in workers.client.calls].count(
+            "messages.isMessagesFromGroupAllowed",
+        ) == 1
+
+
+async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_path):
+    async with runtime(tmp_path) as (path, workers):
+        install_router(path, workers)
+        await workers.operations.put(7, "sanction", peer_id=PEER, method="messages.delete",
+                                     params={"peer_id": PEER, "cmids": [5]}, deadline=145)
+        wrong = await ingest(workers, message(native_peer_id=PEER + 1, text="/ping"), "bad-peer")
+        await workers.handle(wrong)
+        assert await workers.store.resolve_chat(PEER + 1) is None
+        await workers.handle(await ingest(workers, message(text="/ping"), "known"))
+        _, payload = await send_one(workers, 822)
+        assert payload["message"] == "На связи." and payload["peer_id"] == PEER
+        assert (await workers.operations.get(7, "sanction")).status is OperationStatus.QUEUED
