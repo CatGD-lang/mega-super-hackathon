@@ -31,7 +31,9 @@ from app.vk.transport.events import (
     ClientCapabilities,
     Delivery,
     IncomingMessage,
+    MemberChange,
     Quote,
+    ServiceAction,
 )
 from app.vk.transport.inbox import CommitResult, PollCommit
 
@@ -226,7 +228,60 @@ def install_router(path, workers):
     directory = Directory(workers.client, workers.store, clock=workers.clock)
     moderator = Moderator(workers.store, clock=workers.clock)
     portal = PortalStore(path, bot_id=7, clock=workers.clock)
-    workers.handler = Router(workers.store, directory, moderator, portal, ButtonRegistry(bot_id=7))
+    workers.handler = Router(
+        workers.store, directory, moderator, portal, ButtonRegistry(bot_id=7),
+        records=ModerationRecords(path, clock=workers.clock),
+    )
+
+
+@pytest.mark.parametrize("action,member,state,peer_delta,expires,enabled,title", [
+    ("chat_kick_user", -7, "kicked", 0, False, False, "Snapshot"),
+    ("chat_kick_user", -7, "in", 0, False, True, "Snapshot"),
+    ("chat_kick_user", -7, "kicked", 1, False, True, None),
+    ("chat_kick_user", -7, "kicked", 0, True, True, None),
+    ("chat_kick_user", -7, None, 0, False, True, "Snapshot"),
+    ("chat_kick_user", 15, "kicked", 0, False, True, None),
+    ("chat_invite_user", -7, "in", 0, False, True, "Snapshot"),
+    ("chat_invite_user_by_link", -7, "left", 0, False, False, "Snapshot"),
+    ("chat_title_update", None, "left", 0, False, True, "Snapshot"),
+    ("chat_pin_message", None, "left", 0, False, True, None),
+])
+async def test_service_event_uses_current_scoped_snapshot(
+    tmp_path, action, member, state, peer_delta, expires, enabled, title,
+):
+    async with runtime(tmp_path) as (path, workers):
+        install_router(path, workers)
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        other = await ScopedStore.open(path, bot_id=8)
+        try:
+            isolated = await other.allocate_chat(PEER, "conversation", title="Other group")
+            await workers.store.update_chat(source, enabled=not action.startswith("chat_invite"))
+            attrs = dict(bot_id=7, native_peer_id=PEER, native_author_id=15, cmid=5,
+                         text="not an original", action=action, title="Untrusted hint")
+            event = (ServiceAction(**attrs) if member is None
+                     else MemberChange(**attrs, member_id=member))
+
+            async def get_snapshot(method, params):
+                assert method == "messages.getConversationsById"
+                assert params == {"peer_ids": [PEER]}
+                if expires:
+                    workers.clock.now += 45
+                return {"count": 1, "items": [{
+                    "peer": {"type": "chat", "id": PEER + peer_delta},
+                    "chat_settings": {"state": state, "title": "Snapshot"},
+                }]}
+
+            workers.client.call = get_snapshot
+            await workers.handle(await ingest(workers, event))
+            chat = await workers.store.get_chat(source)
+            assert chat.enabled is enabled and chat.title == title
+            assert chat.org_id is None
+            assert await workers.store.get_user(source, UserRef("vk", 15)) is None
+            assert await workers.store.recent_events(source) == []
+            assert await workers.operations.claim(7, ttl_seconds=1) is None
+            assert (await other.get_chat(isolated)).title == "Other group"
+        finally:
+            await other.close()
 
 
 @pytest.mark.parametrize("callback", [True, False])

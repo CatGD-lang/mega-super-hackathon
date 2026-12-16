@@ -13,7 +13,7 @@ from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.review import Reviews
-from app.vk.transport.events import ButtonPress, IncomingMessage
+from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
 
 Response = tuple[str | MenuReply, ...] | PortalReply | ReviewNotice
 
@@ -52,6 +52,10 @@ class Router:
 
     async def __call__(self, claim: InboxClaim, chat: ChatRef) -> Response:
         event = claim.event
+        if isinstance(event, ServiceAction):
+            if self._records is not None:
+                await self._service(claim, chat, event)
+            return ()
         if not isinstance(event, (IncomingMessage, ButtonPress)):
             return ()
         settings = await self._store.get_chat(chat)
@@ -99,3 +103,22 @@ class Router:
             portal_start=portal_start, command_effect=self._preview,
         )
         return self._prompt(event, portal_reply) if portal_reply is not None else (result or ())
+
+    async def _service(self, claim: InboxClaim, chat: ChatRef, event: ServiceAction) -> None:
+        assert self._records is not None
+        is_bot_hint = isinstance(event, MemberChange) and event.member_id == -chat.bot_id
+        if not is_bot_hint and event.action != "chat_title_update":
+            return  # Do not infer human joins, permissions or sanctions from service text.
+        current = await self._directory.conversation(event, chat)
+        if current is None:
+            return
+        enabled = None
+        if is_bot_hint:
+            if event.action == "chat_kick_user" and current.state in {"left", "kicked"}:
+                enabled = False
+            elif event.action in {"chat_invite_user", "chat_invite_user_by_link"}:
+                if current.state == "in":
+                    enabled = True
+        await self._records.reconcile_chat(
+            claim, chat, enabled=enabled, title=current.title,
+        )

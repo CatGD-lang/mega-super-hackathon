@@ -13,7 +13,7 @@ from app.db.contract.models import Chat
 from app.db.incident_text_store import clip_text, should_store_text
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.scoped import ChatRef
-from app.vk.transport.events import CHAT_BASE, IncomingMessage
+from app.vk.transport.events import CHAT_BASE, IncomingMessage, ServiceAction
 
 
 def _chat(conn: sqlite3.Connection, chat: ChatRef) -> sqlite3.Row | None:
@@ -57,6 +57,33 @@ def _remember(conn: sqlite3.Connection, now: float, chat: ChatRef, author: int) 
 class ModerationRecords(_SQLiteStore):
     def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
         super().__init__(path, clock=clock, busy_timeout_ms=5000)
+
+    async def reconcile_chat(
+        self, claim: InboxClaim, chat: ChatRef, *, enabled: bool | None, title: str | None,
+    ) -> bool:
+        event = claim.event
+        if (
+            not isinstance(event, ServiceAction) or chat.peer_kind != "conversation"
+            or chat.platform != "vk" or claim.group_id != chat.bot_id or event.bot_id != chat.bot_id
+            or claim.peer_id != chat.native_peer_id or event.native_peer_id != claim.peer_id
+            or event.chat_id is not None and event.chat_id != chat.chat_id
+        ):
+            return False
+
+        def write(conn: sqlite3.Connection, now: float) -> bool:
+            if not SQLiteInbox.finish_in_transaction(conn, now, claim):
+                return False
+            if enabled is not None or title is not None:
+                conn.execute(
+                    """UPDATE chats SET enabled = COALESCE(?, enabled),
+                       title = COALESCE(?, title), updated_at = ? WHERE platform = 'vk'
+                       AND bot_id = ? AND native_peer_id = ? AND chat_id = ?
+                       AND peer_kind = 'conversation'""",
+                    (enabled, title, int(now), chat.bot_id, chat.native_peer_id, chat.chat_id),
+                )
+            return True
+
+        return await self._run(write)
 
     async def first_observed(self, claim: InboxClaim, chat: ChatRef) -> bool:
         return _check_message(claim, chat) and await self._run(

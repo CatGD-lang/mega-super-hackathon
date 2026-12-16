@@ -13,8 +13,8 @@ import aiosqlite
 from app.commands import Access
 from app.db.vk_storage.scoped import ChatRef, ScopedStore, ScopeError, UserRef
 from app.vk.transport.client import JsonValue, VkParam
-from app.vk.transport.errors import VkError, VkTransientError
-from app.vk.transport.events import CHAT_BASE, ButtonPress, Event, IncomingMessage
+from app.vk.transport.errors import VkAuthError, VkError, VkTransientError
+from app.vk.transport.events import CHAT_BASE, ButtonPress, Event, IncomingMessage, ServiceAction
 
 _PAGE = 200
 _MAX_PAGES = 16
@@ -53,6 +53,12 @@ class Member:
         if self.is_admin is False and self.is_owner is False:
             return False
         return None
+
+
+@dataclass(frozen=True, slots=True)
+class Conversation:
+    state: str | None
+    title: str | None
 
 
 class Guard(StrEnum):
@@ -98,6 +104,37 @@ class Directory:
         self._client = client
         self._store = store
         self._clock = clock
+
+    async def conversation(self, event: ServiceAction, chat: ChatRef) -> Conversation | None:
+        if not matches_event(event, chat, self._store.bot_id) or chat.peer_kind != "conversation":
+            return None
+        try:
+            result = await self._client.call(
+                "messages.getConversationsById", {"peer_ids": [chat.native_peer_id]},
+            )
+        except VkAuthError:
+            raise
+        except VkError:
+            return None
+        if not isinstance(result, dict) or type(result.get("count")) is not int:
+            return None
+        items = result.get("items")
+        if (result["count"] != 1 or not isinstance(items, list) or len(items) != 1
+                or not isinstance(row := items[0], dict)):
+            return None
+        peer, settings = row.get("peer"), row.get("chat_settings")
+        if (
+            not isinstance(peer, dict) or peer.get("type") != "chat"
+            or type(peer.get("id")) is not int or peer["id"] != chat.native_peer_id
+            or not isinstance(settings, dict)
+        ):
+            return None
+        state, title = settings.get("state"), settings.get("title")
+        if not isinstance(state, str) or state not in {"in", "left", "kicked"}:
+            state = None
+        if not isinstance(title, str) or not title.isprintable() or not 1 <= len(title) <= 256:
+            title = None
+        return Conversation(state, title)
 
     async def _snapshot(self, chat: ChatRef) -> dict[int, Member]:
         peer = chat.native_peer_id

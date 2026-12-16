@@ -46,7 +46,7 @@ from app.vk.domain.router import Response, Router
 from app.vk.transport.capabilities import probe_readiness
 from app.vk.transport.client import VkClient
 from app.vk.transport.errors import VkAuthError, VkError, VkFatalError, VkTransientError
-from app.vk.transport.events import CHAT_BASE, ButtonPress, IncomingMessage
+from app.vk.transport.events import CHAT_BASE, ButtonPress, IncomingMessage, ServiceAction
 from app.vk.transport.inbox import PollLease
 from app.vk.transport.long_poll import LongPoll, LongPollError, PollOutcome
 
@@ -190,9 +190,17 @@ class Workers:
             return
         kind = self._peer_kind(claim)
         if (
-            kind is None or not isinstance(event, (IncomingMessage, ButtonPress))
+            kind is None or not isinstance(event, (IncomingMessage, ButtonPress, ServiceAction))
             or isinstance(event, ButtonPress) and event.native_author_id <= 0
         ):
+            await self.inbox.finish(claim)
+            return
+        if isinstance(event, ServiceAction):
+            if (kind == "conversation" and self.policy.commands and self.handler is not None
+                    and claim.received_at + REPLY_TTL > self.clock()):
+                chat = await self.store.resolve_chat(claim.peer_id)
+                if chat is not None:
+                    await self.handler(claim, chat)
             await self.inbox.finish(claim)
             return
         if isinstance(event, ButtonPress):
