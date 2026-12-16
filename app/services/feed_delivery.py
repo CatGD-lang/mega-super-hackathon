@@ -15,9 +15,10 @@ URL_ENV = "SHIELD_FEED_WEBHOOK_URL"
 
 
 class FeedPublisher:
-    def __init__(self, origin: str, secret: str) -> None:
+    def __init__(self, origin: str, secret: str, *, vk_bot_id: int | None = None) -> None:
         self.url = origin.rstrip("/") + WEBHOOK_PATH
         self.secret = secret
+        self._vk_bot_id = vk_bot_id
         self._session: aiohttp.ClientSession | None = None
         self._pending: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -52,11 +53,16 @@ class FeedPublisher:
     async def _post(self, chat_id: int, org_id: int, message_id: int, edit_id: int) -> None:
         if self._session is None:
             self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1.5))
+        payload: dict[str, int | str] = {
+            "chat_id": chat_id, "org_id": org_id, "message_id": message_id, "edit_id": edit_id,
+        }
+        if self._vk_bot_id is not None:
+            payload.update(platform="vk", bot_id=self._vk_bot_id)
         try:
             async with self._session.post(
                 self.url,
                 headers={TOKEN_HEADER: self.secret},
-                json=dict(chat_id=chat_id, org_id=org_id, message_id=message_id, edit_id=edit_id),
+                json=payload,
                 allow_redirects=False,
             ) as response:
                 if response.status != 204:
