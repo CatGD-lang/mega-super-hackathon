@@ -26,6 +26,7 @@ from app.db.vk_storage.scoped import ChatRef, PeerKind, ScopedStore
 from app.services.feed_delivery import FeedPublisher
 from app.utils.settings import DEFAULT_SITE_URL, ConfigError
 from app.vk.config import VKConfig
+from app.vk.domain.branding import Branding
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import (
     REPLY_TTL,
@@ -74,6 +75,7 @@ class RuntimePolicy:
     direct_messages: bool = False
     commands: bool = False
     shortname: str | None = None
+    branding_owner: int | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> RuntimePolicy:
@@ -94,8 +96,11 @@ class RuntimePolicy:
         shortname = env.get("SHIELD_VK_SHORTNAME", "").strip()
         if shortname and not re.fullmatch(r"[A-Za-z0-9_.]{1,64}", shortname):
             raise ConfigError("SHIELD_VK_SHORTNAME: ожидается короткое имя сообщества")
+        owner = env.get("SHIELD_VK_BRANDING_OWNER_ID", "").strip()
+        if owner and (not re.fullmatch(r"[0-9]{1,10}", owner) or not 0 < int(owner) < CHAT_BASE):
+            raise ConfigError("SHIELD_VK_BRANDING_OWNER_ID: ожидается ID пользователя VK")
         return cls(frozenset(map(int, parts)), flag("SHIELD_VK_DIRECT_MESSAGES"),
-                   flag("SHIELD_VK_COMMANDS"), shortname or None)
+                   flag("SHIELD_VK_COMMANDS"), shortname or None, int(owner) if owner else None)
 
 
 class Poller(Protocol):
@@ -490,6 +495,8 @@ async def run_vk(
                         roster=Roster(config.database_path, directory),
                         reports=Reports(config.database_path, directory),
                         logs=LogRoutes(config.database_path, store, directory, peers=policy.peers),
+                        branding=Branding(config.database_path, bot_id=group_id,
+                                          owner_id=policy.branding_owner),
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,

@@ -6,6 +6,8 @@ from app.commands import Access
 from app.db.vk_storage.ingress import InboxClaim
 from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.scoped import ChatRef, ScopedStore
+from app.services.branding import DEFAULT_NAME
+from app.vk.domain.branding import Branding
 from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.commands import (
@@ -45,6 +47,7 @@ class Router:
         roster: Roster | None = None,
         reports: Reports | None = None,
         logs: LogRoutes | None = None,
+        branding: Branding | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -61,6 +64,7 @@ class Router:
         self._roster = roster
         self._reports = reports
         self._logs = logs
+        self._branding = branding
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -126,13 +130,18 @@ class Router:
 
         async def portal_start(message: IncomingMessage, source: ChatRef) -> tuple[str, ...]:
             nonlocal portal_reply
-            portal_reply = await self._portal.start(message, source)
+            name = DEFAULT_NAME if self._branding is None else await self._branding.name()
+            portal_reply = await self._portal.start(message, source, project_name=name)
             return ()
 
         async def command_effect(
             parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
         ) -> tuple[str, ...] | None:
             nonlocal report_id, probe
+            if self._branding is not None and parsed.name == "change_name":
+                assert isinstance(parsed.args, str)
+                await self._branding.rename(claim, source, parsed.args)
+                return ()
             if self._logs is not None:
                 if parsed.name == "setlog":
                     assert isinstance(parsed.args, int)
@@ -196,6 +205,7 @@ class Router:
             event, chat, self._store, access=access, shortname=self._shortname,
             portal_start=portal_start, command_effect=command_effect,
             rating_lookup=self._rating.lookup_enabled if self._rating is not None else None,
+            authorize_owner=self._branding.authorize_owner if self._branding is not None else None,
             local_write=local_write,
         )
         if portal_reply is not None:

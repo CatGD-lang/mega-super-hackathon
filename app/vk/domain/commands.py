@@ -673,7 +673,7 @@ async def dispatch_command(
     event: IncomingMessage, chat: ChatRef, store: ScopedStore, *, access: Access,
     shortname: str | None = None, portal_start: PortalStart | None = None,
     command_effect: CommandEffect | None = None, rating_lookup: RatingLookup | None = None,
-    local_write: CommandEffect | None = None,
+    local_write: CommandEffect | None = None, authorize_owner: RatingLookup | None = None,
 ) -> Reply | None:
     """None hands off to detection; an empty tuple consumes without a text reply.
 
@@ -715,7 +715,7 @@ async def dispatch_command(
     if access < spec.access:
         return (ACCESS_DENIED,)
     if spec is HIDDEN:
-        authorize = getattr(command_effect, "authorize_owner", None)
+        authorize = authorize_owner or getattr(command_effect, "authorize_owner", None)
         if not callable(authorize) or await authorize(event, chat) is not True:
             return (ACCESS_DENIED,)
     if spec.name == "rating":

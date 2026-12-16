@@ -16,6 +16,7 @@ from app.db.vk_storage.scoped import ScopedStore, UserRef
 from app.services.feed_policy import RETENTION_SECONDS
 from app.vk.config import ConfigError, VKConfig
 from app.vk.domain import commands
+from app.vk.domain.branding import Branding
 from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import ReplyQueue, neutral_ack, split_text
@@ -120,6 +121,9 @@ def test_policy_parses_strict_allowlist_without_inheriting_other_platform():
     }) == RuntimePolicy(frozenset({PEER}), True)
     with pytest.raises(ConfigError, match="CONVERSATION_PEERS"):
         RuntimePolicy.from_env({"SHIELD_VK_CONVERSATION_PEERS": "13"})
+    assert RuntimePolicy.from_env({"SHIELD_VK_BRANDING_OWNER_ID": "15"}).branding_owner == 15
+    with pytest.raises(ConfigError, match="BRANDING_OWNER_ID"):
+        RuntimePolicy.from_env({"SHIELD_VK_BRANDING_OWNER_ID": str(PEER)})
 
 
 async def test_schema_check_never_migrates_or_creates(tmp_path):
@@ -277,6 +281,8 @@ def install_router(path, workers):
         reports=Reports(path, directory, clock=workers.clock),
         logs=LogRoutes(path, workers.store, directory, peers=workers.policy.peers,
                        clock=workers.clock),
+        branding=Branding(path, bot_id=7, owner_id=workers.policy.branding_owner,
+                          clock=workers.clock),
     )
 
 
@@ -328,6 +334,48 @@ async def test_service_event_uses_current_scoped_snapshot(
             assert (await other.get_chat(isolated)).title == "Other group"
         finally:
             await other.close()
+
+
+@pytest.mark.parametrize("mode", ["ok", "unset", "wrong_owner", "group", "fenced"])
+async def test_branding_is_shared_but_only_vk_owner_dm_can_write(tmp_path, monkeypatch, mode):
+    owner = {"unset": None, "wrong_owner": 16}.get(mode, 15)
+    policy = replace(TEST_POLICY, branding_owner=owner)
+    async with runtime(tmp_path, policy=policy) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        peer = PEER if mode == "group" else 15
+        claim = await ingest(workers, message(native_peer_id=peer, text="/change_name Новый Щит"))
+        if mode == "fenced":
+            # Supersede the claim after dispatch_command has verified the owner.
+            previous = Branding.authorize_owner
+
+            async def authorize(self, event, chat):
+                allowed = await previous(self, event, chat)
+                workers.clock.now = claim.expires_at
+                return allowed
+
+            monkeypatch.setattr(Branding, "authorize_owner", authorize)
+        await workers.handle(claim)
+        conn = await connect(path)
+        try:
+            rows = await conn.execute_fetchall("SELECT name FROM project_branding")
+            assert [row[0] for row in rows] == (["Новый Щит"] if mode == "ok" else [])
+            if mode != "fenced":
+                method, payload = await send_one(workers, 34)
+                assert method == "messages.send" and payload["peer_id"] == peer
+                assert ("Название сообщества VK прежнее" in payload["message"]) == (mode == "ok")
+            else:
+                assert await workers.operations.get(7, operation_key(
+                    "inbox-reply", claim.delivery_key, "0", peer,
+                )) is None
+            if mode == "ok":
+                workers.clock.now += 3
+                start = await ingest(workers, message(text="/start", cmid=6), "branding-start")
+                await workers.handle(start)
+                _, payload = await send_one(workers, 35)
+                assert payload["message"].startswith("Новый Щит —")
+        finally:
+            await conn.close()
 
 
 @pytest.mark.parametrize("callback", [True, False])
