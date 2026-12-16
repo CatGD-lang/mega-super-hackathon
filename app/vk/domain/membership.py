@@ -1,0 +1,217 @@
+"""Fresh scoped membership and sanction guards, without VK role inference."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+
+import aiosqlite
+
+from app.commands import Access
+from app.db.vk_storage.scoped import ChatRef, ScopedStore, ScopeError, UserRef
+from app.vk.transport.client import JsonValue, VkParam
+from app.vk.transport.errors import VkError, VkTransientError
+from app.vk.transport.events import CHAT_BASE, ButtonPress, Event, IncomingMessage
+
+_PAGE = 200
+_MAX_PAGES = 16
+_MAX_ID = 2**63 - 1
+
+
+class MethodClient(Protocol):
+    async def call(self, method: str, params: Mapping[str, VkParam]) -> JsonValue: ...
+
+
+def is_human(user_id: object) -> bool:
+    return type(user_id) is int and 0 < user_id < CHAT_BASE
+
+
+def matches_event(event: Event, chat: ChatRef, bot_id: int) -> bool:
+    return (
+        chat.platform == "vk" and type(event.bot_id) is int
+        and event.bot_id == bot_id == chat.bot_id
+        and type(event.native_peer_id) is int and event.native_peer_id == chat.native_peer_id
+        and (event.chat_id is None or type(event.chat_id) is int and event.chat_id == chat.chat_id)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Member:
+    user_id: int
+    is_admin: bool | None
+    is_owner: bool | None
+    can_kick: bool | None
+    is_message_request: bool = False
+
+    @property
+    def admin(self) -> bool | None:
+        if self.is_admin is True or self.is_owner is True:
+            return True
+        if self.is_admin is False and self.is_owner is False:
+            return False
+        return None
+
+
+class Guard(StrEnum):
+    ALLOWED = "allowed"
+    DENIED = "denied"
+    NOT_FOUND = "not_found"
+    RETRYABLE = "retryable"
+
+
+class _InvalidMembership(ValueError):
+    pass
+
+
+def _flag(row: dict, name: str) -> bool | None:
+    if name not in row:
+        return None
+    value = row[name]
+    if type(value) not in (bool, int) or value not in (0, 1):
+        raise _InvalidMembership
+    return bool(value)
+
+
+def _member(row: object, peer: int) -> Member:
+    if not isinstance(row, dict):
+        raise _InvalidMembership
+    member = row.get("member_id")
+    if type(member) is not int or not -_MAX_ID <= member < CHAT_BASE or member == 0:
+        raise _InvalidMembership
+    if "peer_id" in row and (type(row["peer_id"]) is not int or row["peer_id"] != peer):
+        raise _InvalidMembership
+    return Member(
+        member, _flag(row, "is_admin"), _flag(row, "is_owner"), _flag(row, "can_kick"),
+        _flag(row, "is_message_request") is True,
+    )
+
+
+class Directory:
+    """The configured community is the only provider scope; never fall back to cached roles."""
+
+    def __init__(
+        self, client: MethodClient, store: ScopedStore, *, clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._client = client
+        self._store = store
+        self._clock = clock
+
+    async def _snapshot(self, chat: ChatRef) -> dict[int, Member]:
+        peer = chat.native_peer_id
+        if (
+            chat.platform != "vk" or chat.bot_id != self._store.bot_id
+            or chat.peer_kind != "conversation" or peer is None or peer <= CHAT_BASE
+            or await self._store.get_chat(chat) is None
+        ):
+            raise _InvalidMembership
+        count = None
+        members: dict[int, Member] = {}
+        for _ in range(_MAX_PAGES):
+            response = await self._client.call(
+                "messages.getConversationMembers", {"peer_id": peer, "offset": len(members),
+                                                    "count": _PAGE},
+            )
+            if not isinstance(response, dict):
+                raise _InvalidMembership
+            total, rows = response.get("count"), response.get("items")
+            if (
+                type(total) is not int or not 0 <= total <= _PAGE * _MAX_PAGES
+                or count is not None and count != total
+                or not isinstance(rows, list) or len(rows) > _PAGE
+                or not len(members) + len(rows) <= total or not rows and len(members) != total
+            ):
+                raise _InvalidMembership
+            count = total
+            for row in rows:
+                member = _member(row, peer)
+                if member.user_id in members:
+                    raise _InvalidMembership
+                members[member.user_id] = member
+            if len(members) == count:
+                return members
+        raise _InvalidMembership
+
+    async def member(self, chat: ChatRef, user: UserRef) -> Member | None:
+        """A missing or unverifiable current member is not proof of non-admin status."""
+        if user.platform != "vk":
+            return None
+        try:
+            member = (await self._snapshot(chat)).get(user.user_id)
+        except (_InvalidMembership, ScopeError, aiosqlite.Error, VkError):
+            return None
+        return member if member is not None and not member.is_message_request else None
+
+    async def _role(self, chat: ChatRef, user: UserRef, member: Member | None) -> Access:
+        if member is None or member.is_message_request:
+            return Access.ALL
+        if member.admin is True:
+            return Access.ADMIN
+        role = await self._store.get_staff_role(chat, user)
+        return {"moderator": Access.MODERATOR, "auditor": Access.AUDITOR}.get(role, Access.ALL)
+
+    async def conversation_access(self, chat: ChatRef, user: UserRef) -> Access:
+        """Use only with a separately authenticated actor and independently authorized routing."""
+        if user.platform != "vk" or not is_human(user.user_id):
+            return Access.ALL
+        try:
+            return await self._role(chat, user, await self.member(chat, user))
+        except (ScopeError, aiosqlite.Error):
+            return Access.ALL
+
+    async def access(self, event: Event, chat: ChatRef) -> Access:
+        if (
+            not isinstance(event, (IncomingMessage, ButtonPress))
+            or not matches_event(event, chat, self._store.bot_id)
+            or not is_human(event.native_author_id)
+        ):
+            return Access.ALL
+        if chat.peer_kind == "dm":
+            if event.native_peer_id != event.native_author_id:
+                return Access.ALL
+            try:
+                return Access.ADMIN if await self._store.get_chat(chat) is not None else Access.ALL
+            except (ScopeError, aiosqlite.Error):
+                return Access.ALL
+        return await self.conversation_access(chat, UserRef("vk", event.native_author_id))
+
+    async def guard_target(
+        self, chat: ChatRef, target: UserRef, *, actor: UserRef | None = None,
+        kick: bool = False,
+    ) -> Guard:
+        """Check bot, target and optional moderator in the same new snapshot.
+
+        ``actor=None`` is reserved for automatic policy; callback payload is never an actor.
+        """
+        if target.platform != "vk" or not is_human(target.user_id):
+            return Guard.DENIED
+        if actor is not None and (
+            actor.platform != "vk" or not is_human(actor.user_id) or actor == target
+        ):
+            return Guard.DENIED
+        try:
+            members = await self._snapshot(chat)
+            bot = members.get(-self._store.bot_id)
+            if bot is None or bot.admin is not True or bot.is_message_request:
+                return Guard.DENIED
+            if actor is not None and await self._role(
+                chat, actor, members.get(actor.user_id),
+            ) < Access.MODERATOR:
+                return Guard.DENIED
+            member = members.get(target.user_id)
+            if member is None or member.is_message_request:
+                return Guard.NOT_FOUND
+            if member.admin is not False or kick and member.can_kick is not True:
+                return Guard.DENIED
+            now = int(self._clock())
+            if await self._store.immunity_until(chat, target, now=now) is not None:
+                return Guard.DENIED
+            if kick and await self._store.active_punishments(chat, target, kinds=("ban",), now=now):
+                return Guard.DENIED
+        except (VkTransientError, aiosqlite.Error):
+            return Guard.RETRYABLE
+        except (_InvalidMembership, ScopeError, VkError):
+            return Guard.DENIED
+        return Guard.ALLOWED
