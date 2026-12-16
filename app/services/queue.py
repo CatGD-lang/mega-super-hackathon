@@ -17,6 +17,7 @@ import csv
 import html
 import io
 import logging
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -467,6 +468,11 @@ def _reason(reason: str) -> str:
     return f": {html.escape(reason)}" if reason else ""
 
 
+def _html_length(text: str) -> int:
+    plain = html.unescape(re.sub(r"</?(?:b|blockquote)>", "", text))
+    return len(plain.encode("utf-16-le")) // 2
+
+
 def render_case(card: CaseCard, *, include_text: bool, read_only: bool, now: int) -> str:
     """Карточка случая (HTML). ``include_text=False`` — без текста нарушения."""
     event = card.event
@@ -480,9 +486,10 @@ def render_case(card: CaseCard, *, include_text: bool, read_only: bool, now: int
         tx.CASE_ACTION.format(action=html.escape(event.action)),
         tx.CASE_STATUS.format(status=html.escape(card.status)),
     ]
+    excerpt_index = len(lines)
     if include_text:
         if card.text:
-            lines.append(tx.CASE_TEXT.format(text=html.escape(card.text)))
+            lines.append(tx.CASE_TEXT.format(text=""))
         else:
             lines.append(tx.CASE_TEXT_GONE)
     if card.punishments or card.warnings:
@@ -518,6 +525,19 @@ def render_case(card: CaseCard, *, include_text: bool, read_only: bool, now: int
             )
     else:
         lines.append(tx.CASE_HISTORY_EMPTY)
+    if include_text and card.text:
+        footer = [tx.CASE_READ_ONLY] if read_only else []
+        fixed_size = _html_length("\n".join([*lines[:excerpt_index + 2], *footer]))
+        budget = min(3300, max(0, 4096 - fixed_size))
+        text = card.text.encode("utf-16-le")
+        excerpt = card.text
+        if len(text) > 2 * budget:
+            excerpt = text[: 2 * max(0, budget - 1)].decode("utf-16-le", "ignore")
+            if budget:
+                excerpt += "…"
+        lines[excerpt_index] = tx.CASE_TEXT.format(text=html.escape(excerpt))
+        while len(lines) > excerpt_index + 2 and _html_length("\n".join([*lines, *footer])) > 4096:
+            lines.pop()
     if read_only:
         lines.append(tx.CASE_READ_ONLY)
     return "\n".join(lines)

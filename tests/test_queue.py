@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
+from xml.etree import ElementTree
 
 import aiosqlite
 import pytest
@@ -458,6 +459,40 @@ async def test_case_moderator_not_read_only_and_no_dm(db: aiosqlite.Connection) 
     await cmd_case(message, bot, repos, command(f"#{event_id}"), access=Access.MODERATOR)  # type: ignore[arg-type]
     assert tx.CASE_READ_ONLY not in message.answers[-1]
     assert tx.CASE_TEXT_NO_DM in message.answers[-1]
+
+
+async def test_case_long_private_card_fits_telegram_limit(db: aiosqlite.Connection) -> None:
+    repos = make_repos(db)
+    reason = "Причина <&> " + "🚩" * 148
+    event_id = await repos.events.add(
+        CHAT_ID,
+        verdict="review",
+        user_id=USER,
+        message_id=10,
+        score=40,
+        findings=[{"rule_id": "custom.reason", "title": reason}],
+        action="delete+ban+notify_admins+send_help",
+    )
+    await repos.seen_users.touch(CHAT_ID, USER, full_name="Имя <&> " + "😀" * 72)
+    text = "Текст <&> " + "😀" * (TEXT_LIMIT - len("Текст <&> "))
+    await IncidentTextStore(db).save(event_id, CHAT_ID, text)
+    for kind in ("mute", "ban"):
+        await repos.punishments.add(CHAT_ID, USER, kind, source="manual", reason=reason)
+    bot = FakeBot()
+    message = FakeMessage()
+
+    await cmd_case(message, bot, repos, command(str(event_id)), access=Access.AUDITOR)  # type: ignore[arg-type]
+
+    ((recipient, private),) = bot.sent
+    assert recipient == CALLER
+    card = ElementTree.fromstring(f"<card>{private}</card>")
+    plain = "".join(card.itertext())
+    assert len(plain.encode("utf-16-le")) // 2 <= 4096
+    excerpt = card.findtext("blockquote")
+    assert excerpt and excerpt.startswith("Текст <&> ") and excerpt.endswith("…")
+    assert text.startswith(excerpt[:-1])
+    assert tx.CASE_HISTORY_TITLE in private and tx.CASE_READ_ONLY in private
+    assert tx.CASE_TEXT_IN_DM in message.answers[-1] and "Текст &lt;" not in message.answers[-1]
 
 
 async def test_case_errors_and_other_chat(db: aiosqlite.Connection) -> None:
