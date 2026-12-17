@@ -363,12 +363,19 @@ async def portal_client(db) -> TestClient:
     cur = await db.execute("PRAGMA database_list")
     path = (await cur.fetchall())[0]["file"]
     # Прод-режим: cookie сессии обязана быть Secure (флаг SHIELD_COOKIE_SECURE).
-    return TestClient(create_app(path, secure_cookies=True))
+    return TestClient(create_app(path, secure_cookies=True), base_url="https://testserver")
 
 
 def test_app_login_cookie_carries_secure(portal_client: TestClient) -> None:
+    # Production inline login needs a same-origin request and a double-submit pair.
+    portal_client.get("/api/auth/me")
     response = portal_client.post(
-        "/api/auth/login", json={"telegram_id": TELEGRAM_ID, "password": PORTAL_PASSWORD}
+        "/api/auth/login",
+        json={"telegram_id": TELEGRAM_ID, "password": PORTAL_PASSWORD},
+        headers={
+            "Origin": str(portal_client.base_url).rstrip("/"),
+            security.CSRF_HEADER: portal_client.cookies[security.CSRF_COOKIE],
+        },
     )
     assert response.status_code == 200
     cookie = response.headers["set-cookie"].lower()
