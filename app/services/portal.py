@@ -476,8 +476,9 @@ async def create_org(
     # Чаты, добавленные этим пользователем до создания организации, привязываем.
     await conn.execute(
         "UPDATE chats SET org_id = ? WHERE platform = ? "
-        "AND added_by = ? AND org_id IS NULL",
-        (org_id, platform, owner_id),
+        "AND added_by = ? AND org_id IS NULL "
+        "AND (? = 'telegram' OR (peer_kind = 'conversation' AND bot_id > 0))",
+        (org_id, platform, owner_id, platform),
     )
     await conn.commit()
     async with conn.execute("SELECT * FROM portal_orgs WHERE id = ?", (org_id,)) as cur:

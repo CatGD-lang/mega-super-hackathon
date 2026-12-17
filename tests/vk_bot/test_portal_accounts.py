@@ -7,7 +7,8 @@ import pytest
 
 from app.db.database import connect
 from app.services import portal
-from app.vk.domain.portal import PortalStore
+from app.vk.domain.portal import PortalStore, VerifiedAdder
+from app.vk.transport.events import CHAT_BASE
 
 from .test_portal_cleanup import ACTOR, BOT, NOW, allocate, incoming, select
 from .test_portal_cleanup import path as db_path
@@ -92,6 +93,28 @@ async def seed(conn, *, platform="vk", address=ACTOR, kind="connect", role="owne
         (platform, kind, role, address, NOW, expires, used),
     )
     await conn.commit()
+
+
+async def test_web_org_service_only_retro_links_verified_conversations(db_path):
+    verified, unchecked, dm = await allocate(db_path, [
+        (CHAT_BASE + 1, "conversation"), (CHAT_BASE + 2, "conversation"), (ACTOR, "dm"),
+    ])
+    second, = await allocate(db_path, [(CHAT_BASE + 1, "conversation")], bot_id=BOT + 1)
+    for chat in (verified, second):
+        store = PortalStore(db_path, bot_id=chat.bot_id)
+        assert await store.link_chat(chat, VerifiedAdder(chat, ACTOR)) is None
+    async with db(db_path) as conn:
+        await conn.execute(
+            "INSERT INTO chats(chat_id,added_by,created_at,updated_at) VALUES (-15,?,?,?)",
+            (ACTOR, NOW, NOW),
+        )
+        await conn.execute("UPDATE chats SET added_by=? WHERE chat_id=?", (ACTOR, dm.chat_id))
+        await conn.commit()
+        org = await portal.create_org(conn, ACTOR, platform="vk")
+        assert dict(await rows(conn, "SELECT chat_id,org_id FROM chats")) == {
+            verified.chat_id: org["id"], second.chat_id: org["id"],
+            unchecked.chat_id: None, dm.chat_id: None, -15: None,
+        }
 
 
 @pytest.mark.parametrize(("override", "error"), [

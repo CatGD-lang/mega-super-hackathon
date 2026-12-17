@@ -32,7 +32,8 @@ TARGET = UserRef("vk", 16)
 
 @pytest.mark.parametrize("entry,outcome", [
     ("manual", "success"), ("review", "success"), ("auto", "success"),
-    ("review", "unknown"), ("manual", "lost_rights"), ("manual", "unwarn"),
+    ("review", "unknown"), ("manual", "lost_rights"), ("auto", "lost_rights"),
+    ("manual", "unwarn"),
     ("manual", "rebind"), ("manual", "no_grant"), ("manual", "mute"),
     ("auto", "ban"), ("auto", "ban_unknown"),
 ])
@@ -159,6 +160,9 @@ async def test_warning_limit_is_shared_and_fenced(tmp_path, entry, outcome):
                         if outcome in {"success", "ban"} else EffectStatus.DENIED)
             assert status is expected
             assert len(writes) == (expected is not EffectStatus.DENIED)
+            if outcome == "lost_rights":
+                settings = await workers.store.get_chat(chat)
+                assert settings is not None and settings.enabled and settings.org_id == 9
             if outcome != "rebind":
                 assert await active_warnings() == (outcome != "unwarn")
             bans = await workers.store.active_punishments(chat, TARGET, kinds=("ban",), now=100)
