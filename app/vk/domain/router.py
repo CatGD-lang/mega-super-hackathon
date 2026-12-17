@@ -25,6 +25,8 @@ from app.vk.domain.commands import (
 from app.vk.domain.delivery import LogProbe, MenuReply, ReviewNotice
 from app.vk.domain.exports import EXPORT_UNAVAILABLE, ExportDelivery
 from app.vk.domain.history import History
+from app.vk.domain.local_modes import COMMANDS as MODE_COMMANDS
+from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.logs import NO_LOG_ROUTE, LogRoutes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
@@ -59,6 +61,7 @@ class Router:
         branding: Branding | None = None,
         relief: Relief | None = None,
         history: History | None = None,
+        local_modes: LocalModes | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -78,6 +81,7 @@ class Router:
         self._branding = branding
         self._relief = relief
         self._history = history
+        self._local_modes = local_modes
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -210,6 +214,10 @@ class Router:
                 )
             if self._relief is not None and parsed.name in RELIEF_COMMANDS:
                 return await self._relief.apply(
+                    claim, source, parsed.name, parsed.args, expected_org=settings.org_id,
+                )
+            if self._local_modes is not None and parsed.name in MODE_COMMANDS:
+                return await self._local_modes.apply(
                     claim, source, parsed.name, parsed.args, expected_org=settings.org_id,
                 )
             return await self._preview(parsed, message, source)

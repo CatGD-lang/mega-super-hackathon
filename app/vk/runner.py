@@ -54,6 +54,7 @@ from app.vk.domain.exports import (
 from app.vk.domain.feed import FeedCapture
 from app.vk.domain.feed_actions import FeedActionConsumer
 from app.vk.domain.history import HISTORY_REPLY_PREFIX, History
+from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.logs import LogRoutes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
@@ -172,6 +173,7 @@ class Workers:
         exports: Exports | None = None,
         upload_csv: Callable[[object, bytes], Awaitable[str]] | None = None,
         history: History | None = None,
+        local_modes: LocalModes | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
@@ -187,6 +189,7 @@ class Workers:
         self.exports = exports
         self.upload_csv = upload_csv
         self.history = history
+        self.local_modes = local_modes
         self.clock = clock
         self._menus: dict[str, tuple[float, MenuReply]] = {}
         self._dm_denials: OrderedDict[int, float] = OrderedDict()
@@ -526,6 +529,9 @@ class Workers:
                     allowed = False
             if allowed and op.operation_key.startswith(HISTORY_REPLY_PREFIX):
                 allowed = self.history is not None and await self.history.allows_delivery(op)
+            if allowed and LocalModes.is_expiry_notice(op):
+                allowed = (self.local_modes is not None
+                           and await self.local_modes.authorize_notice(op))
             if stop.is_set():
                 await self.operations.release_claim(claim)
                 return
@@ -563,6 +569,8 @@ class Workers:
                 menu_entry[1].bind(cmid)
 
     async def maintain(self, stop: asyncio.Event) -> None:
+        started_at = self.clock()
+        startup = True
         while not stop.is_set():
             now = self.clock()
             self._menus = {key: value for key, value in self._menus.items() if value[0] > now}
@@ -570,6 +578,11 @@ class Workers:
             await self.feed.prune()
             await self.operations.reap(self.group_id)
             await self.operations.prune(self.group_id)
+            if self.local_modes is not None:
+                await self.local_modes.expire_due(
+                    notify=self.policy.commands and not startup, silent_through=started_at,
+                )
+            startup = False
             await _pause(stop, 60)
 
     async def consume_feed_actions(self, stop: asyncio.Event) -> None:
@@ -648,8 +661,10 @@ async def run_vk(
                 exports = None
                 upload_csv = None
                 history = None
+                directory = Directory(client, store)
+                local_modes = LocalModes(config.database_path, directory, bot_id=group_id,
+                                         peers=policy.peers)
                 if policy.commands:
-                    directory = Directory(client, store)
                     history = History(config.database_path)
                     private_cases = PrivateCases(config.database_path, directory)
                     if policy.direct_messages and policy.csv_upload_host:
@@ -674,6 +689,7 @@ async def run_vk(
                                           owner_id=policy.branding_owner),
                         relief=Relief(config.database_path, directory),
                         history=history,
+                        local_modes=local_modes,
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,
@@ -686,6 +702,7 @@ async def run_vk(
                     private_cases=private_cases,
                     exports=exports, upload_csv=upload_csv,
                     history=history,
+                    local_modes=local_modes,
                 )
                 async with LongPoll(client, inbox, lease) as poller:
                     await _supervise(workers, poller, lease, stop)

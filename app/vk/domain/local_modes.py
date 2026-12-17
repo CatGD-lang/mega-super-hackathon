@@ -1,0 +1,200 @@
+"""Remove local VK modes without changing provider permissions or membership.
+
+Route parsed COMMANDS to apply with the source org. Run expire_due once on
+startup (silent), and every 60s with notify equal to the current send policy.
+Before enabling notices, wire the sender to check authorize_notice for every
+is_expiry_notice operation, including after restart, before begin_dispatch.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import time
+from collections.abc import Callable
+from pathlib import Path
+from uuid import uuid4
+
+from app.commands import Access
+from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _scope, _SQLiteStore
+from app.db.vk_storage.moderation import _chat, _check_message
+from app.db.vk_storage.operations import Operation, SQLiteOperations
+from app.db.vk_storage.scoped import ChatRef, UserRef
+from app.vk.domain.commands import UNAVAILABLE
+from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
+from app.vk.domain.membership import Directory, is_human
+from app.vk.transport.errors import VkError
+from app.vk.transport.events import CHAT_BASE
+
+_OFF = {"rooff": "ro", "kickalloff": "raid"}
+COMMANDS = frozenset(_OFF) | {"ro", "kickall"}
+_LABEL = {"ro": "Локальный режим тишины", "raid": "Локальный режим защиты от рейда"}
+_NOTICE_PREFIX = "vk-mode-expiry:"
+_PERMISSION_BUDGET = 3
+
+
+def _ended(kind: str, kicked: int, *, expired: bool) -> str:
+    text = f"{_LABEL[kind]} {'истёк' if expired else 'выключен'}."
+    if kind == "raid":
+        text += (f" Подтверждённых исключений: {kicked}."
+                 if type(kicked) is int and kicked >= 0 else " Счётчик исключений недоступен.")
+    return text + " Права и состав беседы VK не изменены."
+
+
+class LocalModes(_SQLiteStore):
+    def __init__(
+        self, path: str | Path, directory: Directory, *, bot_id: int,
+        peers: frozenset[int], clock: Callable[[], float] = time.time,
+    ) -> None:
+        super().__init__(path, clock=clock, busy_timeout_ms=5000)
+        _scope(bot_id)
+        self._directory, self._bot_id, self._peers = directory, bot_id, frozenset(peers)
+
+    def _allowed(self, chat: ChatRef) -> bool:
+        return (chat.platform == "vk" and chat.bot_id == self._bot_id
+                and chat.peer_kind == "conversation" and chat.native_peer_id is not None
+                and chat.native_peer_id > CHAT_BASE and chat.native_peer_id in self._peers)
+
+    async def apply(
+        self, claim: InboxClaim, chat: ChatRef, name: str, args: object, *,
+        expected_org: int | None,
+    ) -> tuple[str, ...]:
+        """Consume a parsed command; commit any reply in the same transaction as the change."""
+        actor_id = claim.event.native_author_id
+        if (name not in COMMANDS or not self._allowed(chat) or not _check_message(claim, chat)
+                or not is_human(actor_id) or name in _OFF and args is not None):
+            return ()
+        minimum = Access.MODERATOR if name in {"ro", "rooff"} else Access.ADMIN
+        access = await self._directory.conversation_access(chat, UserRef("vk", actor_id))
+
+        def write(conn: sqlite3.Connection, now: float) -> None:
+            row = _chat(conn, chat)
+            if (row is None or row["org_id"] != expected_org
+                    or now >= claim.received_at + REPLY_TTL
+                    or not SQLiteInbox.owns_in_transaction(conn, now, claim)):
+                return
+            staff_ok = access != Access.MODERATOR or conn.execute(
+                "SELECT 1 FROM staff WHERE platform = 'vk' AND chat_id = ? AND user_id = ? "
+                "AND role = 'moderator'", (chat.chat_id, actor_id),
+            ).fetchone() is not None
+            if access < minimum or not staff_ok:
+                text = "Не удалось подтвердить права в исходной беседе VK."
+            elif name not in _OFF:
+                # Neither observation nor execution is wired. Do not write a working rule.
+                text = UNAVAILABLE
+            else:
+                kind = _OFF[name]
+                removed = conn.execute(
+                    "DELETE FROM lockdowns WHERE platform = 'vk' AND chat_id = ? AND kind = ? "
+                    "RETURNING kicked", (chat.chat_id, kind),
+                ).fetchone()
+                text = (f"{_LABEL[kind]} не найден."
+                        if removed is None else _ended(kind, removed["kicked"], expired=False))
+            if not ReplyQueue.complete_in_transaction(conn, now, claim, (text,)):
+                raise RuntimeError("VK local mode command lost its inbox fence")
+
+        await self._run(write)
+        return ()
+
+    async def _notice_permission(self, chat: ChatRef) -> bool:
+        if not self._allowed(chat):
+            return False
+        try:
+            member = await asyncio.wait_for(
+                self._directory.member(chat, UserRef("vk", -self._bot_id)), _PERMISSION_BUDGET,
+            )
+        except (TimeoutError, VkError):
+            return False
+        return (member is not None and member.user_id == -self._bot_id
+                and member.admin is True and not member.is_message_request)
+
+    async def expire_due(
+        self, *, notify: bool = False, limit: int = 16, silent_through: float | None = None,
+    ) -> int:
+        """One bot-scoped batch. Startup is silent; periodic callers may request notices."""
+        if type(limit) is not int or not 1 <= limit <= 64:
+            raise ValueError("Invalid VK local mode expiry limit")
+
+        def load(conn: sqlite3.Connection, now: float) -> list[sqlite3.Row]:
+            return conn.execute(
+                '''SELECT l.chat_id, l.kind, l."until", l.created_at,
+                          c.native_peer_id, c.org_id, c.enabled
+                   FROM lockdowns l JOIN chats c USING (platform, chat_id)
+                   WHERE l.platform = 'vk' AND c.bot_id = ? AND c.peer_kind = 'conversation'
+                     AND l."until" <= ?
+                   ORDER BY l."until", l.rowid LIMIT ?''', (self._bot_id, now, limit),
+            ).fetchall()
+
+        rows = await self._run(load, write=False)
+        candidates = [(ChatRef("vk", row["chat_id"], self._bot_id, row["native_peer_id"],
+                               "conversation"), row) for row in rows]
+        def notice_due(candidate: sqlite3.Row) -> bool:
+            return notify and (silent_through is None or candidate["until"] > silent_through)
+
+        checked = {chat for chat, row in candidates
+                   if notice_due(row) and row["enabled"] and self._allowed(chat)}
+        permissions = set()
+        if checked:
+            chats = tuple(checked)
+            results = await asyncio.gather(*(self._notice_permission(chat) for chat in chats))
+            permissions = {chat for chat, ok in zip(chats, results, strict=True) if ok}
+
+        def expire(conn: sqlite3.Connection, now: float) -> int:
+            count = 0
+            for chat, candidate in candidates:
+                peer = chat.native_peer_id
+                kind, org = candidate["kind"], candidate["org_id"]
+                row = conn.execute(
+                    "SELECT enabled FROM chats WHERE platform = 'vk' AND chat_id = ? "
+                    "AND bot_id = ? AND native_peer_id = ? AND peer_kind = 'conversation' "
+                    "AND org_id IS ?", (chat.chat_id, self._bot_id, peer, org),
+                ).fetchone()
+                if row is None:
+                    continue
+                removed = conn.execute(
+                    '''DELETE FROM lockdowns WHERE platform = 'vk' AND chat_id = ?
+                       AND kind = ? AND "until" = ? AND created_at = ? AND "until" <= ?
+                       RETURNING kicked''',
+                    (chat.chat_id, kind, candidate["until"], candidate["created_at"], now),
+                ).fetchone()
+                if removed is None:
+                    continue
+                count += 1
+                if not (notice_due(candidate) and row["enabled"] and chat in permissions):
+                    continue
+                key = f"{_NOTICE_PREFIX}{chat.chat_id}:{org}:{uuid4().hex}"
+                text = _ended(kind, removed["kicked"], expired=True)
+                SQLiteOperations.put_in_transaction(
+                    conn, now, self._bot_id, key, peer_id=peer, method="messages.send",
+                    params={"peer_id": peer, "message": text, "dont_parse_links": 1,
+                            "disable_mentions": 1},
+                    deadline=now + REPLY_TTL, max_attempts=1,
+                )
+            return count
+
+        return await self._run(expire) if candidates else 0
+
+    @staticmethod
+    def is_expiry_notice(operation: Operation) -> bool:
+        return operation.operation_key.startswith(_NOTICE_PREFIX)
+
+    async def authorize_notice(self, operation: Operation) -> bool:
+        """For the sender before begin_dispatch; denial must be terminal, not retried."""
+        if (operation.group_id != self._bot_id or operation.method != "messages.send"
+                or not self.is_expiry_notice(operation)):
+            return False
+        try:
+            chat_id, org_id, _ = operation.operation_key[len(_NOTICE_PREFIX):].split(":")
+            org = None if org_id == "None" else int(org_id)
+            chat = ChatRef("vk", int(chat_id), self._bot_id, operation.peer_id, "conversation")
+        except ValueError:
+            return False
+        if not self._allowed(chat):
+            return False
+
+        def current(conn: sqlite3.Connection, now: float) -> bool:
+            row = _chat(conn, chat)
+            return now < operation.deadline and row is not None and row["org_id"] == org
+
+        return (await self._run(current, write=False) and await self._notice_permission(chat)
+                and await self._run(current, write=False))
