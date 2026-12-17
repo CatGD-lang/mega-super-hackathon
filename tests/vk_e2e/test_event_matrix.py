@@ -15,7 +15,8 @@ from app.vk.domain.portal import PortalStore
 from app.vk.domain.router import Router
 
 
-async def test_gate_and_detection_follow_original_capture(tmp_path, monkeypatch):
+@pytest.mark.parametrize("text", ["/unknown", "/mode@other off"])
+async def test_gate_and_detection_follow_original_capture(tmp_path, monkeypatch, text):
     async with runtime(tmp_path) as (path, workers):
         monkeypatch.setattr(commands, "monotonic", workers.clock)
         chat = await workers.store.allocate_chat(PEER, "conversation")
@@ -76,10 +77,10 @@ async def test_gate_and_detection_follow_original_capture(tmp_path, monkeypatch)
         assert await workers.store.resolve_chat(PEER + 1) is None
         # Not our command: analyze the original with link targets and forward author hints.
         url = "https://example.test/target"
-        await receive(8, "/mode@other off", fwd_messages=[{"from_id": 16, "text": "quoted"}],
+        await receive(8, text, fwd_messages=[{"from_id": 16, "text": "quoted"}],
                       attachments=[{"type": "link", "link": {"url": url}}])
         context, = analyzer.calls
-        assert context.text == "/mode@other off"
+        assert context.text == text
         assert context.urls == (url,) and context.forwarded == {"vk_author_ids": [16]}
         assert await rows(path, "SELECT org_id,user_id,action FROM events") == [(9, 15, "review")]
         assert await rows(path, "SELECT message_id FROM message_feed ORDER BY message_id") == [
