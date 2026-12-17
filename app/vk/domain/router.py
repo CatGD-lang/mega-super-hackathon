@@ -30,6 +30,8 @@ from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.logs import NO_LOG_ROUTE, LogRoutes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
+from app.vk.domain.pin_state import ACTIONS as PIN_ACTIONS
+from app.vk.domain.pin_state import PinState
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.relief import COMMANDS as RELIEF_COMMANDS
@@ -65,6 +67,7 @@ class Router:
         history: History | None = None,
         local_modes: LocalModes | None = None,
         manual_sanctions: ManualSanctions | None = None,
+        pins: PinState | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -86,6 +89,7 @@ class Router:
         self._history = history
         self._local_modes = local_modes
         self._manual_sanctions = manual_sanctions
+        self._pins = pins
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -107,7 +111,9 @@ class Router:
     async def __call__(self, claim: InboxClaim, chat: ChatRef) -> Response:
         event = claim.event
         if isinstance(event, ServiceAction):
-            if self._records is not None:
+            if self._pins is not None and event.action in PIN_ACTIONS:
+                await self._pins.observe(claim, chat, event)
+            elif self._records is not None:
                 await self._service(claim, chat, event)
             return ()
         if not isinstance(event, (IncomingMessage, ButtonPress)):

@@ -67,6 +67,7 @@ from app.vk.domain.logs import LogRoutes
 from app.vk.domain.media import MediaWorker, valid_cdn_host
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
+from app.vk.domain.pin_state import PinState
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
 from app.vk.domain.relief import Relief
@@ -793,6 +794,7 @@ async def run_vk(
                         manual_sanctions=ManualSanctions(
                             config.database_path, directory, sanctions,
                         ),
+                        pins=PinState(config.database_path, store, client),
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,
