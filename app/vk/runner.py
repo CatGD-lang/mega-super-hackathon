@@ -10,6 +10,7 @@ import re
 import secrets
 import sqlite3
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,7 +67,13 @@ from app.vk.domain.warnings import Warnings
 from app.vk.transport.capabilities import probe_readiness
 from app.vk.transport.client import VkClient
 from app.vk.transport.errors import VkAuthError, VkError, VkFatalError, VkTransientError
-from app.vk.transport.events import CHAT_BASE, ButtonPress, IncomingMessage, ServiceAction
+from app.vk.transport.events import (
+    CHAT_BASE,
+    ButtonPress,
+    DirectMessagePermission,
+    IncomingMessage,
+    ServiceAction,
+)
 from app.vk.transport.inbox import PollLease
 from app.vk.transport.long_poll import LongPoll, LongPollError, PollOutcome
 
@@ -77,6 +84,7 @@ _CLAIM_TTL = 45
 _HANDLER_TIMEOUT = 15
 _SHUTDOWN_GRACE = 8
 _IDLE_INTERVAL = 0.25
+_RECENT_DM_DENIALS = 4096
 _SCHEMA = frozenset({"027_vk_scope", "028_vk_ingress", "029_vk_report_scope"})
 
 
@@ -177,6 +185,7 @@ class Workers:
         self.upload_csv = upload_csv
         self.clock = clock
         self._menus: dict[str, tuple[float, MenuReply]] = {}
+        self._dm_denials: OrderedDict[int, float] = OrderedDict()
 
     @property
     def group_id(self) -> int:
@@ -226,6 +235,16 @@ class Workers:
         if not await self.inbox.owns_claim(claim):
             return
         kind = self._peer_kind(claim)
+        if isinstance(event, DirectMessagePermission):
+            if kind == "dm" and await self.replies.observe_dm_permission(claim):
+                self._dm_denials.pop(claim.peer_id, None)
+                if not event.allowed:
+                    self._dm_denials[claim.peer_id] = self.clock() + REPLY_TTL
+                    if len(self._dm_denials) > _RECENT_DM_DENIALS:
+                        self._dm_denials.popitem(last=False)
+            else:
+                await self.inbox.finish(claim)
+            return
         if (
             kind is None or not isinstance(event, (IncomingMessage, ButtonPress, ServiceAction))
             or isinstance(event, ButtonPress) and event.native_author_id <= 0
@@ -336,13 +355,18 @@ class Workers:
         except VkError:
             logger.warning("VK: private portal delivery not confirmed")
 
+    def _dm_possible(self, peer: int) -> bool:
+        return (self.policy.direct_messages and 0 < peer < CHAT_BASE
+                and self._dm_denials.get(peer, 0) <= self.clock())
+
     async def _dm_allowed(self, peer: int) -> bool:
-        if not self.policy.direct_messages or not 0 < peer < CHAT_BASE:
+        if not self._dm_possible(peer):
             return False
         allowed = await self.client.call("messages.isMessagesFromGroupAllowed", {
             "group_id": self.group_id, "user_id": peer,
         })
-        return (isinstance(allowed, dict) and type(allowed.get("is_allowed")) is int
+        return (self._dm_possible(peer) and isinstance(allowed, dict)
+                and type(allowed.get("is_allowed")) is int
                 and allowed["is_allowed"] == 1)
 
     async def _send_private_text(self, peer: int, text: str) -> object:
@@ -366,7 +390,7 @@ class Workers:
         await self.inbox.finish(claim)  # no-op after consume's committed public response
         try:
             for part in text:
-                if claim.received_at + REPLY_TTL <= self.clock():
+                if claim.received_at + REPLY_TTL <= self.clock() or not self._dm_possible(peer):
                     return
                 result = await self._send_private_text(peer, part)
                 if type(result) is not int or result <= 0:
@@ -391,24 +415,29 @@ class Workers:
             if data is None or not await exports.authorize(claim, response):
                 return
             if not data.body:
-                await self._send_private_text(peer, "В журнале за этот период нет событий.")
+                if (await self._dm_allowed(peer) and await exports.authorize(claim, response)
+                        and self._dm_possible(peer)):
+                    await self._send_private_text(peer, "В журнале за этот период нет событий.")
                 return
 
             server = await self.client.call("docs.getMessagesUploadServer", {
                 "type": "doc", "peer_id": peer,
             })
             endpoint = server.get("upload_url") if isinstance(server, dict) else None
-            if not await self._dm_allowed(peer) or not await exports.authorize(claim, response):
+            if (not await self._dm_allowed(peer) or not await exports.authorize(claim, response)
+                    or not self._dm_possible(peer)):
                 return
             file_key = await upload(endpoint, data.body)
-            if not upload_file_key(file_key) or not await exports.authorize(claim, response):
+            if (not upload_file_key(file_key) or not await exports.authorize(claim, response)
+                    or not self._dm_possible(peer)):
                 return
             doc = attachment(await self.client.call("docs.save", {
                 "file": file_key, "title": CSV_TITLE,
             }))
             if doc is None:
                 raise VkError("VK CSV document not confirmed")
-            if not await self._dm_allowed(peer) or not await exports.authorize(claim, response):
+            if (not await self._dm_allowed(peer) or not await exports.authorize(claim, response)
+                    or not self._dm_possible(peer)):
                 return
             suffix = " · показаны только последние записи" if data.truncated else ""
             result = await self.client.call("messages.send", {
@@ -458,9 +487,10 @@ class Workers:
             op = claim.operation
             chat = await self.store.resolve_chat(op.peer_id) if op.peer_id > 0 else None
             settings = await self.store.get_chat(chat) if chat is not None else None
-            allowed = settings is not None and settings.enabled and (
+            dm = chat is not None and chat.peer_kind == "dm"
+            allowed = self.policy.commands and settings is not None and settings.enabled and (
                 chat.peer_kind == "conversation" and op.peer_id in self.policy.peers
-                or chat.peer_kind == "dm" and self.policy.direct_messages
+                or dm and self._dm_possible(op.peer_id)
             )
             if stop.is_set():
                 await self.operations.release_claim(claim)
@@ -468,6 +498,14 @@ class Workers:
             menu_entry = self._menus.get(op.operation_key)
             if allowed and menu_entry is not None and menu_entry[1].authorize is not None:
                 allowed = await menu_entry[1].authorize()
+            if allowed and dm and not stop.is_set():
+                try:
+                    allowed = await self._dm_allowed(op.peer_id)
+                except VkAuthError:
+                    await self.operations.release_claim(claim)
+                    raise
+                except VkError:
+                    allowed = False
             if stop.is_set():
                 await self.operations.release_claim(claim)
                 return
@@ -480,7 +518,7 @@ class Workers:
             is_menu = "peer_ids" in params
             cmid = None
             if (
-                allowed and self.policy.commands
+                allowed and (not dm or self._dm_possible(op.peer_id))
                 and (not is_menu or menu_entry is not None and menu_entry[0] > self.clock())
             ):
                 try:

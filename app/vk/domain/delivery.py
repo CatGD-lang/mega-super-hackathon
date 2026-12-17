@@ -16,7 +16,7 @@ from app.db.vk_storage.operations import SQLiteOperations, operation_key
 from app.db.vk_storage.review import REVIEW_REPLY_TTL
 from app.vk.transport.client import VkParam
 from app.vk.transport.errors import VkAuthError, VkError
-from app.vk.transport.events import ButtonPress, IncomingMessage
+from app.vk.transport.events import CHAT_BASE, ButtonPress, DirectMessagePermission, IncomingMessage
 
 _MAX_MESSAGE_UNITS = 4096
 _MAX_PARTS = 16
@@ -102,6 +102,32 @@ class ReplyQueue(_SQLiteStore):
         return await self._run(lambda conn, now: self.complete_in_transaction(
             conn, now, claim, replies,
         ))
+
+    async def observe_dm_permission(self, claim: InboxClaim) -> bool:
+        """Consume a permission hint; denial invalidates unsent replies, not running sends."""
+        event = claim.event
+        if (
+            not isinstance(event, DirectMessagePermission) or event.bot_id != claim.group_id
+            or not 0 < claim.peer_id < CHAT_BASE
+            or claim.peer_id != event.native_peer_id or claim.peer_id != event.native_author_id
+            or type(event.allowed) is not bool
+        ):
+            return False
+
+        def write(conn: sqlite3.Connection, now: float) -> bool:
+            if not SQLiteInbox.finish_in_transaction(conn, now, claim):
+                return False
+            if not event.allowed:
+                conn.execute(
+                    """UPDATE vk_operations SET status = 'failed', params_json = NULL,
+                            claim_token = NULL, claim_expires_at = NULL, finished_at = ?
+                       WHERE group_id = ? AND peer_id = ? AND method = 'messages.send'
+                         AND status IN ('queued', 'claimed')""",
+                    (now, claim.group_id, claim.peer_id),
+                )
+            return True
+
+        return await self._run(write)
 
     @staticmethod
     def complete_in_transaction(

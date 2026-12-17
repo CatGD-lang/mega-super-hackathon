@@ -14,6 +14,7 @@ from app.db.vk_storage.operations import OperationStatus, SQLiteOperations, oper
 from app.db.vk_storage.review import ReviewRecords
 from app.db.vk_storage.scoped import ScopedStore, UserRef
 from app.services.feed_policy import RETENTION_SECONDS
+from app.vk import runner
 from app.vk.config import ConfigError, VKConfig
 from app.vk.domain import commands
 from app.vk.domain.branding import Branding
@@ -41,6 +42,7 @@ from app.vk.transport.events import (
     ButtonPress,
     ClientCapabilities,
     Delivery,
+    DirectMessagePermission,
     IncomingMessage,
     MemberChange,
     Quote,
@@ -67,13 +69,16 @@ class Client:
         self.answer = 1
         self.error = None
         self.stop = None
+        self.dm_permission = {"is_allowed": 1}
 
     async def call(self, method, params):
         self.calls.append((method, params))
-        if self.stop is not None:
+        if self.stop is not None and method != "messages.isMessagesFromGroupAllowed":
             self.stop.set()
         if self.error is not None:
             raise self.error
+        if method == "messages.isMessagesFromGroupAllowed":
+            return self.dm_permission
         return self.answer
 
 
@@ -271,6 +276,75 @@ async def send_one(workers, result):
     return workers.client.calls[-1]
 
 
+def dm_permission(allowed):
+    return DirectMessagePermission(
+        bot_id=7, native_peer_id=15, native_author_id=15, allowed=allowed,
+    )
+
+
+@pytest.mark.parametrize("mode", ["denied", "malformed", "revoked_during_probe", "allowed"])
+async def test_worker_probes_dm_before_dispatch(tmp_path, monkeypatch, mode):
+    async def idle(stop, _delay):
+        stop.set()
+
+    async def reply(_claim, _chat):
+        return ("confirmation",)
+
+    monkeypatch.setattr(runner, "_pause", idle)
+    async with runtime(tmp_path, handler=reply) as (_, workers):
+        await workers.handle(await ingest(workers, message(native_peer_id=15)))
+        workers.client.dm_permission = {"is_allowed": {"denied": 0, "malformed": True}.get(mode, 1)}
+        original = workers.client.call
+
+        async def call(method, params):
+            if method == "messages.isMessagesFromGroupAllowed" and mode == "revoked_during_probe":
+                await workers.handle(await ingest(workers, dm_permission(False), "revoked"))
+            return await original(method, params)
+
+        workers.client.call = call
+        await asyncio.wait_for(workers.send(asyncio.Event()), timeout=2)
+        assert workers.client.calls[0] == ("messages.isMessagesFromGroupAllowed", {
+            "group_id": 7, "user_id": 15,
+        })
+        sent = [params for method, params in workers.client.calls if method == "messages.send"]
+        assert len(sent) == int(mode == "allowed")
+        if sent:
+            assert sent[0]["peer_id"] == 15
+        op = await workers.operations.get(7, operation_key("inbox-reply", "fixture", "0", 15))
+        assert op.status is (OperationStatus.SUCCEEDED if sent else OperationStatus.FAILED)
+
+
+async def test_dm_deny_cancels_only_unsent_replies_in_its_group_and_peer(tmp_path):
+    async with runtime(tmp_path) as (_, workers):
+        operations = workers.operations
+        for group, peer, key in [(7, 15, "running"), (7, 15, "claimed"), (7, 15, "queued"),
+                                 (8, 15, "other-bot"), (7, 16, "other-peer")]:
+            await operations.put(group, key, peer_id=peer, method="messages.send",
+                                 params={"peer_id": peer, "message": "fixture"}, deadline=175)
+        active = await operations.claim(7, method="messages.send", ttl_seconds=40)
+        assert await operations.begin_dispatch(active)
+        claimed = await operations.claim(7, method="messages.send", ttl_seconds=40)
+
+        denied = await ingest(workers, dm_permission(False), "denied")
+        await workers.handle(denied)
+        assert not await workers.inbox.owns_claim(denied)
+        assert await operations.begin_dispatch(claimed) is None
+        assert (await operations.get(7, "running")).status is OperationStatus.RUNNING
+        assert (await operations.get(7, "claimed")).status is OperationStatus.FAILED
+        assert (await operations.get(7, "queued")).status is OperationStatus.FAILED
+        assert (await operations.get(8, "other-bot")).status is OperationStatus.QUEUED
+        assert (await operations.get(7, "other-peer")).status is OperationStatus.QUEUED
+        assert not await workers._dm_allowed(15)
+        assert not workers.client.calls
+
+        await workers.handle(await ingest(workers, dm_permission(True), "allowed"))
+        assert not workers.client.calls  # allow itself is not a request to send.
+        workers.client.dm_permission = {"is_allowed": 0}
+        assert not await workers._dm_allowed(15)  # allow does not replace the live probe.
+        assert len(workers.client.calls) == 1
+        assert (await operations.get(7, "queued")).status is OperationStatus.FAILED
+
+
 def install_router(path, workers):
     directory = Directory(workers.client, workers.store, clock=workers.clock)
     workers.private_cases = PrivateCases(path, directory, clock=workers.clock)
@@ -452,9 +526,7 @@ async def test_dm_portal_delivers_only_to_author_without_persisting_code(
         finally:
             await conn.close()
         await workers.handle(claim)
-        assert [method for method, _ in workers.client.calls].count(
-            "messages.isMessagesFromGroupAllowed",
-        ) == 1
+        assert workers.client.calls[operations_before:] == methods
 
 
 async def test_portal_create_rolls_back_if_confirmation_cannot_be_queued(tmp_path, monkeypatch):
