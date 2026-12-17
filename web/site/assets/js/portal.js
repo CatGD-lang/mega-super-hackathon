@@ -346,6 +346,7 @@
         (PRESET_LABELS[org.role_key] || "Пользовательская роль");
       if (org.id === state.me.active_org_id) button.classList.add("is-active");
       button.addEventListener("click", function () {
+        if (org.id === state.me.active_org_id) return;
         status("");
         Array.from(list.children).forEach(function (chip) { chip.disabled = true; });
         request("POST", "/orgs/" + org.id + "/select").then(function (me) {
@@ -424,7 +425,8 @@
       if (role.preset) info.appendChild(el("span", "role-key", "Готовая роль"));
       info.appendChild(el("span", "role-perms", (role.perms || []).map(permissionName).join(", ") || "Нет прав доступа"));
       row.appendChild(info);
-      if (can("codes")) {
+      var carriesModerate = (role.perms || []).indexOf("moderate") !== -1;
+      if (can("codes") && role.key !== "owner" && (!carriesModerate || can("moderate"))) {
         var button = el("button", "btn btn-ghost btn-sm", "Код входа");
         button.type = "button";
         button.addEventListener("click", function () {
@@ -439,6 +441,7 @@
     var box = $("#perm-checkboxes");
     if (!box.childElementCount) {
       permissions.forEach(function (permission) {
+        if (permission === "moderate" && !can("moderate")) return;
         var label = el("label", "perm-item");
         var input = document.createElement("input");
         input.type = "checkbox";

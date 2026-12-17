@@ -180,7 +180,7 @@
               <input id="new-org-name" type="text" maxlength="120" placeholder="Например, «Щит · Университет»">
             </label>
             <button class="btn btn-ghost" type="submit">Создать организацию</button>
-            <p class="portal-hint">Чаты привязываются автоматически по тому, кто добавил бота в группу.</p>
+            <p class="portal-hint">Для автоматической привязки VK нужно подтвердить, кто добавил бота в беседу.</p>
           </form>
           <form class="portal-form" id="redeem">
             <label>Код подключения или приглашения
@@ -216,8 +216,7 @@
 
         <div class="empty-state" id="org-empty-state" hidden>
           <strong>Ещё не привязано ни одного чата</strong>
-          <p>Добавьте бота в группу администратором — чат привяжется к организации того,
-            кто его добавил. После этого здесь появятся события, карантин и участники.</p>
+          <p>После привязки чата здесь появятся события, карантин и участники.</p>
         </div>
 
         <div class="portal-grid">
@@ -251,6 +250,6 @@
     «Щит-Контур» · Панель модерации
   </footer>
 
-  <script src="assets/js/portal.js?v=vk-1" defer></script>
+  <script src="assets/js/portal.js?v=vk-2" defer></script>
 </body>
 </html>

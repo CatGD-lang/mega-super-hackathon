@@ -181,6 +181,45 @@ async def test_portal_existing_roles_mixed_members_and_verified_retro_link(state
 
 
 @pytest.mark.asyncio
+async def test_vk_existing_account_redeems_addressed_code_and_reads_inactive_org_chats(state):
+    path, tg, vk = state
+    async with db(path) as conn:
+        other = (await portal.create_org(conn, USER, "Second VK org", platform="vk"))["id"]
+        now = int(time.time())
+        await conn.executemany(
+            "INSERT INTO portal_codes(code,org_id,platform,kind,role_key,telegram_id,"
+            "created_at,expires_at) VALUES (?,?,'vk','connect','owner',?,?,?)",
+            [("00AB0014", other, USER, now, now + 600),
+             ("00AB0015", other, USER + 1, now, now + 600)],
+        )
+        await conn.executemany(
+            "INSERT INTO chats(platform,chat_id,title,org_id,bot_id,native_peer_id,peer_kind,"
+            "enabled,created_at,updated_at) VALUES ('vk',?,?,?,8,?,?,1,?,?)",
+            [(-2**52, "Org chat", vk, CHAT_BASE + 1, "conversation", now, now),
+             (-2**52 - 1, "Private", vk, USER, "dm", now, now)],
+        )
+        await conn.commit()
+    app = create_app(path, secure_cookies=False, serve_site=False)
+    async with client(app) as web:
+        assert (await web.post("/api/auth/register", json=form())).status_code == 200
+        assert (await web.post("/api/auth/redeem", json={"code": "00AB0015"})).status_code == 400
+        accepted = await web.post("/api/auth/redeem", json={"code": "00AB0014"})
+        assert accepted.status_code == 200 and accepted.json()["active_org_id"] == other
+        assert (await web.post("/api/auth/redeem", json={"code": "00AB0014"})).status_code == 400
+        chats = (await web.get(f"/api/orgs/{vk}/chats")).raise_for_status().json()
+        assert [(row["chat_id"], row["platform"]) for row in chats["items"]] == [(-2**52, "vk")]
+        assert (await web.get(f"/api/orgs/{tg}/chats")).status_code == 403
+        assert (await web.get("/api/chats")).raise_for_status().json()["items"] == []
+        assert (await web.get(f"/api/chats/{-2**52}")).status_code == 404
+        assert (await web.post(f"/api/orgs/{vk}/select")).status_code == 200
+        chat = (await web.get(f"/api/chats/{-2**52}")).raise_for_status().json()
+        assert chat["chat_id"] == -2**52 and chat["native_peer_id"] == CHAT_BASE + 1
+    async with db(path) as conn:
+        row, = await conn.execute_fetchall("SELECT used_at FROM portal_codes WHERE code='00AB0015'")
+        assert row["used_at"] is None
+
+
+@pytest.mark.asyncio
 async def test_https_origin_csrf_and_validation_do_not_echo_credentials(state):
     path, _, _ = state
     app = create_app(path, secure_cookies=True, serve_site=False)

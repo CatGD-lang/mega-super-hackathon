@@ -187,6 +187,7 @@
     var limit = Number(options.limit || options.pageSize) || DEFAULT_PAGE_SIZE;
     var seen = Object.create(null);
     var listeners = [];
+    var generation = 0;
 
     var state = {
       cursor: null,
@@ -264,8 +265,9 @@
     function loadPage(opts) {
       if (options.signal && options.signal.aborted) return Promise.resolve(state);
       var reset = Boolean(opts && opts.reset);
+      if (!reset && (state.loading || state.done)) return Promise.resolve(state);
       if (reset) resetState();
-      if (state.loading || (!reset && state.done)) return Promise.resolve(state);
+      var requestGeneration = ++generation;
 
       var params = { limit: limit, query: extraQuery(), signal: options.signal };
       if (state.cursor) {
@@ -281,6 +283,7 @@
 
       return api.fetchPage(path, params).then(
         function (page) {
+          if (requestGeneration !== generation) return state;
           var added = absorb(page || { items: [], hasMore: false });
           state.loading = false;
           if (typeof options.onPage === "function") {
@@ -295,6 +298,7 @@
           return state;
         },
         function (error) {
+          if (requestGeneration !== generation) return state;
           state.loading = false;
           state.error = error;
           // 401 уже обработан в shield-api (событие session-expired): ядро

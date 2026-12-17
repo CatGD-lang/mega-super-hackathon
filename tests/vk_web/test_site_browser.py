@@ -1,6 +1,7 @@
 """Run with Playwright and its Chromium, or set SHIELD_TEST_CHROMIUM to a local binary."""
 
 import asyncio
+import json
 import os
 import socket
 import time
@@ -76,6 +77,11 @@ async def site(tmp_path, monkeypatch):
             "INSERT INTO message_feed_edits(platform,chat_id,message_id,org_id,created_at,"
             "user_id,text,revision_key) VALUES('vk',?,?,?,?,?,'Observed revision','demo')",
             (CHAT, ORIGINAL, vk, now, AUTHOR),
+        )
+        await db.execute(
+            "UPDATE message_feed SET reply_to_message_id=?,reply_to_user_id=? "
+            "WHERE platform='vk' AND chat_id=? AND message_id=?",
+            (30, AUTHOR + 1, CHAT, ORIGINAL),
         )
         await db.executemany(
             "INSERT INTO events(platform,chat_id,org_id,bot_id,message_id,user_id,"
@@ -246,6 +252,8 @@ async def test_browser_exact_original_plain_text_media_and_action_results(chromi
         await page.get_by_text(TEXT, exact=True).wait_for()
         assert await page.locator(".feed-message").count() == 1
         assert await page.locator(".feed-text img, .feed-text b, .feed-text a").count() == 0
+        assert "(#30)" in await page.locator(".feed-reply").inner_text()
+        assert await page.locator(".feed-reply a").count() == 0
         assert await page.locator(".feed-message [data-action=unpin]").count() == 0
         media = await page.get_by_role("link", name="Открыть вложение").get_attribute("href")
         partial = await page.request.get(media, headers={"Range": "bytes=1-3"})
@@ -257,10 +265,22 @@ async def test_browser_exact_original_plain_text_media_and_action_results(chromi
 
         page.on("dialog", lambda dialog: dialog.accept())
         status = page.locator(".feed-action-status")
-        for action, effect, expected in (
-            ("mute", "emulated", "Локальный мут на 1 час"),
-            ("delete", "native", "Результат неизвестен"),
+        for action, effect, expected, success in (
+            ("mute", "emulated", "Локальный мут на 1 час", True),
+            ("unmute", "emulated", "Локальный мут снят", True),
+            ("ban", "emulated", "действует локальная политика бана", True),
+            ("unban", "emulated", "участник не добавлен", True),
+            ("kick", "native", "Участник исключён", True),
+            ("pin", None, "Нет прав на действие", False),
+            ("pin", "native", "Сообщение закреплено", True),
+            ("delete", "native", "Результат неизвестен", False),
+            ("delete", "deleted", "Сообщение удалено", True),
         ):
+            if effect == "deleted":
+                # Unknown locks the original row: verify success on a different message.
+                assert await page.locator("[data-action=delete]").is_disabled()
+                await page.goto(href.replace(f"message_id={ORIGINAL}", f"message_id={ORIGINAL+1}"))
+                await page.get_by_text("Another original", exact=True).wait_for()
             async with page.expect_response(lambda r: r.request.method == "POST"
                                             and r.url.endswith("/actions")) as queued:
                 await page.locator(f"[data-action={action}]").click()
@@ -269,11 +289,25 @@ async def test_browser_exact_original_plain_text_media_and_action_results(chromi
             data = await response.json()
             assert data["status"] == "queued"
             await status.get_by_text("В очереди — результат не подтверждён").wait_for()
-            await db.execute("UPDATE feed_actions SET status='succeeded',effect=? WHERE id=?",
-                             (effect, int(data["id"])))
+            if action in ("mute", "ban"):
+                await db.execute(
+                    "INSERT INTO punishments(platform,chat_id,org_id,user_id,kind,source,"
+                    "effect,created_at,until) VALUES ('vk',?,?,?,?,'manual','emulated',?,?)",
+                    (CHAT, vk, AUTHOR, action, now, now + 3600),
+                )
+            if action in ("unmute", "unban"):
+                punishment = response.request.post_data_json["punishment_id"]
+                assert punishment == str(1 if action == "unmute" else 2)
+                await db.execute("UPDATE punishments SET revoked_at=? WHERE id=?",
+                                 (now, int(punishment)))
+            await db.execute(
+                "UPDATE feed_actions SET status=?,effect=?,error_code=? WHERE id=?",
+                ("succeeded" if effect else "failed", effect,
+                 None if effect else "no_rights", int(data["id"])),
+            )
             await db.commit()
             await status.get_by_text(expected, exact=False).wait_for()
-            assert (await status.locator(".badge-green").count() > 0) == (action == "mute")
+            assert (await status.locator(".badge-green").count() > 0) == success
 
         await page.goto(href.replace(f"created_at={now}", f"created_at={now - 1}"))
         await page.get_by_role("heading", name="Оригинал недоступен").wait_for()
@@ -386,6 +420,9 @@ async def test_browser_scoped_projections_and_ingress_gap(chromium, site):
         assert await page.get_by_role("dialog").locator(".feed-message").count() == 2
         await page.get_by_role("button", name="Закрыть", exact=True).click()
         await page.goto("/integrations.html")
+        await page.get_by_text("База доступна", exact=True).wait_for()
+        checked = page.get_by_role("row", name="Проверено сообщений", exact=False)
+        assert await checked.get_by_role("cell").last.inner_text() == "2"
         await page.get_by_role("row", name="VK fixture chat", exact=False).get_by_text(
             str(CHAT), exact=True,
         ).wait_for()
@@ -405,3 +442,100 @@ async def test_browser_scoped_projections_and_ingress_gap(chromium, site):
         assert await page.get_by_text("Сообщений за период нет", exact=True).count() == 0
     finally:
         await context.close()
+
+
+async def test_browser_existing_navigation_roles_and_invite(chromium, site):
+    base, _, _, _, _, *_ = site
+    async with await chromium.new_context(base_url=base) as context:
+        page = await context.new_page()
+        assert (await page.goto("/")).status == 200
+        await page.wait_for_url("**/portal.html")
+        await page.locator("#login-form").wait_for()
+        await register_vk(page, base)
+        await page.fill("#new-org-name", "Browser creation")
+        created = await submit(page, "create-org", "/api/orgs")
+        assert created.status == 200
+        org_id = (await created.json())["id"]
+        await page.locator("#org-list button.is-active", has_text="Browser creation").wait_for()
+        await page.locator("#org-empty-state").wait_for()
+        assert not await page.locator(".role-row", has_text="Владелец").get_by_role(
+            "button", name="Код входа",
+        ).count()
+        await page.fill("#org-rename-name", "Browser rename")
+        endpoint = f"/api/orgs/{org_id}"
+        async with page.expect_response(lambda r: r.url.endswith(endpoint)
+                                        and r.request.method == "PATCH") as rename:
+            await page.locator("#rename-org button[type=submit]").click()
+        renamed = await rename.value
+        assert renamed.status == 200
+        assert (await renamed.json())["name"] == "Browser rename"
+        await page.locator("#org-name", has_text="Browser rename").wait_for()
+        await page.fill("#role-key", "reader")
+        await page.fill("#role-name", "Browser reader")
+        await page.locator('#perm-checkboxes input[value="dashboard"]').check()
+        assert (await submit(page, "role-create", endpoint + "/roles")).status == 200
+        row = page.locator(".role-row", has_text="Browser reader")
+        async with page.expect_response(
+            lambda r: r.url.endswith(endpoint + "/invite-codes")
+        ) as res:
+            await row.get_by_role("button", name="Код входа").click()
+        response = await res.value
+        assert response.status == 200
+        code = await response.json()
+        assert code["kind"] == "invite" and code["role_key"] == "reader"
+        await page.get_by_text(code["code"], exact=False).wait_for()
+
+
+async def test_browser_journal_filters_and_rules_graph_are_read_only(chromium, site):
+    base, db, vk, _, now, *_ = site
+    await db.execute(
+        "INSERT INTO chat_filters(platform,chat_id,detector) VALUES ('vk',?,'keywords')", (CHAT,),
+    )
+    category = json.dumps([{"rule_id": "tag_literal", "category": "SPAM"}])
+    cursor = await db.execute(
+        "INSERT INTO events(platform,chat_id,org_id,bot_id,message_id,user_id,verdict,action,"
+        "rule_id,findings_json,created_at) VALUES ('vk',?,?,?,?,?,'block','delete',?,?,?)",
+        (CHAT, vk, BOT, 40, AUTHOR, "tag_literal", category, now),
+    )
+    await db.execute(
+        "INSERT INTO incident_texts(platform,event_id,chat_id,text,created_at) "
+        "VALUES ('vk',?,?,?,?)",
+        (cursor.lastrowid, CHAT, TEXT, now),
+    )
+    await db.commit()
+    async with await chromium.new_context(base_url=base) as context:
+        page = await context.new_page()
+        await register_vk(page, base)
+        initial = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold_initial(route):
+            if "verdict=" in route.request.url:
+                await route.continue_()
+                return
+            response = await route.fetch()
+            initial.set()
+            await release.wait()
+            await route.fulfill(response=response)
+
+        await page.route("**/api/events?*", hold_initial)
+        await page.goto("/journal.html")
+        await asyncio.wait_for(initial.wait(), 5)
+        await page.locator("#live-journal-chat").select_option(str(CHAT))
+        await page.locator("#live-journal-verdict").select_option("block")
+        try:
+            await page.get_by_role("button", name="Применить", exact=True).click()
+            await page.locator(".journal-table-card tbody").get_by_text(TEXT, exact=True).wait_for()
+        finally:
+            release.set()
+        await page.wait_for_load_state("networkidle")
+        assert await page.locator(".journal-table-card tbody tr").count() == 1
+        assert await page.locator(".journal-table-card .trunc img").count() == 0
+        await page.goto("/rules.html")
+        await page.get_by_label("Чат для правил").select_option(str(CHAT))
+        await page.get_by_role("heading", name="Проверки в чате").wait_for()
+        await page.get_by_text("Только чтение", exact=True).wait_for()
+        await page.goto("/graph.html")
+        await page.locator(".relation-toolbar select").first.select_option(str(CHAT))
+        await page.locator(".relation-node-source").wait_for()
+        assert await page.locator(".relation-wires path").count() == 1
