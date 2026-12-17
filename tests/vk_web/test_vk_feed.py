@@ -165,6 +165,32 @@ async def test_vk_feed_list_cursor_bucket_and_scoped_media(store):
         assert (await client.get(f"{MESSAGES}/5/media")).status_code == 404
 
 
+async def test_quarantine_exact_original_in_existing_feed_route(store):
+    path, db, org, elsewhere, owner, same_id, foreign, now = store
+    app = app_for(path)
+    exact = {"original_id": 5, "original_at": now, "original_org": org}
+    async with browser(app, owner) as client:
+        data = (await client.get(MESSAGES, params=exact)).raise_for_status().json()
+        assert data["next_before"] is None
+        original, = data["items"]
+        assert original["text"] == "vk original" and original["edit_id"] == 0
+        for override in ({"original_id": 6}, {"original_at": now - 1}, {"original_org": elsewhere},
+                         {"original_id": 2, "original_at": now - RETENTION_SECONDS}):
+            assert (await client.get(MESSAGES, params=exact | override)).status_code == 404
+        assert (await client.get(MESSAGES, params=exact | {"before": 5})).status_code == 422
+        assert (await client.get(MESSAGES, params={"original_id": 5})).status_code == 422
+        assert (await client.get(f"{BASE}/-100/messages", params=exact)).status_code == 404
+    async with browser(app, same_id) as client:
+        assert (await client.get(MESSAGES, params=exact)).status_code == 403
+    async with browser(app, foreign) as client:
+        assert (await client.get(MESSAGES, params=exact)).status_code == 404
+        await db.execute("UPDATE chats SET org_id=? WHERE chat_id=?", (elsewhere, CHAT))
+        await db.commit()
+        assert (await client.get(MESSAGES, params=exact)).status_code == 404
+        moved = await client.get(MESSAGES, params=exact | {"original_org": elsewhere})
+        assert moved.status_code == 404
+
+
 @asynccontextmanager
 async def stream(app, token):
     out = asyncio.Queue()
@@ -359,7 +385,7 @@ async def test_vk_queue_default_closed_and_exact_authorized_worker(store, monkey
             **queued, "status": "succeeded", "effect": "deleted",
         }
         assert not await worker.run_once()
-        for invalid_effect in (None, "private"):
+        for invalid_effect in (None, "private", "native", "emulated"):
             await db.execute("UPDATE feed_actions SET effect=?", (invalid_effect,))
             await db.commit()
             assert (await client.get(url)).json() == {

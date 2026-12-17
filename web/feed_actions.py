@@ -59,7 +59,12 @@ RATE_WINDOW_SECONDS = 60
 RATE_MAX_ACTIONS = 20
 
 ActionKind = Literal["mute", "ban", "kick", "pin", "unpin", "delete", "unmute", "unban"]
-_VK_EFFECTS = {"native", "emulated", "deleted", "already_absent"}
+_VK_EFFECTS = {
+    "delete": {"deleted", "already_absent"},
+    "kick": {"native"},
+    "pin": {"native"},
+    **{action: {"emulated"} for action in ("mute", "ban", "unmute", "unban")},
+}
 _PUBLIC_ERRORS = {"forbidden", "no_rights", "chat_moved", "unsupported", "unconfirmed"}
 
 _PRIVATE = {
@@ -259,7 +264,8 @@ def feed_actions_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
         status = public_status(row["status"], row["claimed_at"], now=now)
         if is_vk and row["status"] == "running" and row["lease_expires_at"] is not None:
             status = "unknown" if row["lease_expires_at"] <= now else "running"
-        if is_vk and status == "succeeded" and row["effect"] not in _VK_EFFECTS:
+        if (is_vk and status == "succeeded"
+                and row["effect"] not in _VK_EFFECTS.get(row["action"], ())):
             status = "unknown"
         payload = {"id": str(row["id"]), "status": status}
         if is_vk:

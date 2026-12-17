@@ -421,12 +421,39 @@ def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
         before_edit: Annotated[int, Query(ge=0, le=_MAX_ID)] = 0,
         bucket_start: Annotated[int | None, Query(ge=0, le=_MAX_ID)] = None,
         bucket_end: Annotated[int | None, Query(gt=0, le=_MAX_ID)] = None,
+        original_id: Annotated[int | None, Query(gt=0, le=_MAX_ID)] = None,
+        original_at: Annotated[int | None, Query(gt=0, le=_MAX_ID)] = None,
+        original_org: Annotated[int | None, Query(gt=0, le=_MAX_ID)] = None,
         limit: Annotated[int, Query(ge=1, le=_PAGE)] = _PAGE,
     ):
         conn, org_id = scope
         if not -_MAX_ID <= chat_id < 0:
             raise HTTPException(404, "чат не найден", headers=_PRIVATE)
         chat = await _check_chat(conn, chat_id, org_id)
+        if any(value is not None for value in (original_id, original_at, original_org)):
+            if (original_id is None or original_at is None or original_org is None
+                    or before is not None or before_at is not None or before_edit
+                    or bucket_start is not None or bucket_end is not None):
+                raise HTTPException(
+                    422, "нужны организация, ID и время оригинала VK", headers=_PRIVATE,
+                )
+            if original_org != org_id or chat.platform != "vk":
+                raise HTTPException(404, "оригинал не найден", headers=_PRIVATE)
+            now = int(time.time())
+            async with conn.execute(
+                f"""{_SELECT_ENTRIES}
+                    WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ?
+                      AND f.message_id = ? AND f.created_at = ? AND f.edit_id = 0
+                      AND f.created_at > ?""",
+                (*chat.entry_scope, original_id, original_at, now - RETENTION_SECONDS),
+            ) as cur:
+                rows = await cur.fetchall()
+            if not rows:
+                raise HTTPException(404, "оригинал не найден", headers=_PRIVATE)
+            return JSONResponse({
+                "items": await _feed_items(conn, rows, chat, now), "next_before": None,
+                "next_before_at": None, "next_before_edit": None,
+            }, headers=_PRIVATE)
         if (bucket_start is None) != (bucket_end is None) or (
             bucket_start is not None and bucket_end is not None and bucket_start >= bucket_end
         ):
