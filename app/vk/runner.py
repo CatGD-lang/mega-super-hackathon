@@ -21,11 +21,11 @@ import aiosqlite
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox
 from app.db.vk_storage.moderation import ModerationRecords
-from app.db.vk_storage.operations import OperationStatus, SQLiteOperations, operation_key
+from app.db.vk_storage.operations import Operation, OperationStatus, SQLiteOperations, operation_key
 from app.db.vk_storage.review import ReviewRecords
 from app.db.vk_storage.scoped import ChatRef, PeerKind, ScopedStore
 from app.services.feed_delivery import FeedPublisher
-from app.utils.settings import DEFAULT_SITE_URL, ConfigError
+from app.utils.settings import DEFAULT_NOTICE_TTL, DEFAULT_SITE_URL, ConfigError
 from app.vk.config import VKConfig
 from app.vk.domain.avatars import POLL_SECONDS as AVATAR_INTERVAL
 from app.vk.domain.avatars import AvatarRefresh
@@ -67,6 +67,7 @@ from app.vk.domain.logs import LogRoutes
 from app.vk.domain.media import MediaWorker, valid_cdn_host
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
+from app.vk.domain.pending_deletes import PendingDeletes, update_pending_delete
 from app.vk.domain.pin_state import PinState
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
@@ -100,6 +101,11 @@ _SHUTDOWN_GRACE = 8
 _IDLE_INTERVAL = 0.25
 _RECENT_DM_DENIALS = 4096
 _SCHEMA = frozenset({"027_vk_scope", "028_vk_ingress", "029_vk_report_scope"})
+
+
+def _update_operation_audit(conn: sqlite3.Connection, op: Operation) -> None:
+    update_sanction_audit(conn, op)
+    update_pending_delete(conn, op)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +197,7 @@ class Workers:
         history: History | None = None,
         local_modes: LocalModes | None = None,
         sanctions: SanctionExecutor | None = None,
+        pending_deletes: PendingDeletes | None = None,
         media: MediaWorker | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -209,6 +216,7 @@ class Workers:
         self.history = history
         self.local_modes = local_modes
         self.sanctions = sanctions
+        self.pending_deletes = pending_deletes
         self.media = media
         self.avatars: AvatarRefresh | None = None
         self.clock = clock
@@ -552,22 +560,46 @@ class Workers:
                     allowed = False
             if allowed and op.operation_key.startswith(HISTORY_REPLY_PREFIX):
                 allowed = self.history is not None and await self.history.allows_delivery(op)
-            if allowed and LocalModes.is_expiry_notice(op):
-                allowed = (self.local_modes is not None
-                           and await self.local_modes.authorize_notice(op))
+            expiry_notice = LocalModes.is_expiry_notice(op)
+            modes = self.local_modes
+            notice = modes.notice_context(op) if expiry_notice and modes is not None else None
+            if expiry_notice:
+                allowed = (allowed and modes is not None and notice is not None
+                           and await modes.authorize_notice(op))
             if stop.is_set():
                 await self.operations.release_claim(claim)
                 return
-            dispatch = await self.operations.begin_dispatch(claim)
+
+            def authorize(
+                conn: sqlite3.Connection, now: float, *,
+                allowed: bool = allowed, modes: LocalModes | None = modes, op: Operation = op,
+            ) -> bool:
+                return allowed and modes is not None and modes.notice_in_scope(conn, now, op)
+
+            dispatch = await self.operations.begin_dispatch(
+                claim, authorize=authorize if expiry_notice else None,
+            )
             if dispatch is None:
                 continue
             outcome = OperationStatus.FAILED
             params = dispatch.params
             menu_entry = self._menus.pop(op.operation_key, None)
-            is_menu = "peer_ids" in params
+            temporary = notice is not None and "peer_ids" in params
+            is_menu = not expiry_notice and "peer_ids" in params
+            notice_wire_ok = True
+            if temporary:
+                peers = params["peer_ids"]
+                notice_wire_ok = (isinstance(peers, list) and len(peers) == 1
+                                  and type(peers[0]) is int and peers[0] == op.peer_id
+                                  and "peer_id" not in params and "keyboard" not in params)
+            elif expiry_notice:
+                # Compatibility with expiry notices queued by the previous runner.
+                peer = params.get("peer_id")
+                notice_wire_ok = type(peer) is int and peer == op.peer_id
             cmid = None
             if (
                 allowed and (not dm or self._dm_possible(op.peer_id))
+                and notice_wire_ok
                 and (not is_menu or menu_entry is not None and menu_entry[0] > self.clock())
             ):
                 try:
@@ -579,7 +611,14 @@ class Workers:
                 except VkError:
                     outcome = OperationStatus.UNKNOWN
                 else:
-                    if is_menu and menu_entry is not None:
+                    if temporary and notice is not None and self.pending_deletes is not None:
+                        if not await self.pending_deletes.finish_sent(
+                            dispatch, result, chat=notice[0], org_id=notice[1],
+                            ttl_seconds=DEFAULT_NOTICE_TTL,
+                        ):
+                            logger.warning("VK: temporary notice completion was fenced")
+                        continue
+                    if temporary or (is_menu and menu_entry is not None):
                         cmid = delivered_cmid(result, op.peer_id)
                         outcome = (OperationStatus.SUCCEEDED if cmid is not None
                                    else OperationStatus.UNKNOWN)
@@ -609,7 +648,7 @@ class Workers:
             await _pause(stop, 60)
 
     async def dispatch_sanctions(self, stop: asyncio.Event) -> None:
-        if self.sanctions is None or not self.policy.commands:
+        if (self.sanctions is None and self.pending_deletes is None) or not self.policy.commands:
             return
         while not stop.is_set():
             if self.client.auth_code is not None:
@@ -626,6 +665,12 @@ class Workers:
                     await self.operations.release_claim(claim)
                     return
                 idle = False
+                if self.pending_deletes is not None and self.pending_deletes.owns(claim.operation):
+                    await self.pending_deletes.dispatch_claim(claim, stopping=stop.is_set)
+                    continue
+                if self.sanctions is None:
+                    await self.operations.reject_claim(claim)
+                    continue
                 if claim.operation.peer_id in self.policy.peers:
                     result = await self.sanctions.dispatch_claim(claim, stopping=stop.is_set)
                     if result.status is EffectStatus.DENIED and result.intent is None:
@@ -663,7 +708,7 @@ async def _supervise(
     jobs = {asyncio.create_task(workers.process(stop)), asyncio.create_task(workers.maintain(stop))}
     if workers.policy.commands:
         jobs.add(asyncio.create_task(workers.send(stop)))
-        if workers.sanctions is not None:
+        if workers.sanctions is not None or workers.pending_deletes is not None:
             jobs.add(asyncio.create_task(workers.dispatch_sanctions(stop)))
     if workers.feed_actions is not None:
         jobs.add(asyncio.create_task(workers.consume_feed_actions(stop)))
@@ -744,7 +789,7 @@ async def run_vk(
             try:
                 await _observe_startup_roles(client, group_id, policy.peers, stop)
                 operations = SQLiteOperations(
-                    config.database_path, on_terminal=update_sanction_audit,
+                    config.database_path, on_terminal=_update_operation_audit,
                 )
                 if policy.media_cdn_hosts and (policy.peers or policy.direct_messages):
                     media = MediaWorker(
@@ -757,6 +802,7 @@ async def run_vk(
                 upload_csv = None
                 history = None
                 sanctions = None
+                pending_deletes = None
                 directory = Directory(client, store)
                 local_modes = LocalModes(config.database_path, directory, bot_id=group_id,
                                          peers=policy.peers)
@@ -765,6 +811,10 @@ async def run_vk(
                     # Readiness is not a grant. Production cannot acquire effect capabilities
                     # until per-peer pilot approvals exist.
                     sanctions = SanctionExecutor(client, store, operations, directory=directory)
+                    pending_deletes = PendingDeletes(
+                        operations, client, bot_id=group_id, peers=policy.peers,
+                        can_delete=lambda chat: sanctions.supports_action(chat, deletes=True),
+                    )
                     private_cases = PrivateCases(config.database_path, directory)
                     if policy.direct_messages and policy.csv_upload_host:
                         exports = Exports(config.database_path, directory)
@@ -809,6 +859,7 @@ async def run_vk(
                     history=history,
                     local_modes=local_modes,
                     sanctions=sanctions,
+                    pending_deletes=pending_deletes,
                     media=media,
                 )
                 if media is not None and policy.direct_messages:

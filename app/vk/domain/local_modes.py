@@ -166,7 +166,7 @@ class LocalModes(_SQLiteStore):
                 text = _ended(kind, removed["kicked"], expired=True)
                 SQLiteOperations.put_in_transaction(
                     conn, now, self._bot_id, key, peer_id=peer, method="messages.send",
-                    params={"peer_id": peer, "message": text, "dont_parse_links": 1,
+                    params={"peer_ids": [peer], "message": text, "dont_parse_links": 1,
                             "disable_mentions": 1},
                     deadline=now + REPLY_TTL, max_attempts=1,
                 )
@@ -178,23 +178,35 @@ class LocalModes(_SQLiteStore):
     def is_expiry_notice(operation: Operation) -> bool:
         return operation.operation_key.startswith(_NOTICE_PREFIX)
 
-    async def authorize_notice(self, operation: Operation) -> bool:
-        """For the sender before begin_dispatch; denial must be terminal, not retried."""
+    def notice_context(self, operation: Operation) -> tuple[ChatRef, int | None] | None:
         if (operation.group_id != self._bot_id or operation.method != "messages.send"
                 or not self.is_expiry_notice(operation)):
-            return False
+            return None
         try:
             chat_id, org_id, _ = operation.operation_key[len(_NOTICE_PREFIX):].split(":")
             org = None if org_id == "None" else int(org_id)
             chat = ChatRef("vk", int(chat_id), self._bot_id, operation.peer_id, "conversation")
         except ValueError:
+            return None
+        return (chat, org) if self._allowed(chat) else None
+
+    def notice_in_scope(self, conn: sqlite3.Connection, now: float, operation: Operation) -> bool:
+        context = self.notice_context(operation)
+        if context is None or now >= operation.deadline:
             return False
-        if not self._allowed(chat):
+        chat, org = context
+        row = _chat(conn, chat)
+        return row is not None and row["org_id"] == org
+
+    async def authorize_notice(self, operation: Operation) -> bool:
+        """Probe current bot rights without holding the SQLite write lock."""
+        context = self.notice_context(operation)
+        if context is None:
             return False
+        chat, _ = context
 
         def current(conn: sqlite3.Connection, now: float) -> bool:
-            row = _chat(conn, chat)
-            return now < operation.deadline and row is not None and row["org_id"] == org
+            return self.notice_in_scope(conn, now, operation)
 
         return (await self._run(current, write=False) and await self._notice_permission(chat)
                 and await self._run(current, write=False))

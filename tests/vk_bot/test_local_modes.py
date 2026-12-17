@@ -6,13 +6,16 @@ import sqlite3
 
 import pytest
 
+from app.db.vk_storage.operations import SQLiteOperations
 from app.db.vk_storage.scoped import ScopedStore
+from app.utils.settings import DEFAULT_NOTICE_TTL
 from app.vk import runner
 from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.commands import UNAVAILABLE
 from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
+from app.vk.domain.pending_deletes import PendingDeletes
 from app.vk.domain.portal import PortalStore
 from app.vk.domain.router import Router
 from app.vk.transport.errors import VkError
@@ -189,7 +192,7 @@ async def test_periodic_notice_scoped_one_shot_and_reauthorized(tmp_path, permis
             assert pending(path) == []
             return
         (bot, peer, notice), = pending(path)
-        assert (bot, peer, notice["peer_id"]) == (7, PEER, PEER)
+        assert (bot, peer, notice["peer_ids"]) == (7, PEER, [PEER])
         assert "истёк" in notice["message"] and "исключений: 2" in notice["message"]
         claim = await workers.operations.claim(7, ttl_seconds=30, method="messages.send")
         assert service.is_expiry_notice(claim.operation) and claim.operation.max_attempts == 1
@@ -297,3 +300,70 @@ async def test_runtime_routes_off_and_expires_before_send(tmp_path, monkeypatch)
         statuses = sql(path, "SELECT status FROM vk_operations ORDER BY rowid")
         assert statuses == [("succeeded",), ("failed",)]
         assert len(workers.client.calls) == 1
+
+
+@pytest.mark.parametrize("outcome", ["ok", "closed", "send_rebind", "partial"])
+async def test_worker_recovers_only_confirmed_temporary_expiry_notice(tmp_path, outcome):
+    async with runtime(tmp_path) as (path, workers):
+        chat = await workers.store.allocate_chat(PEER, "conversation")
+        sql(path, "INSERT INTO portal_orgs VALUES (9, 17, 'old', 100, 'vk'), "
+                  "(10, 17, 'new', 100, 'vk')")
+        sql(path, "UPDATE chats SET org_id=9 WHERE chat_id=?", (chat.chat_id,))
+        seed(path, chat.chat_id, "ro", 100)
+        workers.local_modes = modes(path, workers)
+        stop = asyncio.Event()
+        calls = []
+
+        async def call(method, params):
+            calls.append(method)
+            if method == "messages.getConversationMembers":
+                return {"count": 1, "items": [{"member_id": -7, "is_admin": True}]}
+            if method == "messages.send":
+                assert params["peer_ids"] == [PEER] and "peer_id" not in params
+                if outcome == "send_rebind":
+                    sql(path, "UPDATE chats SET org_id=10 WHERE chat_id=?", (chat.chat_id,))
+                stop.set()
+                return [{"peer_id": PEER, "conversation_message_id": 55, "message_id": 0}]
+            if method == "messages.getByConversationMessageId":
+                assert params == {"peer_id": PEER, "conversation_message_ids": [55]}
+                return {"count": 1, "items": [
+                    {"peer_id": PEER, "conversation_message_id": 55, "from_id": -7},
+                ]}
+            assert method == "messages.delete"
+            assert params == {"peer_id": PEER, "cmids": [55], "delete_for_all": 1}
+            stop.set()
+            cmid = 56 if outcome == "partial" else 55
+            return [{"conversation_message_id": cmid, "response": 1}]
+
+        workers.client.call = call
+
+        def reopen():
+            workers.operations = SQLiteOperations(
+                path, clock=workers.clock, on_terminal=runner._update_operation_audit,
+            )
+            workers.pending_deletes = PendingDeletes(
+                workers.operations, workers.client, bot_id=7, peers=frozenset({PEER}),
+                can_delete=lambda ref: ref == chat and outcome != "closed", clock=workers.clock,
+            )
+
+        reopen()
+        assert await workers.local_modes.expire_due(notify=True) == 1
+        await asyncio.wait_for(workers.send(stop), timeout=2)
+        due = 100 + DEFAULT_NOTICE_TTL
+        pending_deletes = sql(path, "SELECT platform, bot_id, message_id, delete_at "
+                                    "FROM pending_deletes")
+        if outcome in {"closed", "send_rebind"}:
+            assert pending_deletes == []
+            assert "messages.delete" not in calls
+            return
+        assert pending_deletes == [("vk", 7, 55, due)]
+        reopen()
+        workers.clock.now = due
+        stop.clear()
+        await asyncio.wait_for(workers.dispatch_sanctions(stop), timeout=2)
+        assert calls[-3:] == ["messages.getByConversationMessageId",
+                             "messages.getConversationMembers", "messages.delete"]
+        result = "unknown" if outcome == "partial" else "succeeded"
+        statement = "SELECT status, attempts FROM vk_operations WHERE method = 'messages.delete'"
+        assert sql(path, statement) == [(result, 1)]
+        assert sql(path, "SELECT id FROM pending_deletes") == []
