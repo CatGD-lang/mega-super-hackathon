@@ -6,26 +6,32 @@ import json
 import os
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Literal
 
 import aiosqlite
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.responses import JSONResponse, StreamingResponse
 
 from app.services import portal
+from app.services.feed_action_status import ACTIONS
 from app.services.feed_delivery import TOKEN_ENV, TOKEN_HEADER, WEBHOOK_PATH
 from app.services.feed_media import media_extension, safe_extension
 from app.services.feed_policy import RETENTION_SECONDS
 from app.services.feed_punishments import active_punishments
+from app.vk.config import ENV_FEED_WEBHOOK_SECRET, ENV_GROUP_ID
 from web import db_api
-from web.security import SESSION_COOKIE
+from web.security import SESSION_COOKIE, origin_allowed
 
 _PAGE = 100
 _MAX_ID = 2**63 - 1
+_MAX_JS_ID = 2**53 - 1
+_WEBHOOK_MAX_BYTES = 1024
+_WEBHOOK_MAX_PER_SECOND = 256
 _FEED_REFRESH_INTERVAL = 1
 _FEED_KEEPALIVE_INTERVAL = 15
 _PRIVATE = {
@@ -49,30 +55,114 @@ _SELECT_ENTRIES = """SELECT f.edit_id, f.message_id, f.user_id, f.username, f.cr
     f.has_media, f.is_content_label, f.media_type, f.via_bot_username,
     u.full_name, r.full_name AS reply_to_full_name
     FROM message_feed_list f
-    LEFT JOIN seen_users u ON u.chat_id = f.chat_id AND u.user_id = f.user_id
-    LEFT JOIN seen_users r ON r.chat_id = f.chat_id AND r.user_id = f.reply_to_user_id"""
+    LEFT JOIN seen_users u ON u.platform = f.platform AND u.chat_id = f.chat_id
+                         AND u.user_id = f.user_id
+    LEFT JOIN seen_users r ON r.platform = f.platform AND r.chat_id = f.chat_id
+                         AND r.user_id = f.reply_to_user_id"""
+
+_FEED_CHATS = """FROM chats c JOIN message_feed_groups g
+    ON g.platform = c.platform AND g.chat_id = c.chat_id
+    WHERE c.org_id = ? AND c.enabled = 1
+    AND (c.platform = 'telegram' OR (c.peer_kind = 'conversation' AND c.bot_id > 0))"""
+
+VkFeedGrants = Mapping[tuple[int, int, int], Collection[str]]  # (bot_id, chat_id, org_id)
+
+
+def _vk_action_grants(grants: VkFeedGrants | None) -> dict[tuple[int, int, int], frozenset[str]]:
+    # VK cannot unpin an exact CMID; a grant cannot override this limitation.
+    return {
+        scope: frozenset(actions) & (ACTIONS - {"unpin"})
+        for scope, actions in (grants or {}).items()
+    }
 
 
 class FeedEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    platform: Literal["telegram", "vk"] = "telegram"
+    bot_id: int | None = Field(default=None, gt=0, le=_MAX_ID)
     chat_id: int = Field(ge=-_MAX_ID, lt=0)
     org_id: int = Field(gt=0, le=_MAX_ID)
     message_id: int = Field(gt=0, le=_MAX_ID)
     edit_id: int = Field(ge=0, le=_MAX_ID)
 
 
-async def _check_chat(conn: aiosqlite.Connection, chat_id: int, org_id: int) -> None:
+@dataclass(frozen=True, slots=True)
+class _FeedChat:
+    org_id: int
+    chat_id: int
+    platform: str
+    bot_id: int | None
+
+    @property
+    def key(self) -> tuple[int, str, int, int | None]:
+        return (self.org_id, self.platform, self.chat_id, self.bot_id)
+
+    @property
+    def entry_scope(self) -> tuple[str, int, int]:
+        return self.platform, self.chat_id, self.org_id
+
+
+async def _authorize(conn: aiosqlite.Connection, request: Request) -> tuple[dict[str, Any], int]:
+    session = await portal.resolve_session(
+        conn, request.cookies.get(SESSION_COOKIE) or "", platform=None,
+    )
+    if session is None:
+        raise HTTPException(401, "нужен вход на сайт", headers=_PRIVATE)
+    org_id = session.get("active_org_id")
+    if not org_id or portal.PERM_MODERATE not in await portal.member_permissions(
+        conn, org_id, session["telegram_id"], platform=session["platform"],
+    ):
+        raise HTTPException(403, "недостаточно прав", headers=_PRIVATE)
+    return session, int(org_id)
+
+
+async def _find_chat(conn: aiosqlite.Connection, chat_id: int, org_id: int) -> _FeedChat | None:
     async with conn.execute(
-        """SELECT 1 FROM chats c JOIN message_feed_groups g ON g.chat_id = c.chat_id
-           WHERE c.chat_id = ? AND c.org_id = ? AND c.enabled = 1""",
-        (chat_id, org_id),
+        f"SELECT c.platform, c.bot_id {_FEED_CHATS} AND c.chat_id = ?", (org_id, chat_id),
     ) as cur:
-        if await cur.fetchone() is None:
-            raise HTTPException(404, "чат не найден", headers=_PRIVATE)
+        row = await cur.fetchone()
+    if row is None:
+        return None
+    return _FeedChat(org_id, chat_id, row["platform"], row["bot_id"])
 
 
-async def _feed_items(conn, rows, chat_id: int, now: int) -> list[dict]:
-    punishments = await active_punishments(
-        conn, chat_id, {row["user_id"] for row in rows if row["user_id"] is not None}, now=now,
+async def _check_chat(conn: aiosqlite.Connection, chat_id: int, org_id: int) -> _FeedChat:
+    chat = await _find_chat(conn, chat_id, org_id)
+    if chat is None:
+        raise HTTPException(404, "чат не найден", headers=_PRIVATE)
+    return chat
+
+
+async def _feed_punishments(
+    conn: aiosqlite.Connection, chat: _FeedChat, users: Collection[int], *, now: int,
+) -> dict[int, dict[str, dict[str, str | int | None]]]:
+    if chat.platform == "telegram":
+        return await active_punishments(conn, chat.chat_id, users, now=now)
+    if not users:
+        return {}
+    marks = ",".join("?" for _ in users)
+    async with conn.execute(
+        f"""SELECT user_id, kind, id, until FROM punishments
+            WHERE id IN (
+                SELECT max(id) FROM punishments
+                WHERE platform = ? AND chat_id = ? AND org_id = ? AND effect = 'emulated'
+                  AND user_id IN ({marks}) AND kind IN ('mute', 'ban')
+                GROUP BY user_id, kind
+            ) AND revoked_at IS NULL AND (until IS NULL OR until > ?)""",
+        (*chat.entry_scope, *users, now),
+    ) as cur:
+        result = {}
+        for row in await cur.fetchall():
+            result.setdefault(row["user_id"], {})[row["kind"]] = {
+                "id": str(row["id"]), "until": row["until"], "effect": "emulated",
+            }
+        return result
+
+
+async def _feed_items(conn, rows, chat: _FeedChat, now: int) -> list[dict]:
+    punishments = await _feed_punishments(
+        conn, chat, {row["user_id"] for row in rows if row["user_id"] is not None}, now=now,
     )
     items = []
     for row in rows:
@@ -81,17 +171,23 @@ async def _feed_items(conn, rows, chat_id: int, now: int) -> list[dict]:
         item["is_content_label"] = bool(item["is_content_label"])
         mime = item.pop("media_type")
         item["media_kind"] = mime.split("/", 1)[0] if mime in _INLINE else None
-        item["chat_id"] = str(chat_id)
+        item["chat_id"] = str(chat.chat_id)
         item["punishments"] = punishments.get(item["user_id"], {})
         for field in ("user_id", "reply_to_user_id"):
             if item[field] is not None:
                 item[field] = str(item[field])
         item["media_url"] = (
-            f"/api/message-feed/chats/{chat_id}/messages/{item['message_id']}/media"
+            f"/api/message-feed/chats/{chat.chat_id}/messages/{item['message_id']}/media"
             if item.pop("has_media") else None
         )
         if item["media_url"] and item["edited"]:
             item["media_url"] += f"?edit_id={item['edit_id']}"
+        if chat.platform == "vk":
+            item["platform"] = "vk"
+            item["message_url"] = None  # No verified VK message deeplink contract yet.
+            for field in ("message_id", "reply_to_message_id", "edit_id"):
+                if item[field] is not None and abs(item[field]) > _MAX_JS_ID:
+                    item[field] = str(item[field])
         items.append(item)
     return items
 
@@ -112,42 +208,83 @@ def _media_range(value: str, size: int) -> tuple[int, int] | None:
     return int(first), min(int(last), size - 1) if last else size - 1
 
 
-def message_feed_router(db_path: Path) -> APIRouter:
+def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None) -> APIRouter:
     router = APIRouter(prefix="/api")
-    secret = os.getenv(TOKEN_ENV, "").strip()
-    listeners: dict[tuple[int, int], set[asyncio.Queue[FeedEvent | None]]] = defaultdict(set)
+    grants = _vk_action_grants(vk_grants)
+    tg_secret = os.getenv(TOKEN_ENV, "").strip().encode()
+    vk_secret = os.getenv(ENV_FEED_WEBHOOK_SECRET, "").strip().encode()
+    group = os.getenv(ENV_GROUP_ID, "").strip()
+    vk_bot_id = int(group) if group.isascii() and group.isdecimal() and len(group) <= 19 else 0
+    if tg_secret == vk_secret or not 0 < vk_bot_id <= _MAX_ID:
+        # Don't allow VK to authenticate with the legacy Telegram credential.
+        vk_secret = b""
+    listeners: dict[tuple[int, str, int, int | None], set[asyncio.Queue[FeedEvent | None]]]
+    listeners = defaultdict(set)
+    rate: dict[str, tuple[int, int]] = {}
 
     async def authorized(request: Request) -> AsyncIterator[tuple[aiosqlite.Connection, int]]:
-        token = request.cookies.get(SESSION_COOKIE)
-        if not token:
-            raise HTTPException(401, "нужен вход на сайт", headers=_PRIVATE)
         try:
             async with db_api.open_db(db_path) as conn:
                 # Session, permission and current chat ownership share one read snapshot.
                 await conn.execute("BEGIN")
-                session = await portal.resolve_session(conn, token)
-                if session is None:
-                    raise HTTPException(401, "нужен вход на сайт", headers=_PRIVATE)
-                org_id = session.get("active_org_id")
-                if not org_id or portal.PERM_MODERATE not in await portal.member_permissions(
-                    conn, org_id, session["telegram_id"]
-                ):
-                    raise HTTPException(403, "недостаточно прав", headers=_PRIVATE)
-                yield conn, int(org_id)
+                _, org_id = await _authorize(conn, request)
+                yield conn, org_id
         except aiosqlite.Error as exc:
             raise HTTPException(503, "лента пока недоступна", headers=_PRIVATE) from exc
 
     read_scope = asynccontextmanager(authorized)
 
-    async def verify_webhook(
-        token: Annotated[str, Header(alias=TOKEN_HEADER)] = "",
-    ) -> None:
-        if not secret or not hmac.compare_digest(token.encode(), secret.encode()):
+    @router.post(WEBHOOK_PATH.removeprefix("/api"))
+    async def ingest(request: Request):
+        tokens = request.headers.getlist(TOKEN_HEADER)
+        token = tokens[0].encode() if len(tokens) == 1 else b""
+        if tg_secret and hmac.compare_digest(token, tg_secret):
+            platform, bot_id = "telegram", None
+        elif vk_secret and hmac.compare_digest(token, vk_secret):
+            platform, bot_id = "vk", vk_bot_id
+        else:
             raise HTTPException(403, "внутренний доступ запрещён", headers=_PRIVATE)
 
-    @router.post(WEBHOOK_PATH.removeprefix("/api"), dependencies=[Depends(verify_webhook)])
-    async def ingest(event: FeedEvent):
-        for queue in listeners.get((event.org_id, event.chat_id), ()):
+        # Bound work for the two authenticated publishers, before reading or parsing the body.
+        second = int(time.monotonic())
+        window, count = rate.get(platform, (second, 0))
+        count = count if window == second else 0
+        if count >= _WEBHOOK_MAX_PER_SECOND:
+            raise HTTPException(429, "слишком много событий", headers=_PRIVATE)
+        rate[platform] = (second, count + 1)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > _WEBHOOK_MAX_BYTES:
+                raise HTTPException(413, "событие слишком большое", headers=_PRIVATE)
+            body.extend(chunk)
+        try:
+            event = FeedEvent.model_validate_json(body)
+        except ValidationError as exc:
+            raise HTTPException(422, "некорректное событие", headers=_PRIVATE) from exc
+        if (event.platform, event.bot_id) != (platform, bot_id):
+            raise HTTPException(403, "внутренний доступ запрещён", headers=_PRIVATE)
+
+        empty = Response(status_code=204, headers=_PRIVATE)
+        try:
+            async with db_api.open_db(db_path) as conn:
+                await conn.execute("BEGIN")
+                chat = await _find_chat(conn, event.chat_id, event.org_id)
+                if chat is None or chat.platform != platform or (
+                    platform == "vk" and chat.bot_id != bot_id
+                ):
+                    return empty
+                async with conn.execute(
+                    """SELECT 1 FROM message_feed_list WHERE platform = ? AND chat_id = ?
+                       AND org_id = ? AND message_id = ? AND edit_id = ? AND created_at > ?""",
+                    (*chat.entry_scope, event.message_id, event.edit_id,
+                     int(time.time()) - RETENTION_SECONDS),
+                ) as cur:
+                    if await cur.fetchone() is None:
+                        return empty
+        except aiosqlite.Error as exc:
+            raise HTTPException(503, "лента пока недоступна", headers=_PRIVATE) from exc
+
+        for queue in listeners.get(chat.key, ()):
             if queue.full():
                 # Slow clients resync from SQLite rather than silently miss entries.
                 while not queue.empty():
@@ -155,12 +292,19 @@ def message_feed_router(db_path: Path) -> APIRouter:
                 queue.put_nowait(None)
             else:
                 queue.put_nowait(event)
-        return Response(status_code=204, headers=_PRIVATE)
+        return empty
 
     @router.get("/messages/stream")
     async def stream(request: Request, chat_id: Annotated[int, Query(ge=-_MAX_ID, lt=0)]):
+        if request.headers.get("sec-fetch-site") in {"cross-site", "same-site"} or (
+            "origin" in request.headers
+            and not origin_allowed(
+                request.headers.get("origin"), None, allowed={str(request.base_url)},
+            )
+        ):
+            raise HTTPException(403, "внешний доступ запрещён", headers=_PRIVATE)
         async with read_scope(request) as (conn, org_id):
-            await _check_chat(conn, chat_id, org_id)
+            chat = await _check_chat(conn, chat_id, org_id)
 
         async def data_version(conn: aiosqlite.Connection) -> int:
             # PRAGMA data_version is only comparable on the same connection.
@@ -168,7 +312,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
                 return (await cur.fetchone())[0]
 
         async def events(version_conn: aiosqlite.Connection) -> AsyncIterator[str]:
-            key = (org_id, chat_id)
+            key = chat.key
             queue: asyncio.Queue[FeedEvent | None] = asyncio.Queue(maxsize=64)
             listeners[key].add(queue)
             try:
@@ -200,18 +344,20 @@ def message_feed_router(db_path: Path) -> APIRouter:
                         async with read_scope(request) as (conn, current_org):
                             if current_org != org_id:
                                 raise HTTPException(403)
-                            await _check_chat(conn, chat_id, org_id)
+                            if await _check_chat(conn, chat_id, org_id) != chat:
+                                raise HTTPException(404)
                             if event is not None:
                                 now = int(time.time())
                                 async with conn.execute(
                                     f"""{_SELECT_ENTRIES}
-                                    WHERE f.chat_id = ? AND f.org_id = ? AND f.message_id = ?
+                                    WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ?
+                                      AND f.message_id = ?
                                       AND f.edit_id = ? AND f.created_at > ?""",
-                                    (chat_id, org_id, event.message_id, event.edit_id,
+                                    (*chat.entry_scope, event.message_id, event.edit_id,
                                      now - RETENTION_SECONDS),
                                 ) as cur:
                                     rows = await cur.fetchall()
-                                items = await _feed_items(conn, rows, chat_id, now)
+                                items = await _feed_items(conn, rows, chat, now)
                     except HTTPException as exc:
                         if exc.status_code in {401, 403, 404}:
                             yield "event: access-revoked\ndata: {}\n\n"
@@ -248,19 +394,21 @@ def message_feed_router(db_path: Path) -> APIRouter:
     async def chats(scope: Annotated[tuple[aiosqlite.Connection, int], Depends(authorized)]):
         conn, org_id = scope
         async with conn.execute(
-            """SELECT c.chat_id, c.title FROM chats c
-               JOIN message_feed_groups g ON g.chat_id = c.chat_id
-               WHERE c.org_id = ? AND c.enabled = 1 ORDER BY c.title, c.chat_id""",
+            f"SELECT c.chat_id, c.title, c.platform, c.bot_id {_FEED_CHATS} "
+            "ORDER BY c.title, c.chat_id",
             (org_id,),
         ) as cur:
             rows = await cur.fetchall()
+        items = []
+        for row in rows:
+            chat_id = str(row["chat_id"])
+            item = {"chat_id": chat_id, "title": row["title"] or chat_id}
+            if row["platform"] == "vk":
+                actions = grants.get((row["bot_id"], row["chat_id"], org_id), ())
+                item.update(platform="vk", capabilities={"actions": sorted(actions)})
+            items.append(item)
         return JSONResponse(
-            {
-                "items": [
-                    {"chat_id": str(row["chat_id"]), "title": row["title"] or str(row["chat_id"])}
-                    for row in rows
-                ]
-            },
+            {"items": items},
             headers=_PRIVATE,
         )
 
@@ -278,7 +426,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
         conn, org_id = scope
         if not -_MAX_ID <= chat_id < 0:
             raise HTTPException(404, "чат не найден", headers=_PRIVATE)
-        await _check_chat(conn, chat_id, org_id)
+        chat = await _check_chat(conn, chat_id, org_id)
         if (bucket_start is None) != (bucket_end is None) or (
             bucket_start is not None and bucket_end is not None and bucket_start >= bucket_end
         ):
@@ -286,7 +434,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
         now = int(time.time())
         lower = max(now - RETENTION_SECONDS + 1, bucket_start or 0)
         upper = bucket_end if bucket_end is not None else _MAX_ID
-        interval = (chat_id, org_id, lower, upper)
+        interval = (*chat.entry_scope, lower, upper)
         # Match the dashboard's moderation-event window, not the feed TTL window.
         # EXISTS keeps a feed entry unique even if the message was checked twice.
         checked = ""
@@ -294,23 +442,27 @@ def message_feed_router(db_path: Path) -> APIRouter:
         if bucket_start is not None:
             checked = """AND EXISTS (
                 SELECT 1 FROM events e
-                WHERE e.chat_id = f.chat_id AND e.message_id = f.message_id
+                WHERE e.platform = f.platform AND e.chat_id = f.chat_id
+                  AND e.message_id = f.message_id
+                  AND (e.platform = 'telegram' OR (e.org_id = f.org_id AND e.bot_id = ?))
                   AND e.created_at >= ? AND e.created_at < ?
                   AND e.verdict IN ('allow', 'review', 'block')
             )"""
-            checked_params = (bucket_start, bucket_end)
+            checked_params = (chat.bot_id, bucket_start, bucket_end)
         total = None
         if bucket_start is not None and before is None and before_at is None:
             async with conn.execute(
                 f"""SELECT count(*) FROM message_feed_list f
-                    WHERE f.chat_id = ? AND f.org_id = ? AND f.created_at >= ? AND f.created_at < ?
+                    WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ?
+                      AND f.created_at >= ? AND f.created_at < ?
                     {checked}""",
                 (*interval, *checked_params),
             ) as cur:
                 total = (await cur.fetchone())[0]
         async with conn.execute(
             f"""{_SELECT_ENTRIES}
-                WHERE f.chat_id = ? AND f.org_id = ? AND f.created_at >= ? AND f.created_at < ?
+                WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ?
+                  AND f.created_at >= ? AND f.created_at < ?
                   {checked}
                  AND (? IS NULL OR f.message_id < ?)
                  AND (f.created_at, f.message_id, f.edit_id) < (?, ?, ?)
@@ -327,7 +479,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
             ),
         ) as cur:
             rows = await cur.fetchall()
-        items = await _feed_items(conn, rows[:limit], chat_id, now)
+        items = await _feed_items(conn, rows[:limit], chat, now)
         return JSONResponse(
             {
                 "items": items,
@@ -350,13 +502,14 @@ def message_feed_router(db_path: Path) -> APIRouter:
         conn, org_id = scope
         if not (-_MAX_ID <= chat_id < 0 and 0 < message_id <= _MAX_ID):
             raise HTTPException(404, "файл не найден", headers=_PRIVATE)
+        chat = await _find_chat(conn, chat_id, org_id)
+        if chat is None:
+            raise HTTPException(404, "файл не найден", headers=_PRIVATE)
         async with conn.execute(
             """SELECT f.media, f.media_type, f.media_extension FROM message_feed_entries f
-               JOIN chats c ON c.chat_id = f.chat_id AND c.org_id = f.org_id
-               JOIN message_feed_groups g ON g.chat_id = c.chat_id
-               WHERE f.chat_id = ? AND f.message_id = ? AND f.org_id = ? AND f.created_at > ?
-                 AND c.enabled = 1 AND f.media IS NOT NULL AND f.edit_id = ?""",
-            (chat_id, message_id, org_id, int(time.time()) - RETENTION_SECONDS, edit_id),
+               WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ? AND f.message_id = ?
+                 AND f.created_at > ? AND f.media IS NOT NULL AND f.edit_id = ?""",
+            (*chat.entry_scope, message_id, int(time.time()) - RETENTION_SECONDS, edit_id),
         ) as cur:
             row = await cur.fetchone()
         if row is None:
@@ -370,7 +523,7 @@ def message_feed_router(db_path: Path) -> APIRouter:
             disposition = "attachment"
             extension = safe_extension(row["media_extension"]) or extension
         headers["Content-Disposition"] = (
-            f'{disposition}; filename="telegram-{message_id}.{extension or "bin"}"'
+            f'{disposition}; filename="{chat.platform}-{message_id}.{extension or "bin"}"'
         )
         data = row["media"]
         if mime in _INLINE:

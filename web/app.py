@@ -47,7 +47,7 @@ from app.services import branding, portal
 from app.services.profile_avatar import AVATAR_URL, MAX_AGE_SECONDS, cached_avatar
 from web import db_api
 from web.feed_actions import feed_actions_router
-from web.message_feed import message_feed_router
+from web.message_feed import VkFeedGrants, message_feed_router
 from web.moderation_view import events_view, graph_view, rules_view
 from web.runtime import LegacyProbe
 from web.runtime import install as install_runtime
@@ -257,6 +257,7 @@ def create_app(
     secure_cookies: bool | None = None,
     serve_site: bool = True,
     sync_actions_queue: Any = None,
+    vk_feed_grants: VkFeedGrants | None = None,
 ) -> FastAPI:
     """Фабрика приложения.
 
@@ -271,6 +272,8 @@ def create_app(
     берётся из ``SHIELD_COOKIE_SECURE`` (флаг ``Secure`` у cookie сессии).
     ``sync_actions_queue`` передаёт только сборка с запущенным воркером.
     Штатный запуск не включает удаление автоматически.
+    ``vk_feed_grants`` задаёт только доверенная SQLite-сборка для чатов с отдельно
+    разрешёнными эффектами VK-воркера; штатный запуск не выдаёт VK grants.
     """
     resolved = Path(db_path) if db_path is not None else db_api.default_db_path()
     resolved = resolved.resolve()
@@ -348,8 +351,8 @@ def create_app(
             )
         return app
 
-    app.include_router(message_feed_router(resolved))
-    app.include_router(feed_actions_router(resolved))
+    app.include_router(message_feed_router(resolved, vk_grants=vk_feed_grants))
+    app.include_router(feed_actions_router(resolved, vk_grants=vk_feed_grants))
     attempts = PortalAttempts()
 
     @app.exception_handler(RequestValidationError)

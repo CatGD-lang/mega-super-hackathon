@@ -1,8 +1,8 @@
 """HTTP-API ручных действий над строкой ленты сообщений (SQLite-демо).
 
-Сайт никогда не обращается к Telegram напрямую: POST только ставит действие в
+Сайт никогда не обращается к API провайдера напрямую: POST только ставит действие в
 устойчивую очередь ``feed_actions`` и отвечает ``202``; единственный
-потребитель очереди — процесс бота (``app.services.feed_actions``).
+потребитель действия — процесс его платформы и бота.
 
 Правила среза:
 
@@ -27,7 +27,7 @@ import sqlite3
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import aiosqlite
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -35,12 +35,20 @@ from fastapi import Path as PathParam
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.responses import JSONResponse
 
-from app.services import portal
-from app.services.feed_action_status import public_status
+from app.services.feed_action_status import STATUSES, public_status
 from app.services.feed_policy import RETENTION_SECONDS
-from app.services.feed_punishments import RELEASE_KINDS, active_punishments
+from app.services.feed_punishments import RELEASE_KINDS
+from app.vk.transport.events import CHAT_BASE
 from web import db_api
-from web.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, csrf_verify
+from web.message_feed import (
+    VkFeedGrants,
+    _authorize,
+    _check_chat,
+    _feed_punishments,
+    _find_chat,
+    _vk_action_grants,
+)
+from web.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, csrf_verify, origin_allowed
 
 #: Срок жизни строки ленты; тот же, что у чтения ленты (``web/message_feed.py``).
 FEED_TTL_SECONDS = RETENTION_SECONDS
@@ -50,10 +58,9 @@ MAX_BIGINT = 2**63 - 1
 RATE_WINDOW_SECONDS = 60
 RATE_MAX_ACTIONS = 20
 
-#: Публичные статусы; ``unknown`` — исход не подтверждён и повтор запрещён.
-STATUSES = ("queued", "running", "succeeded", "failed", "unknown")
-
 ActionKind = Literal["mute", "ban", "kick", "pin", "unpin", "delete", "unmute", "unban"]
+_VK_EFFECTS = {"native", "emulated", "deleted", "already_absent"}
+_PUBLIC_ERRORS = {"forbidden", "no_rights", "chat_moved", "unsupported", "unconfirmed"}
 
 _PRIVATE = {
     "Cache-Control": "private, no-store",
@@ -87,57 +94,17 @@ def _invalid_ids(chat_id: int, message_id: int) -> bool:
     return not (-MAX_BIGINT <= chat_id < 0 and 0 < message_id <= MAX_BIGINT)
 
 
-async def _authorize(
-    conn: aiosqlite.Connection, request: Request
-) -> tuple[dict[str, object], int]:
-    """Сессия плюс ``PERM_MODERATE`` в её активной организации."""
-    session = await portal.resolve_session(conn, request.cookies.get(SESSION_COOKIE) or "")
-    if session is None:
-        raise HTTPException(401, "нужен вход на сайт", headers=_PRIVATE)
-    org_id = session.get("active_org_id")
-    if not org_id:
-        raise HTTPException(403, "недостаточно прав", headers=_PRIVATE)
-    perms = await portal.member_permissions(conn, int(org_id), session["telegram_id"])
-    if portal.PERM_MODERATE not in perms:
-        raise HTTPException(403, "недостаточно прав", headers=_PRIVATE)
-    return session, int(org_id)
-
-
-async def _check_scope(
-    conn: aiosqlite.Connection, *, chat_id: int, message_id: int, org_id: int
-) -> int | None:
-    """Проверить чат/сообщение и вернуть автора строки (или ``None``).
-
-    ``404`` — чат не в этой организации, выключен или не отдаётся ленте;
-    ``404`` — строки нет или истёк её срок хранения.
-    """
-    async with conn.execute(
-        """SELECT 1 FROM chats c
-           JOIN message_feed_groups g ON g.chat_id = c.chat_id
-           WHERE c.chat_id = ? AND c.org_id = ? AND c.enabled = 1""",
-        (chat_id, org_id),
-    ) as cur:
-        if await cur.fetchone() is None:
-            raise HTTPException(404, "чат не найден", headers=_PRIVATE)
-    async with conn.execute(
-        """SELECT user_id FROM message_feed_entries
-           WHERE chat_id = ? AND message_id = ? AND org_id = ? AND created_at > ?
-           ORDER BY created_at DESC, edit_id DESC LIMIT 1""",
-        (chat_id, message_id, org_id, int(time.time()) - FEED_TTL_SECONDS),
-    ) as cur:
-        row = await cur.fetchone()
-    if row is None:
-        raise HTTPException(404, "сообщение не найдено", headers=_PRIVATE)
-    user_id = row["user_id"]
-    return int(user_id) if user_id is not None else None
-
-
 #: Соединение, сессия и активная организация одного запроса.
-Scope = tuple[aiosqlite.Connection, dict[str, object], int]
+Scope = tuple[aiosqlite.Connection, dict[str, Any], int]
 
 
-def feed_actions_router(db_path: Path) -> APIRouter:
+def feed_actions_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None) -> APIRouter:
+    """A VK admission grant must mirror an independently authorized worker scope.
+
+    Never derive grants from a portal role, capability sent by the browser or a webhook secret.
+    """
     router = APIRouter(prefix="/api/message-feed", tags=["message-feed-actions"])
+    grants = _vk_action_grants(vk_grants)
 
     async def read_scope(request: Request) -> AsyncIterator[Scope]:
         try:
@@ -170,7 +137,7 @@ def feed_actions_router(db_path: Path) -> APIRouter:
     async def enqueue_action(
         body: FeedActionBody,
         request: Request,
-        scope: Scope = Depends(write_scope),  # noqa: B008
+        scope: Scope = Depends(write_scope, scope="function"),  # noqa: B008
         chat_id: int = PathParam(ge=-MAX_BIGINT, le=-1),  # noqa: B008
         message_id: int = PathParam(gt=0, le=MAX_BIGINT),  # noqa: B008
     ) -> JSONResponse:
@@ -179,21 +146,52 @@ def feed_actions_router(db_path: Path) -> APIRouter:
         if _invalid_ids(chat_id, message_id):
             raise HTTPException(404, "чат не найден", headers=_PRIVATE)
         actor_id = int(session["telegram_id"])
-        target_user_id = await _check_scope(
-            conn, chat_id=chat_id, message_id=message_id, org_id=org_id
-        )
-
+        actor_platform = session["platform"]
+        chat = await _check_chat(conn, chat_id, org_id)
+        is_vk = chat.platform == "vk"
+        origin = request.headers.get("origin")
+        # Legacy Telegram callers may omit Origin, but browser cross-origin writes are denied.
+        if request.headers.get("sec-fetch-site") in {"cross-site", "same-site"} or (
+            (is_vk or origin is not None)
+            and not origin_allowed(origin, None, allowed={str(request.base_url)})
+        ):
+            raise HTTPException(403, "внешний доступ запрещён", headers=_PRIVATE)
         now = int(time.time())
+        # VK workers bind the intent to the original author and timestamp, never a revision.
+        source = "message_feed" if is_vk else "message_feed_entries"
+        tail = "AND created_at <= ?" if is_vk else "ORDER BY created_at DESC, edit_id DESC LIMIT 1"
+        params = (*chat.entry_scope, message_id, now - FEED_TTL_SECONDS)
+        async with conn.execute(
+            f"""SELECT user_id FROM {source} WHERE platform = ? AND chat_id = ? AND org_id = ?
+                AND message_id = ? AND created_at > ? {tail}""",
+            (*params, now + 60) if is_vk else params,
+        ) as cur:
+            original = await cur.fetchone()
+        if original is None:
+            raise HTTPException(404, "сообщение не найдено", headers=_PRIVATE)
+        target_user_id = original["user_id"]
+        if is_vk:
+            if body.action not in grants.get((chat.bot_id, chat_id, org_id), ()):
+                raise HTTPException(403, "действие недоступно", headers=_PRIVATE)
+            if not isinstance(target_user_id, int) or not 0 < target_user_id < CHAT_BASE or (
+                actor_platform == "vk" and actor_id == target_user_id
+            ):
+                raise HTTPException(403, "действие недоступно", headers=_PRIVATE)
+        elif actor_platform != "telegram":
+            # The existing Telegram worker can verify only Telegram portal-session digests.
+            raise HTTPException(403, "действие недоступно", headers=_PRIVATE)
+
         if body.punishment_id is not None:
             users = {target_user_id} if target_user_id is not None else set()
-            active = await active_punishments(conn, chat_id, users, now=now)
+            active = await _feed_punishments(conn, chat, users, now=now)
             current = active.get(target_user_id, {}).get(RELEASE_KINDS[body.action])
             if current is None or current["id"] != body.punishment_id:
                 raise HTTPException(409, "наказание изменилось или истекло", headers=_PRIVATE)
         async with conn.execute(
             """SELECT COUNT(*) FROM feed_actions
-               WHERE org_id = ? AND actor_telegram_id = ? AND created_at > ?""",
-            (org_id, actor_id, now - RATE_WINDOW_SECONDS),
+               WHERE org_id = ? AND actor_platform = ? AND actor_telegram_id = ?
+                 AND created_at > ?""",
+            (org_id, actor_platform, actor_id, now - RATE_WINDOW_SECONDS),
         ) as cur:
             recent = int((await cur.fetchone())[0])
         if recent >= RATE_MAX_ACTIONS:
@@ -202,14 +200,18 @@ def feed_actions_router(db_path: Path) -> APIRouter:
         try:
             cursor = await conn.execute(
                 """INSERT INTO feed_actions
-                       (chat_id, message_id, org_id, actor_telegram_id, action,
+                       (platform, bot_id, chat_id, message_id, org_id, actor_platform,
+                          actor_telegram_id, action,
                          target_user_id, session_digest, status, created_at, updated_at,
                          punishment_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
                 (
+                    chat.platform,
+                    chat.bot_id if is_vk else None,
                     chat_id,
                     message_id,
                     org_id,
+                    actor_platform,
                     actor_id,
                     body.action,
                     target_user_id,
@@ -238,24 +240,39 @@ def feed_actions_router(db_path: Path) -> APIRouter:
     ) -> JSONResponse:
         conn, _session, org_id = scope
         async with conn.execute(
-            """SELECT a.id, a.status, a.claimed_at, a.action, c.chat_id, a.target_user_id
+            """SELECT a.id, a.status, a.claimed_at, a.action, a.chat_id, a.target_user_id,
+                      a.platform, a.bot_id, a.effect, a.error_code, a.lease_expires_at
                FROM feed_actions a
-               LEFT JOIN message_feed_groups g ON g.chat_id = a.chat_id
-               LEFT JOIN chats c ON c.chat_id = g.chat_id AND c.org_id = a.org_id
-                                AND c.enabled = 1
                WHERE a.id = ? AND a.org_id = ?""",
             (action_id, org_id),
         ) as cur:
             row = await cur.fetchone()
         if row is None:
             raise HTTPException(404, "действие не найдено", headers=_PRIVATE)
-        status = public_status(str(row["status"]), row["claimed_at"])
+        chat = await _find_chat(conn, row["chat_id"], org_id)
+        is_vk = row["platform"] == "vk"
+        if chat is None or chat.platform != row["platform"] or (
+            is_vk and chat.bot_id != row["bot_id"]
+        ):
+            raise HTTPException(404, "действие не найдено", headers=_PRIVATE)
+        now = int(time.time())
+        status = public_status(row["status"], row["claimed_at"], now=now)
+        if is_vk and row["status"] == "running" and row["lease_expires_at"] is not None:
+            status = "unknown" if row["lease_expires_at"] <= now else "running"
+        if is_vk and status == "succeeded" and row["effect"] not in _VK_EFFECTS:
+            status = "unknown"
         payload = {"id": str(row["id"]), "status": status}
-        if (status == "succeeded" and row["chat_id"] is not None
-                and row["target_user_id"] is not None
+        if is_vk:
+            if status == "succeeded":
+                payload["effect"] = row["effect"]
+            elif status in {"failed", "unknown"}:
+                code = "unconfirmed" if status == "unknown" else row["error_code"]
+                if code in _PUBLIC_ERRORS:
+                    payload["error_code"] = code
+        if (status == "succeeded" and row["target_user_id"] is not None
                 and row["action"] in {"mute", "ban", *RELEASE_KINDS}):
             user_id = row["target_user_id"]
-            active = await active_punishments(conn, row["chat_id"], {user_id}, now=int(time.time()))
+            active = await _feed_punishments(conn, chat, {user_id}, now=now)
             payload["punishments"] = active.get(user_id, {})
         return JSONResponse(payload, headers=_PRIVATE)
 

@@ -1,7 +1,7 @@
 """Integration of SQLite read models and inline portal authorization."""
 
 import time
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from sqlite3 import connect as inspector
 
 import httpx
@@ -10,16 +10,25 @@ import pytest
 from app.db.database import connect, init_db
 from app.services import portal
 from web.app import create_app
+from web.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 
 CHAT = -(2**52)
+
+
+@asynccontextmanager
+async def initialized(path):
+    db = await connect(path)
+    try:
+        await init_db(db)
+        yield db
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio
 async def test_quarantine_original_link_requires_separate_moderate_permission(tmp_path):
     path = tmp_path / "bot.db"
-    db = await connect(path)
-    try:
-        await init_db(db)
+    async with initialized(path) as db:
         org = (await portal.create_org(db, 1))["id"]
         foreign = (await portal.create_org(db, 2))["id"]
         moderator = await portal.create_session(db, 1, active_org_id=org)
@@ -48,8 +57,6 @@ async def test_quarantine_original_link_requires_separate_moderate_permission(tm
             (CHAT, org, now),
         )
         await db.commit()
-    finally:
-        await db.close()
 
     transport = httpx.ASGITransport(app=create_app(path, serve_site=False))
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as web:
@@ -78,3 +85,50 @@ async def test_quarantine_original_link_requires_separate_moderate_permission(tm
         for token in (moderator, outsider):
             web.cookies.set("portal_sid", token)
             assert (await web.get("/api/quarantine")).json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_inline_feed_declares_only_explicit_admission_grants(tmp_path, monkeypatch):
+    path = tmp_path / "bot.db"
+    async with initialized(path) as db:
+        org = (await portal.create_org(db, 1, platform="vk"))["id"]
+        token = await portal.create_session(db, 1, active_org_id=org, platform="vk")
+        now = int(time.time())
+        await db.execute(
+            "INSERT INTO chats(platform,chat_id,org_id,bot_id,native_peer_id,peer_kind,"
+            "enabled,created_at,updated_at) VALUES ('vk',?,?,7,2000000001,'conversation',1,?,?)",
+            (CHAT, org, now, now),
+        )
+        await db.execute("INSERT INTO message_feed_groups(platform,chat_id) VALUES ('vk',?)",
+                         (CHAT,))
+        await db.execute(
+            "INSERT INTO message_feed(platform,chat_id,message_id,org_id,created_at,user_id) "
+            "VALUES ('vk',?,31,?,?,4)", (CHAT, org, now),
+        )
+        await db.commit()
+
+    monkeypatch.setenv("SHIELD_VK_GROUP_ID", "7")
+    monkeypatch.setenv("SHIELD_VK_FEED_WEBHOOK_SECRET", "test-publisher-only")
+    base = "https://testserver"
+    chats = "/api/message-feed/chats"
+    action = f"{chats}/{CHAT}/messages/31/actions"
+    for grants in (None, {(7, CHAT, org): {"pin", "unpin"}, (8, CHAT, org): {"delete"}}):
+        transport = httpx.ASGITransport(app=create_app(
+            path, serve_site=False, secure_cookies=True, vk_feed_grants=grants,
+        ))
+        async with httpx.AsyncClient(transport=transport, base_url=base) as web:
+            web.cookies.set(SESSION_COOKIE, token)
+            assert (await web.get("/api/auth/me")).status_code == 200
+            caps = (await web.get(chats)).json()["items"][0]["capabilities"]
+            assert caps == {"actions": ["pin"] if grants else []}
+            headers = {"origin": base, CSRF_HEADER: web.cookies[CSRF_COOKIE]}
+            assert (await web.post(action, json={"action": "pin"})).status_code == 403
+            for kind in ("unpin", "delete"):
+                res = await web.post(action, json={"action": kind}, headers=headers)
+                assert res.status_code == 403
+            res = await web.post(action, json={"action": "pin"}, headers=headers)
+            assert res.status_code == (202 if grants else 403)
+            if grants:
+                ident = res.json()["id"]
+                poll = await web.get(f"/api/message-feed/actions/{ident}")
+                assert poll.json() == {"status": "queued", "id": ident}
