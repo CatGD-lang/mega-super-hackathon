@@ -114,6 +114,30 @@
 
   var handlers = { "session-expired": [] };
   var sessionExpiredFired = false;
+  var scopeAbort = new AbortController();
+  var scopeChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("shield:active-org") : null;
+
+  function clearScope() {
+    if (scopeAbort.signal.aborted) return;
+    scopeAbort.abort();
+    etagCache = Object.create(null);
+    me = null;
+    var main = document.getElementById("main-content");
+    if (main) main.replaceChildren();
+    setText(".sidebar-tenant-name, .sidebar-plan, .user-name, .user-role, .topbar-user .avatar", "");
+    document.querySelectorAll(".topbar-user[title]").forEach(function (node) { node.removeAttribute("title"); });
+    document.documentElement.removeAttribute("data-live");
+    emit("scope-reset");
+  }
+
+  if (scopeChannel) scopeChannel.onmessage = function () {
+    clearScope();
+    window.location.reload();
+  };
+  window.addEventListener("pagehide", clearScope);
+  window.addEventListener("pageshow", function (event) {
+    if (event.persisted) window.location.reload();
+  });
 
   function on(event, handler) {
     if (typeof handler !== "function") return function () {};
@@ -144,6 +168,7 @@
   function notifySessionExpired(failure) {
     if (sessionExpiredFired) return;
     sessionExpiredFired = true;
+    clearScope();
     emit("session-expired", { error: failure, at: Date.now() });
   }
 
@@ -171,7 +196,7 @@
       credentials: "same-origin",
       headers: { Accept: "application/json" },
     };
-    if (options.signal) init.signal = options.signal;
+    init.signal = options.signal ? AbortSignal.any([options.signal, scopeAbort.signal]) : scopeAbort.signal;
     if (options.noCache) init.cache = "no-store";
     if (options.csrf) {
       // Токен double-submit не должен уйти на другой origin, в том числе через редирект.
@@ -186,6 +211,7 @@
       init.body = JSON.stringify(options.body);
     }
     return fetch(url, init).then(function (response) {
+      init.signal.throwIfAborted();
       // 304: тела нет — отдаём закешированный ответ и не затираем данные.
       if (response.status === 304) {
         if (cached) return cached.data;
@@ -199,6 +225,7 @@
         etag = null;
       }
       return response.text().then(function (raw) {
+        init.signal.throwIfAborted();
         var data = null;
         try {
           data = raw ? JSON.parse(raw) : null;
@@ -482,9 +509,13 @@
     return Boolean(me && me.permissions && me.permissions.indexOf(permission) !== -1);
   }
 
+  function platformLabel(platform) {
+    return platform === "vk" ? "VK" : "Telegram";
+  }
+
   function chatTitle(chats, chatId) {
     for (var i = 0; i < (chats || []).length; i += 1) {
-      if (Number(chats[i].chat_id) === Number(chatId)) {
+      if (String(chats[i].chat_id) === String(chatId)) {
         return chats[i].title || String(chatId);
       }
     }
@@ -515,7 +546,9 @@
       photo.className = "avatar-photo";
       photo.alt = "";
       // Пока изображение не загрузилось (или если не удалось), видны инициалы.
-      photo.addEventListener("load", function () { node.replaceChildren(photo); }, { once: true });
+      photo.addEventListener("load", function () {
+        if (!scopeAbort.signal.aborted) node.replaceChildren(photo);
+      }, { once: true });
       photo.src = avatarUrl;
     });
   }
@@ -573,17 +606,24 @@
       node.remove();
     });
 
-    // Имя из доверенного Telegram-профиля. Telegram ID в панели не показываем:
-    // без имени (ещё не было /start) — нейтральная подпись, а не цифры.
+    // Без имени из профиля показываем нейтральную подпись, а не цифры.
     var displayName = (me.display_name || "").trim() || "Аккаунт";
     setText(".user-name", displayName);
     setText(".user-role", roleLabel(me) + (org ? " · " + org.name : ""));
     applyAvatar(displayName, me.avatar_url);
     setText(".logout-text", "Выйти");
     Array.prototype.forEach.call(document.querySelectorAll(".topbar-user"), function (node) {
-      node.title = displayName + " · Telegram ID " + me.telegram_id;
+      node.title = displayName + " · " + platformLabel(me.platform) + " ID " + (me.user_id || me.telegram_id);
     });
     applyMessagesNav(me);
+    var navPerms = {
+      "dashboard.html": "dashboard", "journal.html": "journal", "quarantine.html": "quarantine",
+      "rules.html": "rules", "graph.html": "graph", "users.html": "users", "integrations.html": "chats",
+    };
+    Object.keys(navPerms).forEach(function (href) {
+      var link = document.querySelector('.nav a[href="' + href + '"]');
+      if (link) link.hidden = !can(me, navPerms[href]) && !(href === "users.html" && can(me, "members"));
+    });
 
     var logout = document.querySelector(".logout-btn");
     if (logout) {
@@ -591,10 +631,13 @@
       logout.title = "Выйти из кабинета";
       logout.addEventListener("click", function (event) {
         event.preventDefault();
-        request("/auth/logout", { method: "POST" })
-          .catch(function () {})
+        request("/auth/logout", { method: "POST", csrf: true })
           .then(function () {
+            if (scopeChannel) scopeChannel.postMessage("scope-changed");
+            clearScope();
             window.location.href = "portal.html";
+          }).catch(function (error) {
+            if (!scopeAbort.signal.aborted) banner("Не удалось выйти: " + errorInfo(error).detail, "error");
           });
       });
     }
@@ -636,6 +679,7 @@
       return data;
     })
     .catch(function (error) {
+      if (scopeAbort.signal.aborted) return null;
       banner(
         "API недоступен: " + (error.detail || error.message) + ". Проверьте, что сервер запущен.",
         "error"
@@ -653,6 +697,7 @@
     activeOrg: activeOrg,
     roleLabel: roleLabel,
     can: can,
+    platformLabel: platformLabel,
     chatTitle: chatTitle,
     verdict: function (key) {
       return VERDICTS[key] || { label: key || "—", kind: "slate" };

@@ -32,19 +32,24 @@
 
   var stopPage = function () {};
 
-  function positiveInt(value) {
-    return Number.isSafeInteger(value) && value > 0;
+  // Идентификаторы приходят числом (JS-safe) или строкой: большие VK ID и
+  // CMID нельзя приводить к Number, иначе они потеряют точность.
+  function positiveId(value) {
+    if (typeof value === "number") return Number.isSafeInteger(value) && value > 0;
+    return typeof value === "string" && /^[1-9][0-9]*$/.test(value);
   }
 
-  // user_id в ленте приходит строкой; действия с участником без него недоступны.
+  // user_id в ленте приходит строкой или числом; действия с участником без него недоступны.
   function userIdOf(item) {
     var raw = item && item.user_id;
-    if (typeof raw === "number") return positiveInt(raw) ? raw : null;
-    if (typeof raw === "string" && /^[1-9][0-9]{0,18}$/.test(raw)) {
-      var value = Number(raw);
-      return positiveInt(value) ? value : null;
-    }
-    return null;
+    return positiveId(raw) ? String(raw) : null;
+  }
+
+  function compareIds(left, right) {
+    var a = String(left || "0").replace(/^0+(?=\d)/, "");
+    var b = String(right || "0").replace(/^0+(?=\d)/, "");
+    if (a.length !== b.length) return a.length - b.length;
+    return a < b ? -1 : a > b ? 1 : 0;
   }
 
   function actionPath(chatId, messageId) {
@@ -56,7 +61,12 @@
     return "/message-feed/actions/" + encodeURIComponent(String(actionId));
   }
 
-  function actionDoneText(action) {
+  function actionDoneText(action, vk, effect) {
+    if (vk && action === "mute") return "Локальный мут на 1 час — права VK не изменены";
+    if (vk && action === "ban") return "Участник исключён, действует локальная политика бана";
+    if (vk && action === "unmute") return "Локальный мут снят";
+    if (vk && action === "unban") return "Локальный бан снят — участник не добавлен";
+    if (vk && action === "delete" && effect === "already_absent") return "Сообщение уже отсутствовало";
     if (action === "mute") return "Мут выдан на 1 час";
     if (action === "ban") return "Бан выдан";
     if (action === "unmute") return "Мут снят";
@@ -68,6 +78,26 @@
     return "Действие выполнено";
   }
 
+  function confirmedVkEffect(action, effect) {
+    if (action === "delete") return effect === "deleted" || effect === "already_absent";
+    if (action === "kick" || action === "pin") return effect === "native";
+    return ["mute", "ban", "unmute", "unban"].indexOf(action) !== -1 && effect === "emulated";
+  }
+
+  // Публичные коды ошибок действий: allowlist из плана, остальное — общий текст.
+  var ACTION_ERROR_TEXT = {
+    forbidden: "Действие запрещено",
+    no_rights: "Нет прав на действие",
+    chat_moved: "Чат перемещён или перепривязан",
+    unsupported: "Действие не поддерживается",
+    unconfirmed: "Результат не подтверждён",
+  };
+
+  function actionErrorText(data) {
+    var code = data && typeof data.error_code === "string" ? data.error_code : "";
+    return ACTION_ERROR_TEXT[code] || "Действие не выполнено";
+  }
+
   function capability(me, key) {
     // Строка "true" раздел не включает: нужен именно boolean true.
     return Boolean(me && me.capabilities && me.capabilities[key] === true);
@@ -75,6 +105,15 @@
 
   function chatKey(chatId) {
     return String(chatId);
+  }
+
+  function originalTarget() {
+    var query = new URLSearchParams(window.location.search);
+    if (!["org_id", "chat_id", "message_id", "created_at"].some(function (key) { return query.has(key); })) return null;
+    var target = { org: query.get("org_id"), chat: query.get("chat_id"),
+      id: query.get("message_id"), at: query.get("created_at") };
+    return query.size === 4 && /^[1-9]\d*$/.test(target.org) && /^-[1-9]\d*$/.test(target.chat) &&
+      /^[1-9]\d*$/.test(target.id) && /^[1-9]\d*$/.test(target.at) ? target : {};
   }
 
   function detailOf(error) {
@@ -139,7 +178,7 @@
     return "ответ на " + author + " (" + id + ")";
   }
 
-  function mediaUrl(raw) {
+  function mediaUrl(raw, item) {
     if (typeof raw !== "string") return null;
     var value = raw.trim();
     if (!value) return null;
@@ -152,14 +191,19 @@
     }
     if (resolved.origin !== window.location.origin) return null;
     if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return null;
-    if (resolved.pathname.indexOf("/api/") !== 0) return null;
+    if (resolved.pathname !== "/api/message-feed/chats/" + item.chat_id +
+        "/messages/" + item.message_id + "/media") return null;
     return resolved.pathname + resolved.search;
   }
 
-  function appendSafeText(node, text) {
+  function appendSafeText(node, text, plain) {
     var value = text === null || text === undefined ? "" : String(text);
     if (!value.trim()) {
       node.appendChild(el("span", "feed-muted", "Без текста"));
+      return;
+    }
+    if (plain) {
+      node.textContent = value;
       return;
     }
     value.split(URL_PATTERN).forEach(function (part, index) {
@@ -207,7 +251,7 @@
     }
     head.appendChild(el("span", "feed-time", fmt.dateTime(item.created_at)));
     head.appendChild(el("span", "feed-id", "#" + item.message_id));
-    if (positiveInt(item.reply_to_message_id)) {
+    if (positiveId(item.reply_to_message_id)) {
       head.appendChild(el("span", "feed-reply", replyLabel(item)));
     }
     if (item.edited === true) head.appendChild(el("span", "feed-reply feed-edited", "Отредактировано"));
@@ -227,12 +271,12 @@
         text.appendChild(el("em", "", item.text));
       }
     } else {
-      appendSafeText(text, item.text);
+      appendSafeText(text, item.text, item.platform === "vk");
     }
     row.appendChild(text);
 
     if (item.media_url) {
-      var src = mediaUrl(item.media_url);
+      var src = mediaUrl(item.media_url, item);
       if (src) {
         var attachment = el("a", "feed-link", "Открыть вложение");
         attachment.href = src;
@@ -246,7 +290,7 @@
           player.playsInline = true;
           player.addEventListener("error", function () {
             player.replaceWith(el("div", "feed-media-note",
-              "Браузер не смог воспроизвести файл. Скачайте его или откройте сообщение в Telegram."));
+               "Браузер не смог воспроизвести файл. Попробуйте скачать его."));
           });
           player.src = src;
           row.appendChild(player);
@@ -271,7 +315,7 @@
     }
 
     var messageLink = externalUrl(item.message_url);
-    if (messageLink) {
+    if (item.platform !== "vk" && messageLink && new URL(messageLink).origin === "https://t.me") {
       var foot = el("div", "feed-foot");
       var open = el("a", "feed-link", "Открыть в Telegram");
       open.href = messageLink;
@@ -292,7 +336,7 @@
   live.pages.messages = function (me) {
     stopPage();
 
-    var enabled = positiveInt(me.active_org_id) && capability(me, "message_feed");
+    var enabled = positiveId(me.active_org_id) && capability(me, "message_feed");
     var main = live.startPage(me, {
       eyebrow: function (org) {
         return "Лента сообщений · " + org.name;
@@ -328,6 +372,8 @@
     var bucket = options || null;
     var actionsEnabled = capability(me, "message_feed_actions");
     var orgId = me.active_org_id;
+    var requested = bucket ? null : originalTarget();
+    var exact = null;
 
     var card = el("section", "card messages-card");
     var tabs = el("div", "tabs");
@@ -378,9 +424,6 @@
     var controller = new AbortController();
     var timers = new Set();
     var stream = null;
-    var channel = typeof BroadcastChannel === "function"
-      ? new BroadcastChannel("shield:active-org")
-      : null;
 
     function schedule(callback, delay) {
       var timer = window.setTimeout(function () {
@@ -403,22 +446,11 @@
         window.clearTimeout(timer);
       });
       timers.clear();
-      if (channel) channel.close();
-      window.removeEventListener("pagehide", stop);
-      document.removeEventListener("session-expired", stop);
+      document.removeEventListener("scope-reset", stop);
       if (bucket) bucket.onStop();
     }
 
-    window.addEventListener("pagehide", stop);
-    document.addEventListener("session-expired", stop);
-    if (channel) {
-      // Смена организации: показанное относится к прежней — перезагружаем.
-      channel.onmessage = function (event) {
-        if (String(event.data) === String(orgId)) return;
-        stop();
-        window.location.reload();
-      };
-    }
+    document.addEventListener("scope-reset", stop);
 
     // --- Состояние ленты --------------------------------------------------
     var chats = [];
@@ -501,13 +533,15 @@
         var kind = button.dataset.punishmentKind;
         if (kind) {
           var active = activePunishment(box.dataset.targetUser, kind);
-          var label = kind === "mute" ? "Мут 1 ч" : "Бан";
+          var vk = box.dataset.platform === "vk";
+          var label = kind === "mute" ? (vk ? "Локальный мут 1 ч" : "Мут 1 ч") : (vk ? "Локальный бан" : "Бан");
           button.dataset.action = active ? "un" + kind : kind;
           if (active) {
             label = (kind === "mute" ? "Размут" : "Разбан") + remainingLabel(active.until);
           }
           if (button.textContent !== label) button.textContent = label;
         }
+        button.hidden = !allowsAction(activeChatId, button.dataset.action);
         button.disabled = actionDisabled(state, button.dataset.action);
       });
     }
@@ -527,7 +561,7 @@
     }
 
     function refreshPunishmentButtons() {
-      listSlot.querySelectorAll("[data-target-user]").forEach(function (box) {
+      listSlot.querySelectorAll("[data-actions-for]").forEach(function (box) {
         paintActionPanel(box, actionStates[box.dataset.actionsFor]);
       });
     }
@@ -590,12 +624,15 @@
       paintActions(key);
     }
 
-    function confirmAction(action, item, userId) {
+    function confirmAction(action, item, userId, vk) {
       var messageId = "#" + item.message_id;
       if (action === "pin") return "Закрепить сообщение " + messageId + "?";
       if (action === "unpin") return "Открепить сообщение " + messageId + "?";
       if (action === "delete") return "Удалить сообщение " + messageId + " из чата?";
       var who = live.personLabel(item.full_name, item.username, userId);
+      if (vk && action === "mute") return "Включить локальный мут для «" + who + "» на 1 час? Права VK не изменятся.";
+      if (vk && action === "ban") return "Исключить «" + who + "» и включить локальную политику бана? Это не запрет входа в VK.";
+      if (vk && action === "unban") return "Снять локальный бан с «" + who + "»? Участник не будет добавлен в чат.";
       if (action === "mute") return "Заглушить " + who + " на 1 час?";
       if (action === "ban") return "Забанить " + who + "?";
       if (action === "unmute") return "Снять мут с «" + who + "»?";
@@ -633,20 +670,23 @@
             return;
           }
           var status = data.status;
+          if (current.vk && status === "succeeded" && !confirmedVkEffect(current.action, data.effect)) {
+            status = "unknown";
+          }
           if (status === "succeeded") {
             if (current.userId && data.punishments) {
               punishmentsByUser[current.userId] = data.punishments;
               refreshPunishmentButtons();
             }
-            finishAction(key, "succeeded", actionDoneText(current.action), "green");
+            finishAction(key, "succeeded", actionDoneText(current.action, current.vk, data.effect), "green");
             return;
           }
           if (status === "failed") {
-            finishAction(key, "failed", "Действие не выполнено", "red");
+            finishAction(key, "failed", actionErrorText(data), "red");
             return;
           }
           if (status === "unknown") {
-            finishAction(key, "unknown", "Результат неизвестен — проверьте чат в Telegram", "amber");
+            finishAction(key, "unknown", "Результат неизвестен — проверьте исходный чат", "amber");
             return;
           }
           if (status === "queued" || status === "running") {
@@ -690,12 +730,15 @@
       if (actionDisabled(state, action)) return;
       if (controller.signal.aborted || signal.aborted) return;
       if (activeChatId === null || chatKey(activeChatId) !== chatKey(chatId)) return;
-      if (!window.confirm(confirmAction(action, item, userId))) return;
+      if (!allowsAction(chatId, action)) return;
+      var vk = findChat(chatId).platform === "vk";
+      if (!window.confirm(confirmAction(action, item, userId, vk))) return;
       if (controller.signal.aborted || signal.aborted) return;
       if (activeChatId === null || chatKey(activeChatId) !== chatKey(chatId)) return;
 
       setActionState(key, {
         action: action,
+        vk: vk,
         userId: userId,
         status: "sending",
         text: "Отправляем запрос…",
@@ -751,8 +794,17 @@
       );
     }
 
+    function allowsAction(chatId, action) {
+      var chat = findChat(chatId);
+      if (!actionsEnabled || !chat) return false;
+      if (chat.platform !== "vk") return me.platform !== "vk";
+      return action !== "unpin" && chat.actions.indexOf(action) !== -1;
+    }
+
     function actionPanel(item, chatId) {
-      if (!actionsEnabled || !item || !positiveInt(item.message_id)) return null;
+      if (!actionsEnabled || !item || !positiveId(item.message_id)) return null;
+      var chat = findChat(chatId);
+      if (!chat || (chat.platform === "vk" && (item.edited || item.edit_id))) return null;
       var key = String(item.message_id);
       var userId = userIdOf(item);
       var signal = actionAbort ? actionAbort.signal : controller.signal;
@@ -760,6 +812,7 @@
 
       var wrap = el("div", "feed-foot feed-actions");
       wrap.setAttribute("data-actions-for", key);
+      wrap.dataset.platform = chat.platform;
       if (userId) wrap.dataset.targetUser = userId;
       var bar = el("div", "ticket-tags");
       var status = el("span", "feed-action-status");
@@ -792,7 +845,7 @@
         addButton("kick", "Кик", "btn-ghost");
       }
       addButton("pin", "Закрепить", "btn-ghost");
-      addButton("unpin", "Открепить", "btn-ghost");
+      if (chat.platform !== "vk") addButton("unpin", "Открепить", "btn-ghost");
       addButton("delete", "Удалить", "btn-danger-outline");
 
       paintActionPanel(wrap, state);
@@ -848,7 +901,7 @@
       var position = listSlot.firstElementChild;
       var added = 0;
       items.forEach(function (item) {
-        if (!item || !positiveInt(item.message_id)) return;
+        if (!item || !positiveId(item.message_id)) return;
         var key = entryKey(item);
         if (rendered[key]) {
           if ((item.media_url && rendered[key].dataset.mediaUrl !== item.media_url) ||
@@ -880,7 +933,7 @@
       var fragment = document.createDocumentFragment();
       var added = 0;
       items.forEach(function (item) {
-        if (!item || !positiveInt(item.message_id)) return;
+        if (!item || !positiveId(item.message_id)) return;
         var key = entryKey(item);
         if (rendered[key]) return;
         var node = messageNode(item, decorate);
@@ -901,12 +954,12 @@
 
     function entryOrder(a, b) {
       return Number(a.dataset.createdAt) - Number(b.dataset.createdAt) ||
-        Number(a.dataset.messageId) - Number(b.dataset.messageId) ||
-        Number(a.dataset.editId) - Number(b.dataset.editId);
+        compareIds(a.dataset.messageId, b.dataset.messageId) ||
+        compareIds(a.dataset.editId, b.dataset.editId);
     }
 
     function nextCursor(data) {
-      if (!data || !positiveInt(data.next_before)) return null;
+      if (!data || !positiveId(data.next_before)) return null;
       var query = "?before=" + encodeURIComponent(String(data.next_before));
       if (Number.isInteger(data.next_before_at)) {
         query += "&before_at=" + data.next_before_at + "&before_edit=" + (data.next_before_edit || 0);
@@ -916,6 +969,7 @@
 
     function feedPath(chatId, before) {
       var path = "/message-feed/chats/" + encodeURIComponent(String(chatId)) + "/messages";
+      if (exact) return path + "?original_id=" + exact.id + "&original_at=" + exact.at + "&original_org=" + exact.org;
       if (bucket) {
         return path + "?bucket_start=" + bucket.start + "&bucket_end=" + bucket.end +
           "&limit=30" + (before ? "&" + before.slice(1) : "");
@@ -931,8 +985,12 @@
       return null;
     }
 
+    function tabTitle(chat) {
+      return (chat.title || String(chat.chat_id)) + " · " + api.platformLabel(chat.platform);
+    }
+
     function makeTab(chat) {
-      var title = chat.title || String(chat.chat_id);
+      var title = tabTitle(chat);
       var button = el("button", "tab", title);
       button.type = "button";
       button.setAttribute("role", "tab");
@@ -941,6 +999,9 @@
       button.title = title;
       button.addEventListener("click", function () {
         if (tabsByKey[chatKey(chat.chat_id)] !== button) return;
+        exact = null;
+        requested = null;
+        if (!bucket && originalTarget()) window.history.replaceState(null, "", window.location.pathname);
         selectChat(chat.chat_id);
       });
       return button;
@@ -966,7 +1027,7 @@
           button = makeTab(chat);
           tabsByKey[key] = button;
         }
-        var title = chat.title || String(chat.chat_id);
+        var title = tabTitle(chat);
         if (button.textContent !== title) {
           button.textContent = title;
           button.title = title;
@@ -1007,10 +1068,10 @@
       var chat = findChat(chatId);
       feedTitle.textContent = chat && chat.title ? chat.title : "Чат " + String(chatId);
       setRefreshed(null);
-      setStatus(before === chatId ? "" : "Загружаем сообщения…");
+      setStatus(before !== null && chatKey(before) === chatKey(chatId) ? "" : "Загружаем сообщения…");
       updateMore();
       var initial = loadHead();
-      if (!bucket) openStream(chatId, initial);
+      if (!bucket && !exact) openStream(chatId, initial);
       return initial;
     }
 
@@ -1029,11 +1090,17 @@
       stream = source;
       function current() { return stream === source && !controller.signal.aborted; }
       var refreshing = false;
+      var refreshPending = false;
       function refreshHead() {
-        if (!current() || refreshing || document.hidden) return;
+        if (!current()) return;
+        if (refreshing) { refreshPending = true; return; }
         refreshing = true;
         initial.then(function () { if (current()) return loadHead(); }).finally(function () {
           refreshing = false;
+          if (refreshPending) {
+            refreshPending = false;
+            refreshHead();
+          }
         });
       }
       // Subscribe before reading the head so writes between the two are not lost.
@@ -1043,7 +1110,7 @@
         if (!current()) return;
         var item;
         try { item = JSON.parse(event.data); } catch (_) { return; }
-        if (!item || chatKey(item.chat_id) !== chatKey(chatId) || !positiveInt(item.message_id)) return;
+        if (!item || chatKey(item.chat_id) !== chatKey(chatId) || !positiveId(item.message_id)) return;
         rememberPunishments([item]);
         prepend([item], actionDecorator(chatId));
         refreshPunishmentButtons();
@@ -1096,7 +1163,7 @@
           pruneExpired();
           if (!deeper) nextBefore = nextCursor(data);
           if (!renderedCount) {
-            clearFeed("Сообщений нет", bucket ? "Нет сохранённых проверенных сообщений за этот период."
+            clearFeed(exact ? "Оригинал недоступен" : "Сообщений нет", bucket ? "Нет сохранённых проверенных сообщений за этот период."
               : "Бот ещё не видел сообщений в этом чате.");
           }
           lastLoadedAt = Math.floor(Date.now() / 1000);
@@ -1123,7 +1190,7 @@
               "error"
             );
           } else {
-            clearFeed("Лента не загрузилась", detailOf(error) +
+            clearFeed(exact ? "Оригинал недоступен" : "Лента не загрузилась", detailOf(error) +
                (bucket ? ". Откройте окно ещё раз, чтобы повторить запрос." : ". Нажмите «Обновить»."));
             setStatus("Не удалось получить сообщения чата: " + detailOf(error) + ".", "error");
           }
@@ -1191,9 +1258,23 @@
             return {
               chat_id: chat.chat_id,
               title: typeof chat.title === "string" ? chat.title : "",
+              platform: chat.platform === "vk" ? "vk" : "telegram",
+              actions: chat.capabilities && Array.isArray(chat.capabilities.actions) ? chat.capabilities.actions : [],
             };
           });
           syncTabs();
+          refreshPunishmentButtons();
+          if (requested) {
+            var target = requested.org === String(orgId) && findChat(requested.chat);
+            if (!target || target.platform !== "vk") {
+              clearActiveChat();
+              clearFeed("Оригинал недоступен", "Проверьте выбранную организацию и доступ к беседе.");
+              return;
+            }
+            exact = requested;
+            if (activeChatId === null) return selectChat(target.chat_id);
+            return;
+          }
           if (!chats.length) {
             if (bucket) bucket.onTotal(0);
             clearActiveChat();
@@ -1236,7 +1317,7 @@
       loadChats().then(function () {
         if (controller.signal.aborted || feedEpoch !== token) return null;
         var initial = loadHead();
-        if (!stream && activeChatId !== null) openStream(activeChatId, initial);
+        if (!stream && !exact && activeChatId !== null) openStream(activeChatId, initial);
         return initial;
       }).then(function () {
         refreshButton.disabled = false;
@@ -1265,8 +1346,4 @@
 
   live.mountMessageFeed = mountFeed;
 
-  window.addEventListener("pageshow", function (event) {
-    // Возврат из bfcache: прежняя сессия/организация и прерванные запросы устарели.
-    if (event.persisted) window.location.reload();
-  });
 })();

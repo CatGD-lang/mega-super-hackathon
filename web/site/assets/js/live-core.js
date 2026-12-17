@@ -134,6 +134,10 @@
       main.appendChild(noOrgCard());
       return null;
     }
+    if (options.permission && !api.can(me, options.permission)) {
+      main.appendChild(forbiddenCard(me));
+      return null;
+    }
     main.appendChild(
       ui.pageHead({
         eyebrow: resolveText(options.eyebrow, org),
@@ -142,10 +146,6 @@
         actions: options.actions ? options.actions(org, me) : null,
       })
     );
-    if (options.permission && !api.can(me, options.permission)) {
-      main.appendChild(forbiddenCard(me));
-      return null;
-    }
     return main;
   }
 
@@ -160,7 +160,7 @@
       })
       .catch(function (error) {
         slot.remove();
-        main.appendChild(errorCard(error));
+        if (error.name !== "AbortError") main.appendChild(errorCard(error));
         return null;
       });
   }
@@ -367,15 +367,15 @@
   }
 
   function chatMap(chats) {
-    var map = {};
+    var map = Object.create(null);
     (chats || []).forEach(function (chat) {
-      map[Number(chat.chat_id)] = chat;
+      map[String(chat.chat_id)] = chat;
     });
     return map;
   }
 
   function chatName(map, chatId) {
-    var chat = map[Number(chatId)];
+    var chat = map[String(chatId)];
     return chat ? chat.title || String(chatId) : "Чат " + chatId;
   }
 

@@ -5,6 +5,7 @@
   var live = window.ShieldLive;
   if (!live) return;
 
+  var api = live.api;
   var el = live.el;
   var ui = live.ui;
   var fmt = live.fmt;
@@ -128,6 +129,7 @@
   }
 
   function chartCard(data, me) {
+    var gap = data.vk_ingress_gap === true;
     var daily = (data.daily || []).slice(-MAX_CHART_DAYS);
     var first = daily.findIndex(function (day) { return day.total > 0; });
     if (first < 0) daily = [];
@@ -141,7 +143,9 @@
     var body = el("div", "card-body");
 
     if (!max) {
-      body.appendChild(ui.empty("Сообщений за период нет", "График появится, когда бот начнёт проверять сообщения.", "activity"));
+      body.appendChild(ui.empty(gap ? "Нет сохранённых проверок за период" : "Сообщений за период нет",
+        gap ? "Полнота потока VK не подтверждена." : "График появится, когда бот начнёт проверять сообщения.",
+        "activity"));
     } else {
       var frame = el("div", "chart-frame");
       var tooltip = el("div", "chart-tooltip");
@@ -176,7 +180,7 @@
       daily.forEach(function (day) {
         var col = el("div", "chart-col");
         col.setAttribute("aria-label",
-          day.date + ": " + day.total + " сообщений · " + day.blocks +
+          day.date + ": " + day.total + (gap ? " сохранённых проверок · " : " сообщений · ") + day.blocks +
           " блокировок · " + day.reviews + " в карантине");
         var wrap = el("div", "chart-bar-wrap");
         if (day.total > 0) {
@@ -259,6 +263,10 @@
         : daily.length ? daily[0].date : "За последние 14 суток",
       body: body,
     });
+    if (gap) {
+      body.prepend(ui.notice("Поток VK получен не полностью. График показывает только сохранённые события; " +
+        "ноль не означает, что сообщений не было.", "warning"));
+    }
     card.classList.add("chart-card");
     return card;
   }
@@ -334,7 +342,7 @@
     var rows = chats.map(function (chat) {
       var status = ui.badge(chat.enabled ? "Активен" : "Выключен", chat.enabled ? "green" : "slate");
       return [
-        chat.title || String(chat.chat_id),
+        (chat.title || String(chat.chat_id)) + " · " + api.platformLabel(chat.platform),
         live.modeLabel(chat.mode),
         status,
         fmt.number(chat.events_total || 0),

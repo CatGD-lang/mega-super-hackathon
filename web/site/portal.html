@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="Кабинет «Щит-Контур»: вход по Telegram ID или email, организации, роли и коды подключения.">
+  <meta name="description" content="Кабинет «Щит-Контур»: Telegram, VK, организации, роли и коды подключения.">
   <title>Кабинет — Щит-Контур</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563c9'/%3E%3Cpath d='M16 5l9 3.4v5.9c0 5.4-3.6 9.4-9 11.7-5.4-2.3-9-6.3-9-11.7V8.4L16 5z' fill='white'/%3E%3Cpath d='m12 16 2.7 2.7L21 12' fill='none' stroke='%232563c9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="assets/css/app.css?v=sky-1">
@@ -106,11 +106,11 @@
 
       <form class="portal-form" id="login-form">
         <div>
-          <h2>Вход по Telegram ID или email</h2>
-          <p>Telegram ID присылает бот в личных сообщениях по команде <code>/start</code>. Email — тот, что вы указали при регистрации.</p>
+          <h2>Вход по ID или email</h2>
+          <p>Введите число для Telegram, <code>vk:123456789</code> для VK или email, который указали при регистрации.</p>
         </div>
-        <label>Telegram ID или email
-          <input id="login" name="login" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="123456789 или name@example.com" required>
+        <label>Telegram ID, VK ID с префиксом или email
+          <input id="login" name="login" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="123456789, vk:123456789 или email" required>
         </label>
         <label>Пароль
           <input id="login-password" type="password" autocomplete="current-password" placeholder="Введите пароль" required>
@@ -121,10 +121,16 @@
       <form class="portal-form" id="register-form" hidden>
         <div>
           <h2>Регистрация</h2>
-          <p>Идентичность — Telegram ID из личных сообщений бота. Укажите email и пароль: пароль не короче 8 символов, буква и цифра.</p>
+          <p>Укажите ID, email и пароль: не короче 8 символов, буква и цифра.</p>
         </div>
-        <label>Telegram ID
-          <input id="reg-id" type="number" min="1" step="1" inputmode="numeric" placeholder="123456789" required>
+        <label>Платформа
+          <select id="reg-platform">
+            <option value="telegram">Telegram</option>
+            <option value="vk">VK</option>
+          </select>
+        </label>
+        <label><span id="reg-id-label">Telegram ID</span>
+          <input id="reg-id" type="text" inputmode="numeric" autocomplete="off" placeholder="123456789" required>
         </label>
         <label>Email
           <input id="reg-email" name="email" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" placeholder="name@example.com" required>
@@ -132,7 +138,7 @@
         <label>Пароль
           <input id="reg-password" type="password" autocomplete="new-password" placeholder="Например, shield2026" required>
         </label>
-        <label>Код доступа
+        <label id="reg-code-choice">Код доступа
           <select id="reg-code-kind">
             <option value="none">Позже — сначала настрою организацию</option>
             <option value="connect">Код подключения — своя организация из бота</option>
@@ -143,6 +149,7 @@
           <input id="reg-code" type="text" autocomplete="one-time-code" placeholder="Например, 1A2B3C4D">
         </label>
         <button class="btn btn-primary" type="submit">Создать аккаунт</button>
+        <p id="reg-vk-hint" class="portal-hint" hidden>Для регистрации VK нужен адресный код подключения из личных сообщений бота. Код приглашения можно применить после входа.</p>
         <p class="portal-hint">Коды одноразовые: код подключения живёт 5 минут, код приглашения — 7 дней.</p>
       </form>
     </section>
@@ -153,7 +160,7 @@
         <div class="org-bar">
           <div>
             <h2>Организации</h2>
-            <p>Аккаунт: <span id="account-name">—</span> · ID <code id="account-id">—</code> · email: <code id="account-email">—</code></p>
+            <p>Аккаунт: <span id="account-avatar" class="avatar" aria-hidden="true"></span> <span id="account-name">—</span> · <span id="account-platform">—</span> ID <code id="account-id">—</code> · email: <code id="account-email">—</code></p>
             <p>Один владелец может держать до 10 организаций.</p>
           </div>
           <button class="btn btn-ghost btn-sm" type="button" id="logout">Выйти</button>
@@ -244,6 +251,6 @@
     «Щит-Контур» · Панель модерации
   </footer>
 
-  <script src="assets/js/portal.js?v=labels-1" defer></script>
+  <script src="assets/js/portal.js?v=vk-1" defer></script>
 </body>
 </html>

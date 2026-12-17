@@ -26,7 +26,7 @@
           el(
             "p",
             "cell-sub",
-            "Счётчики по таблицам здесь не показываем: в кабинете видны только данные вашей организации."
+            "Это проверка общей базы, а не подключения к Telegram или VK. В кабинете видны только данные вашей организации."
           )
         );
       })
@@ -84,7 +84,7 @@
           body.appendChild(
             ui.empty(
               "Ещё не привязано ни одного чата",
-              "Добавьте бота в чат или группу — чат привяжется к организации автоматически."
+              "Чат появляется здесь после привязки. Для VK автоматическая привязка требует подтверждения, кто добавил бота."
             )
           );
           return;
@@ -92,10 +92,11 @@
         body.classList.add("card-body-flush");
         body.appendChild(
           ui.table(
-            ["Чат", "ID", "Режим", "События", "Карантин"],
+            ["Чат", "Платформа", "ID", "Режим", "События", "Карантин"],
             items.map(function (chat) {
               return [
                 chat.title || "Без названия",
+                ui.badge(api.platformLabel(chat.platform), chat.platform === "vk" ? "blue" : "slate"),
                 String(chat.chat_id),
                 live.modeLabel(chat.mode),
                 fmt.number(chat.events_total || 0),
@@ -125,7 +126,7 @@
 
     var org = api.activeOrg(me);
     main.appendChild(healthCard());
-    main.appendChild(summaryCard());
+    if (api.can(me, "dashboard")) main.appendChild(summaryCard());
     main.appendChild(chatsCard(org));
     return null;
   };
