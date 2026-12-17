@@ -10,7 +10,7 @@ from pathlib import Path
 
 from app.db.incident_text_store import clip_text
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
-from app.db.vk_storage.moderation import _chat, _check_message
+from app.db.vk_storage.moderation import _chat, _check_message, protected_original
 from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.services.reports import EXCERPT_MAX, REPORT_COOLDOWN, REPORT_RULE_ID
 from app.vk.domain.commands import MessageArgs
@@ -58,6 +58,11 @@ class Reports(_SQLiteStore):
                 (chat.chat_id, target),
             ).fetchone() is not None:
                 ReplyQueue.complete_in_transaction(conn, now, claim, (_UNCONFIRMED,))
+                return None
+            if protected_original(conn, chat, expected_org, message.message_id, target):
+                ReplyQueue.complete_in_transaction(
+                    conn, now, claim, ("Для этого сообщения нельзя открыть повторную проверку.",),
+                )
                 return None
             stamp = int(now)
             prior = conn.execute(

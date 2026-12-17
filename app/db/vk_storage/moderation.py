@@ -43,6 +43,14 @@ def active_warning_count(conn, now, chat, org_id, target) -> int:
     ).fetchone()[0]
 
 
+def protected_original(conn, chat: ChatRef, org_id: int, cmid: int, author: int) -> bool:
+    return conn.execute(
+        """SELECT 1 FROM events WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
+           AND org_id = ? AND message_id = ? AND user_id = ? AND action = 'review_no_punish'""",
+        (chat.bot_id, chat.chat_id, org_id, cmid, author),
+    ).fetchone() is not None
+
+
 def reset_warnings(conn, now, chat, org_id, target, through_id) -> None:
     # Do not revoke a newer warning issued while the provider request was in flight.
     conn.execute(

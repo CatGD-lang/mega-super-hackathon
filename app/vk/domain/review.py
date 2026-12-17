@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import replace
 
 from app.commands import Access
@@ -16,6 +18,7 @@ from app.db.vk_storage.review import (
     ReviewSubject,
 )
 from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, UserRef
+from app.services.cooldown import Cooldown
 from app.services.strikes import StrikePolicy
 from app.vk.domain.buttons import ButtonRegistry, ButtonSelection, Choice, ReviewTarget
 from app.vk.domain.delivery import MenuReply, ReviewNotice
@@ -30,18 +33,24 @@ _WHITELIST = Choice("В белый список", "whitelist")
 _MUTE = Choice("Локальный мут", "mute")
 _NATIVE = (Choice("Удалить", "delete"), Choice("Исключить", "kick"))
 _BAN = Choice("Исключить и записать локальный бан", "ban")
+_HELP = (
+    "Если вам сейчас тяжело, можно обратиться к близкому человеку или в местную службу "
+    "психологической поддержки. Не обязательно справляться в одиночку."
+)
 
 
 class Reviews:
     def __init__(
         self, store: ScopedStore, directory: Directory, records: ReviewRecords,
         *, peers: frozenset[int], executor: SanctionExecutor | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._store = store
         self._directory = directory
         self._records = records
         self._peers = peers
         self._executor = executor
+        self._notices = Cooldown(30, clock=clock)
         self.buttons = ButtonRegistry(bot_id=store.bot_id, authorize_review=self.authorize)
 
     def _intent(
@@ -64,7 +73,7 @@ class Reviews:
 
     async def notice(
         self, event: IncomingMessage, source: ChatRef, event_id: int,
-        *, recover: bool = False,
+        *, recover: bool = False, automatic: bool = False,
     ) -> ReviewNotice | None:
         settings = await self._store.get_chat(source)
         if settings is None or settings.org_id is None or source.native_peer_id not in self._peers:
@@ -84,6 +93,8 @@ class Reviews:
 
         subject = await current_subject()
         if subject is None or recover and self.buttons.has_review(target):
+            return None
+        if automatic and not self._notices.allow((source, target.org_id, subject.author, "review")):
             return None
 
         async def open_review() -> bool:
@@ -116,6 +127,30 @@ class Reviews:
             f"Инцидент №{event_id}: требуется решение модератора." + menu.text_suffix,
             menu.bind, menu.keyboard_json, open_review,
         ), recovery=recover)
+
+    async def help_notice(
+        self, event: IncomingMessage, source: ChatRef, event_id: int,
+    ) -> ReviewNotice | None:
+        if (not is_human(event.native_author_id) or event.native_peer_id != source.native_peer_id
+                or event.bot_id != source.bot_id or source.native_peer_id not in self._peers):
+            return None
+        settings = await self._store.get_chat(source)
+        if settings is None or settings.org_id is None:
+            return None
+
+        async def allowed() -> bool:
+            return await self._records.allows_help(
+                source, settings.org_id, event_id, event.native_author_id,
+            )
+
+        if not await allowed() or not self._notices.allow((
+            source, settings.org_id, event.native_author_id, "help",
+        )):
+            return None
+        # No quote, author name, diagnosis, case data or moderation choices in the reply.
+        return ReviewNotice(source.native_peer_id, event_id, MenuReply(
+            _HELP, lambda _: True, authorize=allowed,
+        ))
 
     async def authorize(
         self, event: IncomingMessage | ButtonPress, selection: ButtonSelection,

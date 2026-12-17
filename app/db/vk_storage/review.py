@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
-from app.db.vk_storage.moderation import MUTE_APPLIED, _chat, write_mute
+from app.db.vk_storage.moderation import MUTE_APPLIED, _chat, protected_original, write_mute
 from app.db.vk_storage.operations import SQLiteOperations, operation_key
 from app.db.vk_storage.scoped import ChatRef
 from app.services.review import DEFAULT_REVIEW_TTL
@@ -56,13 +56,30 @@ class ReviewRecords(_SQLiteStore):
             or (src["log_channel_id"] or source.chat_id) != destination.chat_id
         ):
             return None
-        return conn.execute(
+        row = conn.execute(
             """SELECT events.*, ? AS ban_duration FROM events
                WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
                AND org_id = ? AND id = ? AND action = 'review' AND created_at > ?""",
             (src["ban_duration"], source.bot_id, source.chat_id, org_id, event_id,
              now - DEFAULT_REVIEW_TTL),
         ).fetchone()
+        if row is not None and row["message_id"] is not None and protected_original(
+            conn, source, org_id, row["message_id"], row["user_id"],
+        ):
+            return None
+        return row
+
+    async def allows_help(self, chat: ChatRef, org_id: int, event_id: int, author: int) -> bool:
+        def read(conn, now):
+            row = _chat(conn, chat)
+            return row is not None and row["org_id"] == org_id and conn.execute(
+                """SELECT 1 FROM events WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
+                   AND org_id = ? AND id = ? AND user_id = ? AND action = 'review_no_punish'
+                   AND created_at > ?""",
+                (chat.bot_id, chat.chat_id, org_id, event_id, author, now - REVIEW_REPLY_TTL),
+            ).fetchone() is not None
+
+        return await self._run(read, write=False)
 
     async def open_subject(
         self, source: ChatRef, destination: ChatRef, org_id: int, event_id: int,

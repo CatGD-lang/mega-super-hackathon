@@ -139,8 +139,13 @@ class Router:
                 )
                 if self._records is not None and result.event_id is None:
                     await self._records.observe(claim, chat, complete=True)
-                if self._reviews is not None and result.review_event_id is not None:
-                    return await self._reviews.notice(event, chat, result.review_event_id) or ()
+                if self._reviews is not None and result.event_id is not None:
+                    if result.plan is not None and result.plan.help_notice:
+                        return await self._reviews.help_notice(event, chat, result.event_id) or ()
+                    if result.review_event_id is not None:
+                        return await self._reviews.notice(
+                            event, chat, result.review_event_id, automatic=True,
+                        ) or ()
             return ()
 
         if (self._records is not None and chat.peer_kind == "conversation"

@@ -15,7 +15,7 @@ from typing import Literal
 import aiosqlite
 
 from app.db.contract.models import Chat
-from app.db.vk_storage.moderation import active_mute, reset_warnings
+from app.db.vk_storage.moderation import active_mute, protected_original, reset_warnings
 from app.db.vk_storage.operations import (
     Operation,
     OperationClaim,
@@ -690,6 +690,10 @@ def _durable_scope(conn: sqlite3.Connection, now: float, intent: SanctionIntent)
         return False
     if intent.mute and not active_mute(conn, now, chat, intent.org_id, intent.target.user_id):
         return False
+    if intent.message is not None and intent.purpose in {"auto_delete", "review_delete"}:
+        if protected_original(conn, chat, intent.org_id, intent.message.message_id,
+                              intent.target.user_id):
+            return False
     if intent.warning_id is not None and conn.execute(
         """SELECT 1 FROM warnings WHERE id = ? AND platform = 'vk' AND chat_id = ? AND org_id = ?
            AND user_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)""",
