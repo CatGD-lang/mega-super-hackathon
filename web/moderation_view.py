@@ -28,6 +28,25 @@ _ACTIONS = {
 }
 
 
+def js_safe_id(value: int | None) -> int | str | None:
+    return str(value) if type(value) is int and abs(value) > 2**53 - 1 else value
+
+
+def platform_view(item: dict[str, Any]) -> dict[str, Any]:
+    """Decorate SQLite rows without changing legacy Telegram field types."""
+    platform = item.get("platform", "telegram")
+    item["platform"] = platform
+    item["platform_label"] = "VK" if platform == "vk" else "Telegram"
+    if platform == "vk":
+        user_id = item.get("user_id")
+        if type(user_id) is int and user_id > 0:
+            item["profile_url"] = f"https://vk.com/id{user_id}"
+        for key, value in item.items():
+            if key == "id" or key.endswith("_id") or key == "added_by":
+                item[key] = js_safe_id(value)
+    return item
+
+
 def action_label(action: str | None) -> str | None:
     if not action:
         return None

@@ -20,11 +20,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import aiosqlite
 
 from app.db.cursor import decode_after, encode_after
 from app.db.database import DEFAULT_DB_PATH
+from app.services.feed_policy import RETENTION_SECONDS
+from web.moderation_view import js_safe_id, platform_view
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -112,25 +115,33 @@ def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(int(value), high))
 
 
-def _rows(rows: list[aiosqlite.Row]) -> list[dict[str, Any]]:
-    return [dict(row) for row in rows]
-
-
-async def _org_chat_ids(conn: aiosqlite.Connection, org_id: int | None) -> list[int]:
+def _chat_scope(org_id: int | None) -> tuple[str, tuple[int, ...]]:
+    # Unscoped/Site preview is the legacy Telegram view, never a global VK view.
     if org_id is None:
-        return []
-    async with conn.execute("SELECT chat_id FROM chats WHERE org_id = ?", (org_id,)) as cur:
-        return [int(row["chat_id"]) for row in await cur.fetchall()]
+        return "c.platform = 'telegram'", ()
+    if org_id <= 0:
+        return "0", ()
+    return "c.org_id = ? AND (c.platform = 'telegram' OR c.peer_kind = 'conversation')", (org_id,)
 
 
-def _org_filter(column: str, org_id: int | None, chat_ids: list[int]) -> tuple[str, list[Any]]:
-    """``AND column IN (...)`` для организации; пусто — фильтра нет, ``AND 0`` — нет чатов."""
+def _row_scope(
+    alias: str, org_id: int | None, *, snapshot: bool = True
+) -> tuple[str, tuple[int, ...]]:
     if org_id is None:
-        return "", []
-    if not chat_ids:
-        return " AND 0", []
-    placeholders = ", ".join("?" for _ in chat_ids)
-    return f" AND {column} IN ({placeholders})", list(chat_ids)
+        return f"{alias}.platform = 'telegram'", ()
+    scope, params = _chat_scope(org_id)
+    if snapshot:
+        scope += f" AND {_owned_snapshot(alias)}"
+    return scope, params
+
+
+def _owned_snapshot(alias: str) -> str:
+    return f"({alias}.platform = 'telegram' OR {alias}.org_id = c.org_id)"
+
+
+def _chat_join(alias: str) -> str:
+    # Keep orphaned Telegram rows in the legacy unscoped projection.
+    return f"LEFT JOIN chats c ON c.platform = {alias}.platform AND c.chat_id = {alias}.chat_id"
 
 
 async def get_health(conn: aiosqlite.Connection) -> dict[str, Any]:
@@ -141,7 +152,16 @@ async def get_health(conn: aiosqlite.Connection) -> dict[str, Any]:
         row = await cur.fetchone()
         await cur.close()
         tables[table] = int(row["n"]) if row else 0
-    return {"status": "ok", "generated_at": _now(), "tables": tables}
+    async with conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'vk_poll_cursor'"
+    ) as cur:
+        vk_schema = await cur.fetchone() is not None
+    return {
+        "status": "ok",
+        "generated_at": _now(),
+        "tables": tables,
+        "platforms": {"telegram": {"schema": True}, "vk": {"schema": vk_schema}},
+    }
 
 
 async def list_chats(
@@ -149,32 +169,38 @@ async def list_chats(
 ) -> list[dict[str, Any]]:
     """Все чаты с настройками и сводными счётчиками (здоровье/интеграции)."""
     timestamp = _now(now)
-    where = "WHERE c.org_id = ?" if org_id is not None else ""
+    scope, params = _chat_scope(org_id)
+    # VK counters only follow snapshots taken in the chat's current organization.
+    event_scope = f"e.platform = c.platform AND e.chat_id = c.chat_id AND {_owned_snapshot('e')}"
     cur = await conn.execute(
         f"""
         SELECT c.*,
-          (SELECT COUNT(*) FROM events e WHERE e.chat_id = c.chat_id) AS events_total,
-          (SELECT COUNT(*) FROM events e WHERE e.chat_id = c.chat_id
+          (SELECT COUNT(*) FROM events e WHERE {event_scope}) AS events_total,
+          (SELECT COUNT(*) FROM events e WHERE {event_scope}
              AND e.verdict = 'block') AS blocks_total,
-          (SELECT COUNT(*) FROM events e WHERE e.chat_id = c.chat_id
+          (SELECT COUNT(*) FROM events e WHERE {event_scope}
              AND e.verdict = 'review' AND e.action NOT LIKE 'manual:%') AS quarantine_open,
           (SELECT COUNT(*) FROM warnings w WHERE w.chat_id = c.chat_id
+             AND w.platform = c.platform AND {_owned_snapshot('w')}
              AND w.revoked_at IS NULL
              AND (w.expires_at IS NULL OR w.expires_at > ?)) AS warnings_active,
           (SELECT COUNT(*) FROM punishments p WHERE p.chat_id = c.chat_id
+             AND p.platform = c.platform AND {_owned_snapshot('p')}
              AND p.revoked_at IS NULL AND p.kind IN ('mute', 'ban')
              AND (p.until IS NULL OR p.until > ?)) AS punishments_active,
-          (SELECT COUNT(*) FROM staff s WHERE s.chat_id = c.chat_id) AS staff_count,
-          (SELECT COUNT(*) FROM seen_users u WHERE u.chat_id = c.chat_id) AS members_seen
+          (SELECT COUNT(*) FROM staff s WHERE s.platform = c.platform AND s.chat_id = c.chat_id)
+             AS staff_count,
+          (SELECT COUNT(*) FROM seen_users u WHERE u.platform = c.platform
+             AND u.chat_id = c.chat_id) AS members_seen
         FROM chats c
-        {where}
+        WHERE {scope}
         ORDER BY c.chat_id
         """,
-        (timestamp, timestamp, *((org_id,) if org_id is not None else ())),
+        (timestamp, timestamp, *params),
     )
     rows = await cur.fetchall()
     await cur.close()
-    chats = _rows(rows)
+    chats = [platform_view(dict(row)) for row in rows]
     for chat in chats:
         chat["enabled"] = bool(chat["enabled"])
     return chats
@@ -188,23 +214,40 @@ async def get_chat(
     org_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Один чат с фильтрами и правилами чата; при ``org_id`` — только из неё."""
-    if org_id is not None:
-        cur = await conn.execute(
-            "SELECT * FROM chats WHERE chat_id = ? AND org_id = ?", (chat_id, org_id)
-        )
-    else:
-        cur = await conn.execute("SELECT * FROM chats WHERE chat_id = ?", (chat_id,))
+    scope, params = _chat_scope(org_id)
+    cur = await conn.execute(
+        f"SELECT c.* FROM chats c WHERE c.chat_id = ? AND {scope}", (chat_id, *params)
+    )
     row = await cur.fetchone()
     await cur.close()
     if row is None:
         return None
-    chat = dict(row)
+    chat = platform_view(dict(row))
     chat["enabled"] = bool(chat["enabled"])
 
+    chat["filters"] = await _chat_filters(conn, chat_id, org_id)
+
     cur = await conn.execute(
-        "SELECT detector, enabled, weight, threshold, options_json "
-        "FROM chat_filters WHERE chat_id = ? ORDER BY detector",
-        (chat_id,),
+        f"SELECT r.text, r.updated_by, r.updated_at FROM chat_rules r {_chat_join('r')} "
+        f"WHERE r.chat_id = ? AND {scope}", (chat_id, *params)
+    )
+    rules_row = await cur.fetchone()
+    await cur.close()
+    rules = dict(rules_row) if rules_row else None
+    if rules and chat["platform"] == "vk":
+        rules["updated_by"] = js_safe_id(rules["updated_by"])
+    chat["rules"] = rules
+    return chat
+
+
+async def _chat_filters(
+    conn: aiosqlite.Connection, chat_id: int, org_id: int | None
+) -> list[dict[str, Any]]:
+    scope, params = _row_scope("f", org_id, snapshot=False)
+    cur = await conn.execute(
+        f"SELECT f.detector, f.enabled, f.weight, f.threshold, f.options_json "
+        f"FROM chat_filters f {_chat_join('f')} WHERE f.chat_id = ? AND {scope} "
+        "ORDER BY f.detector", (chat_id, *params)
     )
     filters = []
     for filter_row in await cur.fetchall():
@@ -213,15 +256,7 @@ async def get_chat(
         item["options"] = json.loads(item.pop("options_json") or "{}")
         filters.append(item)
     await cur.close()
-    chat["filters"] = filters
-
-    cur = await conn.execute(
-        "SELECT text, updated_by, updated_at FROM chat_rules WHERE chat_id = ?", (chat_id,)
-    )
-    rules_row = await cur.fetchone()
-    await cur.close()
-    chat["rules"] = dict(rules_row) if rules_row else None
-    return chat
+    return filters
 
 
 def _parse_findings(raw: str | None) -> list[dict[str, Any]]:
@@ -244,7 +279,15 @@ def _event_row(row: aiosqlite.Row, *, quarantine: bool = False) -> dict[str, Any
     if not quarantine or item.get("auto_delete_confirmed_at") is None:
         item.pop("auto_delete_confirmed_at", None)
     item["text"] = text
-    return item
+    return platform_view(item)
+
+
+_EVENT_DETAILS = """
+    LEFT JOIN incident_texts t ON t.platform = e.platform AND t.event_id = e.id
+      AND (e.platform = 'telegram' OR t.chat_id = e.chat_id)
+    LEFT JOIN seen_users u ON u.platform = e.platform
+      AND u.chat_id = e.chat_id AND u.user_id = e.user_id
+"""
 
 
 async def list_events(
@@ -264,11 +307,9 @@ async def list_events(
     ``next_cursor`` предыдущего ответа). Курсор важнее offset: он переживает
     вставки новых строк и не требует дорогого ``OFFSET`` на больших журналах.
     """
-    where: list[str] = []
-    params: list[Any] = []
-    if org_id is not None:
-        where.append("e.chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
-        params.append(org_id)
+    scope, scope_params = _row_scope("e", org_id)
+    where = [scope]
+    params: list[Any] = list(scope_params)
     if chat_id is not None:
         where.append("e.chat_id = ?")
         params.append(chat_id)
@@ -288,9 +329,10 @@ async def list_events(
         where.append("(e.created_at < ? OR (e.created_at = ? AND e.id < ?))")
         params.extend([keyset[0], keyset[0], keyset[1]])
         offset = 0
-    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    clause = f"WHERE {' AND '.join(where)}"
+    source = f"FROM events e {_chat_join('e')}"
 
-    cur = await conn.execute(f"SELECT COUNT(*) AS n FROM events e {clause}", params)
+    cur = await conn.execute(f"SELECT COUNT(*) AS n {source} {clause}", params)
     total_row = await cur.fetchone()
     await cur.close()
 
@@ -298,9 +340,8 @@ async def list_events(
     cur = await conn.execute(
         f"""
         SELECT e.*, t.text AS incident_text, u.full_name, u.username
-        FROM events e
-        LEFT JOIN incident_texts t ON t.event_id = e.id
-        LEFT JOIN seen_users u ON u.chat_id = e.chat_id AND u.user_id = e.user_id
+        {source}
+        {_EVENT_DETAILS}
         {clause}
         ORDER BY e.created_at DESC, e.id DESC
         LIMIT ? OFFSET ?
@@ -313,7 +354,7 @@ async def list_events(
     items = [_event_row(row) for row in rows[:limit]]
     next_cursor = None
     if has_more and items:
-        last = items[-1]
+        last = rows[limit - 1]
         next_cursor = encode_after([last["created_at"], last["id"]])
     return {
         "total": int(total_row["n"]) if total_row else 0,
@@ -329,19 +370,22 @@ async def list_quarantine(
     offset: int = 0,
     after: str | None = None,
     org_id: int | None = None,
+    can_moderate: bool = False,
+    now: int | None = None,
 ) -> dict[str, Any]:
     """Очередь ручной проверки: review-события, ещё не закрытые модератором.
 
     Поддерживает и legacy ``offset``, и keyset ``after``; при непустом
     курсоре offset игнорируется.
     """
-    org_clause, org_params = _org_filter("e.chat_id", org_id, await _org_chat_ids(conn, org_id))
-    base = f"e.verdict = 'review' AND e.action NOT LIKE 'manual:%'{org_clause}"
-    cur = await conn.execute(f"SELECT COUNT(*) AS n FROM events e WHERE {base}", org_params)
+    scope, scope_params = _row_scope("e", org_id)
+    base = f"e.verdict = 'review' AND e.action NOT LIKE 'manual:%' AND {scope}"
+    source = f"FROM events e {_chat_join('e')}"
+    cur = await conn.execute(f"SELECT COUNT(*) AS n {source} WHERE {base}", scope_params)
     open_row = await cur.fetchone()
     await cur.close()
     where = [base]
-    params: list[Any] = list(org_params)
+    params: list[Any] = list(scope_params)
     keyset = decode_after(after)
     if (
         keyset is not None
@@ -353,25 +397,46 @@ async def list_quarantine(
         params.extend([keyset[0], keyset[0], keyset[1]])
         offset = 0
     limit = _clamp(limit, 1, 500)
+    feed_time = "NULL"
+    feed_params: tuple[int, ...] = ()
+    if can_moderate and org_id is not None and org_id > 0:
+        feed_time = """(
+            SELECT f.created_at FROM message_feed f
+            JOIN message_feed_groups g ON g.platform = f.platform AND g.chat_id = f.chat_id
+            WHERE e.platform = 'vk' AND e.message_id > 0 AND e.auto_delete_confirmed_at IS NULL
+              AND c.enabled = 1 AND c.peer_kind = 'conversation'
+              AND f.org_id = e.org_id AND f.platform = e.platform AND f.chat_id = e.chat_id
+              AND f.message_id = e.message_id AND f.created_at > ?
+        )"""
+        feed_params = (_now(now) - RETENTION_SECONDS,)
     cur = await conn.execute(
         f"""
-        SELECT e.*, t.text AS incident_text, u.full_name, u.username
-        FROM events e
-        LEFT JOIN incident_texts t ON t.event_id = e.id
-        LEFT JOIN seen_users u ON u.chat_id = e.chat_id AND u.user_id = e.user_id
+        SELECT e.*, t.text AS incident_text, u.full_name, u.username, {feed_time} AS feed_created_at
+        {source}
+        {_EVENT_DETAILS}
         WHERE {" AND ".join(where)}
         ORDER BY e.created_at DESC, e.id DESC
         LIMIT ? OFFSET ?
         """,
-        (*params, limit + 1, max(0, int(offset))),
+        (*feed_params, *params, limit + 1, max(0, int(offset))),
     )
     rows = await cur.fetchall()
     await cur.close()
     has_more = len(rows) > limit
-    items = [_event_row(row, quarantine=True) for row in rows[:limit]]
+    items = []
+    for row in rows[:limit]:
+        item = _event_row(row, quarantine=True)
+        created_at = item.pop("feed_created_at")
+        if created_at is not None:
+            query = urlencode({
+                "org_id": item["org_id"], "chat_id": item["chat_id"],
+                "message_id": item["message_id"], "created_at": created_at,
+            })
+            item["feed_url"] = f"/messages.html?{query}"
+        items.append(item)
     next_cursor = None
     if has_more and items:
-        last = items[-1]
+        last = rows[limit - 1]
         next_cursor = encode_after([last["created_at"], last["id"]])
     return {
         "open": int(open_row["n"]) if open_row else 0,
@@ -404,16 +469,16 @@ async def dashboard_stats(
         return rows
 
     chats = await list_chats(conn, now=timestamp, org_id=org_id)
-    chat_ids = [int(chat["chat_id"]) for chat in chats]
-    org_clause, org_params = _org_filter("chat_id", org_id, chat_ids)
+    event_scope, event_params = _row_scope("e", org_id)
 
     # Категории считаются за 7 дней, а KPI и график — за выбранный период.
     # Окно скана должно покрывать оба диапазона (при days < 7 — семь дней),
     # иначе пришлось бы читать всю таблицу events.
     scan_start = min(start, week_start)
     event_rows = await one(
-        f"SELECT verdict, created_at, findings_json FROM events WHERE created_at >= ?{org_clause}",
-        (scan_start, *org_params),
+        f"SELECT e.verdict, e.created_at, e.findings_json FROM events e {_chat_join('e')} "
+        f"WHERE e.created_at >= ? AND e.created_at <= ? AND {event_scope}",
+        (scan_start, timestamp, *event_params),
     )
     verdicts: Counter[str] = Counter()
     daily_buckets: dict[int, dict[str, int]] = {}
@@ -472,37 +537,53 @@ async def dashboard_stats(
             }
         )
 
+    warning_scope, warning_params = _row_scope("w", org_id)
     warnings_active = int(
         (
             await one(
-                "SELECT COUNT(*) AS n FROM warnings WHERE revoked_at IS NULL "
-                f"AND (expires_at IS NULL OR expires_at > ?){org_clause}",
-                (timestamp, *org_params),
+                f"SELECT COUNT(*) AS n FROM warnings w {_chat_join('w')} "
+                "WHERE w.revoked_at IS NULL "
+                f"AND (w.expires_at IS NULL OR w.expires_at > ?) AND {warning_scope}",
+                (timestamp, *warning_params),
             )
         )[0]["n"]
     )
+    punishment_scope, punishment_params = _row_scope("p", org_id)
     punishments_active = int(
         (
             await one(
-                "SELECT COUNT(*) AS n FROM punishments WHERE revoked_at IS NULL "
-                f"AND kind IN ('mute', 'ban') AND (until IS NULL OR until > ?){org_clause}",
-                (timestamp, *org_params),
+                f"SELECT COUNT(*) AS n FROM punishments p {_chat_join('p')} "
+                "WHERE p.revoked_at IS NULL AND p.kind IN ('mute', 'ban') "
+                f"AND (p.until IS NULL OR p.until > ?) AND {punishment_scope}",
+                (timestamp, *punishment_params),
             )
         )[0]["n"]
     )
+    user_scope, user_params = _row_scope("u", org_id, snapshot=False)
     members_seen = int(
         (
             await one(
-                f"SELECT COUNT(*) AS n FROM seen_users WHERE 1=1{org_clause}",
-                tuple(org_params),
+                f"SELECT COUNT(*) AS n FROM seen_users u {_chat_join('u')} WHERE {user_scope}",
+                user_params,
             )
         )[0]["n"]
     )
+    vk_ingress_gap = False
+    if any(chat["platform"] == "vk" for chat in chats) and await one(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'vk_poll_cursor'"
+    ):
+        vk_ingress_gap = bool(await one(
+            "SELECT 1 FROM chats c JOIN vk_poll_cursor v ON v.group_id = c.bot_id "
+            "WHERE c.org_id = ? AND c.platform = 'vk' AND c.peer_kind = 'conversation' "
+            "AND v.gap_reason IS NOT NULL LIMIT 1",
+            (org_id,),
+        ))
 
     return {
         "generated_at": timestamp,
         "days": days,
         "org_id": org_id,
+        "vk_ingress_gap": vk_ingress_gap,
         "kpis": {
             "events_total": sum(verdicts.values()),
             "chats_total": len(chats),
@@ -526,6 +607,8 @@ async def dashboard_stats(
             {
                 "chat_id": chat["chat_id"],
                 "title": chat["title"],
+                "platform": chat["platform"],
+                "platform_label": chat["platform_label"],
                 "enabled": chat["enabled"],
                 "mode": chat["mode"],
                 "events_total": chat["events_total"],
@@ -543,31 +626,28 @@ async def list_rules(
     conn: aiosqlite.Connection, *, chat_id: int | None = None, org_id: int | None = None
 ) -> dict[str, Any]:
     """Правила: фильтры чата (если задан) + топ сработавших правил по событиям."""
-    if org_id is not None and chat_id is not None:
-        if chat_id not in await _org_chat_ids(conn, org_id):
-            chat_id = None  # чужой чат: показываем только общую статистику организации
     filters: list[dict[str, Any]] = []
     if chat_id is not None:
+        chat_scope, chat_params = _chat_scope(org_id)
         cur = await conn.execute(
-            "SELECT detector, enabled, weight, threshold, options_json "
-            "FROM chat_filters WHERE chat_id = ? ORDER BY detector",
-            (chat_id,),
+            f"SELECT 1 FROM chats c WHERE c.chat_id = ? AND {chat_scope}",
+            (chat_id, *chat_params),
         )
-        for row in await cur.fetchall():
-            item = dict(row)
-            item["enabled"] = bool(item["enabled"])
-            item["options"] = json.loads(item.pop("options_json") or "{}")
-            filters.append(item)
+        visible = await cur.fetchone() is not None
         await cur.close()
+        if visible:
+            filters = await _chat_filters(conn, chat_id, org_id)
+        else:
+            chat_id = None  # чужой чат: показываем только общую статистику организации
 
-    org_clause, org_params = _org_filter("e.chat_id", org_id, await _org_chat_ids(conn, org_id))
+    scope, params = _row_scope("e", org_id)
     cur = await conn.execute(
         f"""
-        SELECT rule_id, COUNT(*) AS hits FROM events e
-        WHERE rule_id IS NOT NULL{org_clause}
-        GROUP BY rule_id ORDER BY hits DESC, rule_id LIMIT 40
+        SELECT e.rule_id, COUNT(*) AS hits FROM events e {_chat_join('e')}
+        WHERE e.rule_id IS NOT NULL AND {scope}
+        GROUP BY e.rule_id ORDER BY hits DESC, e.rule_id LIMIT 40
         """,
-        tuple(org_params),
+        params,
     )
     top_rules = [
         {"rule_id": row["rule_id"], "hits": int(row["hits"])} for row in await cur.fetchall()
@@ -614,17 +694,16 @@ async def link_graph(
 
     Узлы и веса строятся по findings (rule_id + category), а не по числу сообщений.
     """
-    params: list[Any] = []
-    where: list[str] = []
-    if org_id is not None:
-        where.append("chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
-        params.append(org_id)
+    scope, scope_params = _row_scope("e", org_id)
+    params: list[Any] = list(scope_params)
+    where = [scope]
     if chat_id is not None:
-        where.append("chat_id = ?")
+        where.append("e.chat_id = ?")
         params.append(chat_id)
-    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    clause = f"WHERE {' AND '.join(where)}"
     cur = await conn.execute(
-        f"SELECT id, findings_json, verdict FROM events {clause} ORDER BY id DESC LIMIT ?",
+        f"SELECT e.findings_json FROM events e {_chat_join('e')} {clause} "
+        "ORDER BY e.id DESC LIMIT ?",
         (*params, _clamp(limit, 1, 500)),
     )
     rows = await cur.fetchall()
@@ -680,11 +759,9 @@ async def list_users(
     это полный ключ сортировки, поэтому страницы не перекрываются при
     одинаковых ``last_seen`` у разных людей.
     """
-    where_parts: list[str] = []
-    params: list[Any] = []
-    if org_id is not None:
-        where_parts.append("u.chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
-        params.append(org_id)
+    scope, scope_params = _row_scope("u", org_id, snapshot=False)
+    where_parts = [scope]
+    params: list[Any] = list(scope_params)
     if chat_id is not None:
         where_parts.append("u.chat_id = ?")
         params.append(chat_id)
@@ -695,25 +772,30 @@ async def list_users(
             "(u.chat_id = ? AND u.user_id < ?))))"
         )
         params.extend([keyset[0], keyset[0], keyset[1], keyset[1], keyset[2]])
-    where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    where = f"WHERE {' AND '.join(where_parts)}"
     timestamp = _now()
     limit = _clamp(limit, 1, 1000)
     cur = await conn.execute(
         f"""
-        SELECT u.chat_id, u.user_id, u.username, u.full_name,
+        SELECT u.platform, u.chat_id, u.user_id, u.username, u.full_name,
                u.first_seen, u.last_seen, u.joined_at,
                s.role AS staff_role,
-               r.status AS telegram_chat_status,
+               CASE WHEN u.platform = 'telegram' THEN r.status END AS telegram_chat_status,
                (SELECT COUNT(*) FROM warnings w WHERE w.chat_id = u.chat_id
-                  AND w.user_id = u.user_id AND w.revoked_at IS NULL
+                   AND w.platform = u.platform AND {_owned_snapshot('w')}
+                   AND w.user_id = u.user_id AND w.revoked_at IS NULL
                   AND (w.expires_at IS NULL OR w.expires_at > ?)) AS warnings_active,
                (SELECT COUNT(*) FROM punishments p WHERE p.chat_id = u.chat_id
-                  AND p.user_id = u.user_id AND p.revoked_at IS NULL
+                   AND p.platform = u.platform AND {_owned_snapshot('p')}
+                   AND p.user_id = u.user_id AND p.revoked_at IS NULL
                   AND p.kind IN ('mute', 'ban')
                   AND (p.until IS NULL OR p.until > ?)) AS punishments_active
         FROM seen_users u
-        LEFT JOIN staff s ON s.chat_id = u.chat_id AND s.user_id = u.user_id
-        LEFT JOIN chat_roles r ON r.chat_id = u.chat_id AND r.user_id = u.user_id
+        {_chat_join('u')}
+        LEFT JOIN staff s ON s.platform = u.platform
+          AND s.chat_id = u.chat_id AND s.user_id = u.user_id
+        LEFT JOIN chat_roles r ON r.platform = u.platform
+          AND r.chat_id = u.chat_id AND r.user_id = u.user_id
         {where}
         ORDER BY u.last_seen DESC, u.chat_id DESC, u.user_id DESC
         LIMIT ?
@@ -723,10 +805,10 @@ async def list_users(
     rows = await cur.fetchall()
     await cur.close()
     has_more = len(rows) > limit
-    items = _rows(rows[:limit])
+    items = [platform_view(dict(row)) for row in rows[:limit]]
     next_cursor = None
     if has_more and items:
-        last = items[-1]
+        last = rows[limit - 1]
         next_cursor = encode_after([last["last_seen"], last["chat_id"], last["user_id"]])
     return {"total": len(items), "items": items, "next_cursor": next_cursor}
 
@@ -740,11 +822,9 @@ async def list_punishments(
     org_id: int | None = None,
 ) -> dict[str, Any]:
     """Реестр наказаний (авто и ручных), сначала новые."""
-    where_parts: list[str] = []
-    params: list[Any] = []
-    if org_id is not None:
-        where_parts.append("p.chat_id IN (SELECT chat_id FROM chats WHERE org_id = ?)")
-        params.append(org_id)
+    scope, scope_params = _row_scope("p", org_id)
+    where_parts = [scope]
+    params: list[Any] = list(scope_params)
     if chat_id is not None:
         where_parts.append("p.chat_id = ?")
         params.append(chat_id)
@@ -757,19 +837,24 @@ async def list_punishments(
     ):
         where_parts.append("(p.created_at < ? OR (p.created_at = ? AND p.id < ?))")
         params.extend([keyset[0], keyset[0], keyset[1]])
-    where = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    where = f"WHERE {' AND '.join(where_parts)}"
     limit = _clamp(limit, 1, 500)
     cur = await conn.execute(
-        f"SELECT p.* FROM punishments p {where} ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
+        f"SELECT p.* FROM punishments p {_chat_join('p')} {where} "
+        "ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
         (*params, limit + 1),
     )
     rows = await cur.fetchall()
     await cur.close()
     has_more = len(rows) > limit
-    items = _rows(rows[:limit])
+    items = [platform_view(dict(row)) for row in rows[:limit]]
+    for item in items:
+        if item["platform"] == "vk":
+            # The reason can be a private free-text note from a command.
+            item["reason"] = None
     next_cursor = None
     if has_more and items:
-        last = items[-1]
+        last = rows[limit - 1]
         next_cursor = encode_after([last["created_at"], last["id"]])
     return {"total": len(items), "items": items, "next_cursor": next_cursor}
 

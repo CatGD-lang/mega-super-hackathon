@@ -376,6 +376,8 @@ def create_app(
             raise HTTPException(status_code=503, detail="база данных не найдена: data/bot.db")
         try:
             async with db_api.open_db(resolved) as conn:
+                # Authorization and projection must see the same membership and chat binding.
+                await conn.execute("BEGIN")
                 return await call(conn)
         except sqlite3.Error as exc:  # схема не мигрирована / битый файл
             raise HTTPException(status_code=503, detail="база данных недоступна") from exc
@@ -417,9 +419,9 @@ def create_app(
             raise HTTPException(status_code=403, detail="недостаточно прав")
         return int(org_id), perms
 
-    async def _read_scope(conn: Any, request: Request, permission: str) -> tuple[int, bool]:
+    async def _read_scope(conn: Any, request: Request, permission: str) -> int:
         org_id, _ = await _read_access(conn, request, permission)
-        return org_id, True
+        return org_id
 
     async def _me_payload(conn: Any, session: dict[str, Any]) -> dict[str, Any]:
         user_id, platform = session["telegram_id"], session["platform"]
@@ -762,8 +764,8 @@ def create_app(
     @app.get("/api/chats")
     async def chats(request: Request) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["chats"])
-            items = await db_api.list_chats(conn, org_id=org_id if scoped else None)
+            org_id = await _read_scope(conn, request, READ_PERMISSIONS["chats"])
+            items = await db_api.list_chats(conn, org_id=org_id)
             return {"total": len(items), "items": items}
 
         return await _fetch(call)
@@ -771,8 +773,8 @@ def create_app(
     @app.get("/api/chats/{chat_id}")
     async def chat_detail(chat_id: int, request: Request) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["chats"])
-            chat = await db_api.get_chat(conn, chat_id, org_id=org_id if scoped else None)
+            org_id = await _read_scope(conn, request, READ_PERMISSIONS["chats"])
+            chat = await db_api.get_chat(conn, chat_id, org_id=org_id)
             if chat is None:
                 raise HTTPException(status_code=404, detail="чат не найден")
             return chat
@@ -790,7 +792,7 @@ def create_app(
         after: str | None = None,
     ) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["events"])
+            org_id = await _read_scope(conn, request, READ_PERMISSIONS["events"])
             data = await db_api.list_events(
                 conn,
                 chat_id=chat_id,
@@ -799,7 +801,7 @@ def create_app(
                 limit=limit,
                 offset=offset,
                 after=after,
-                org_id=org_id if scoped else None,
+                org_id=org_id,
             )
             return events_view(data)
 
@@ -813,13 +815,14 @@ def create_app(
         after: str | None = None,
     ):
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, _ = await _read_scope(conn, request, READ_PERMISSIONS["quarantine"])
+            org_id, perms = await _read_access(conn, request, READ_PERMISSIONS["quarantine"])
             data = await db_api.list_quarantine(
                 conn,
                 limit=limit,
                 offset=offset,
                 after=after,
                 org_id=org_id,
+                can_moderate=portal.PERM_MODERATE in perms,
             )
             return events_view(data)
 
@@ -828,9 +831,9 @@ def create_app(
     @app.get("/api/dashboard")
     async def dashboard(request: Request, days: int = Query(default=14, ge=1, le=90)):
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["dashboard"])
-            data = await db_api.dashboard_stats(conn, days=days, org_id=org_id if scoped else None)
-            data["scoped"] = scoped
+            org_id = await _read_scope(conn, request, READ_PERMISSIONS["dashboard"])
+            data = await db_api.dashboard_stats(conn, days=days, org_id=org_id)
+            data["scoped"] = True
             return data
 
         return await _fetch(call)
@@ -838,8 +841,8 @@ def create_app(
     @app.get("/api/rules")
     async def rules(request: Request, chat_id: int | None = None) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["rules"])
-            data = await db_api.list_rules(conn, chat_id=chat_id, org_id=org_id if scoped else None)
+            org_id = await _read_scope(conn, request, READ_PERMISSIONS["rules"])
+            data = await db_api.list_rules(conn, chat_id=chat_id, org_id=org_id)
             return rules_view(data)
 
         return await _fetch(call)
@@ -851,12 +854,12 @@ def create_app(
         limit: int = Query(default=60, ge=1, le=500),
     ) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["graph"])
+            org_id = await _read_scope(conn, request, READ_PERMISSIONS["graph"])
             data = await db_api.link_graph(
                 conn,
                 chat_id=chat_id,
                 limit=limit,
-                org_id=org_id if scoped else None,
+                org_id=org_id,
             )
             return graph_view(data)
 
@@ -870,13 +873,13 @@ def create_app(
         after: str | None = None,
     ) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["users"])
+            org_id = await _read_scope(conn, request, READ_PERMISSIONS["users"])
             return await db_api.list_users(
                 conn,
                 chat_id=chat_id,
                 limit=limit,
                 after=after,
-                org_id=org_id if scoped else None,
+                org_id=org_id,
             )
 
         return await _fetch(call)
@@ -889,13 +892,13 @@ def create_app(
         after: str | None = None,
     ) -> dict[str, Any]:
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["punishments"])
+            org_id = await _read_scope(conn, request, READ_PERMISSIONS["punishments"])
             return await db_api.list_punishments(
                 conn,
                 chat_id=chat_id,
                 limit=limit,
                 after=after,
-                org_id=org_id if scoped else None,
+                org_id=org_id,
             )
 
         return await _fetch(call)

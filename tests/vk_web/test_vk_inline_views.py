@@ -1,0 +1,80 @@
+"""Integration of SQLite read models and inline portal authorization."""
+
+import time
+from contextlib import closing
+from sqlite3 import connect as inspector
+
+import httpx
+import pytest
+
+from app.db.database import connect, init_db
+from app.services import portal
+from web.app import create_app
+
+CHAT = -(2**52)
+
+
+@pytest.mark.asyncio
+async def test_quarantine_original_link_requires_separate_moderate_permission(tmp_path):
+    path = tmp_path / "bot.db"
+    db = await connect(path)
+    try:
+        await init_db(db)
+        org = (await portal.create_org(db, 1))["id"]
+        foreign = (await portal.create_org(db, 2))["id"]
+        moderator = await portal.create_session(db, 1, active_org_id=org)
+        outsider = await portal.create_session(db, 2, active_org_id=foreign)
+        await db.execute(
+            "INSERT INTO portal_members(org_id,platform,telegram_id,role_key,created_at) "
+            "VALUES (?,'vk',1,'admin',0)", (org,),
+        )
+        viewer = await portal.create_session(db, 1, active_org_id=org, platform="vk")
+        now = int(time.time())
+        await db.execute(
+            "INSERT INTO chats(platform,chat_id,org_id,bot_id,native_peer_id,peer_kind,"
+            "enabled,created_at,updated_at) VALUES ('vk',?,?,7,2000000001,'conversation',1,?,?)",
+            (CHAT, org, now, now),
+        )
+        await db.execute(
+            "INSERT INTO message_feed_groups(platform,chat_id) VALUES ('vk',?)", (CHAT,),
+        )
+        await db.execute(
+            "INSERT INTO message_feed(platform,chat_id,message_id,org_id,created_at) "
+            "VALUES ('vk',?,31,?,?)", (CHAT, org, now),
+        )
+        await db.execute(
+            "INSERT INTO events(platform,chat_id,org_id,bot_id,message_id,user_id,"
+            "verdict,action,created_at) VALUES ('vk',?,?,7,31,4,'review','review',?)",
+            (CHAT, org, now),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    transport = httpx.ASGITransport(app=create_app(path, serve_site=False))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as web:
+        for token, expected in ((moderator, 1), (viewer, 1), (outsider, 0)):
+            web.cookies.set("portal_sid", token)
+            res = await web.get("/api/quarantine")
+            assert res.status_code == 200
+            assert res.json()["open"] == expected
+            if not expected:
+                assert res.json()["items"] == []
+                continue
+            (item,) = res.json()["items"]
+            if token == moderator:
+                assert item["feed_url"] == (
+                    f"/messages.html?org_id={org}&chat_id={CHAT}&message_id=31&created_at={now}"
+                )
+            else:
+                assert "feed_url" not in item
+        web.cookies.set("portal_sid", moderator)
+        assert (await web.delete("/api/quarantine/1")).status_code == 404
+        with closing(inspector(path)) as check:
+            check.execute("UPDATE chats SET org_id=? WHERE platform='vk' AND chat_id=?",
+                          (foreign, CHAT))
+            check.commit()
+            assert check.execute("SELECT COUNT(*) FROM feed_actions").fetchone() == (0,)
+        for token in (moderator, outsider):
+            web.cookies.set("portal_sid", token)
+            assert (await web.get("/api/quarantine")).json()["items"] == []
