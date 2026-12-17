@@ -45,6 +45,7 @@ class ReviewNotice:
     peer_id: int
     event_id: int
     menu: MenuReply = field(repr=False)
+    recovery: bool = False
 
 
 @dataclass(frozen=True, slots=True)

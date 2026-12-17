@@ -249,7 +249,10 @@ class Router:
         if report_id is not None and self._reviews is not None:
             return await self._reviews.notice(event, chat, report_id) or ()
         if private_case_id is not None and settings.org_id is not None and result:
-            return CaseDelivery(chat, private_case_id, settings.org_id, result)
+            review = None if self._reviews is None else await self._reviews.notice(
+                event, chat, private_case_id, recover=True,
+            )
+            return CaseDelivery(chat, private_case_id, settings.org_id, result, review)
         if export is not None:
             return export
         return result or ()

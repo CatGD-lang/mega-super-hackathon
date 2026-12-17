@@ -68,6 +68,8 @@ class ButtonSelection:
     _event: IncomingMessage | ButtonPress = field(repr=False)
     _portal_taken: bool = field(default=False, init=False, repr=False, compare=False)
     _review_authority: object | None = field(default=None, init=False, repr=False, compare=False)
+    _review_taken: bool = field(default=False, init=False, repr=False, compare=False)
+    _review_menus: tuple[_Menu, ...] = field(default=(), init=False, repr=False, compare=False)
 
     def take_portal(self, event: Event) -> Choice | None:
         """Transfer a resolved portal choice once, only for the same normalized event."""
@@ -130,10 +132,27 @@ class ButtonRegistry:
 
     def take_review(self, event: Event, selection: ButtonSelection) -> bool:
         if (selection._event is not event
-                or selection._review_authority is not self._review_authority):
+                or selection._review_authority is not self._review_authority
+                or selection._review_taken):
             return False
-        object.__setattr__(selection, "_review_authority", None)
+        object.__setattr__(selection, "_review_taken", True)
         return True
+
+    def finish_review(self, selection: ButtonSelection, *, committed: bool) -> None:
+        """Restore a presented choice if the fenced writer did not commit its decision."""
+        review = selection.review
+        if (review is None or not selection._review_taken
+                or selection._review_authority is not self._review_authority):
+            return
+        object.__setattr__(selection, "_review_authority", None)
+        menus = selection._review_menus
+        object.__setattr__(selection, "_review_menus", ())
+        if not committed and self._resolved_reviews.pop(review, None) is not None:
+            now = self._clock()
+            for menu in menus:
+                if (menu.expires_at > now
+                        and len(self._menus) + len(self._resolved_reviews) < _MAX_MENUS):
+                    self._menus.setdefault((menu.actor_id, menu.peer_id, review), menu)
 
     def _prune(self) -> None:
         now = self._clock()
@@ -141,6 +160,12 @@ class ButtonRegistry:
         self._resolved_reviews = {
             target: end for target, end in self._resolved_reviews.items() if end > now
         }
+
+    def has_review(self, review: ReviewTarget) -> bool:
+        self._prune()
+        return review in self._resolved_reviews or any(
+            menu.review == review and menu.cmid is not None for menu in self._menus.values()
+        )
 
     def prepare(
         self, event: Event, choices: Sequence[Choice], *, review: ReviewTarget | None = None,
@@ -277,6 +302,8 @@ class ButtonRegistry:
             if self._menus.get(key) is not menu or menu.expires_at <= self._clock():
                 return None
             # Collapse all presentation copies of this review within the runner.
+            object.__setattr__(selected, "_review_menus",
+                               tuple(m for m in self._menus.values() if m.review == review))
             self._menus = {key: m for key, m in self._menus.items() if m.review != review}
             self._resolved_reviews[review] = self._clock() + DEFAULT_REVIEW_TTL
             object.__setattr__(selected, "_review_authority", self._review_authority)

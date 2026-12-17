@@ -175,3 +175,25 @@ async def test_review_rechecks_expiry_after_external_authorization():
         bot_id=10, native_peer_id=event.native_peer_id, native_author_id=42, cmid=2,
         payload_json=payload(menu), event_id="expired-during-authorization",
     )) is None
+
+
+async def test_fenced_review_failure_preserves_bound_menu_for_another_click():
+    async def authorize(_event, _selection):
+        return True
+
+    event = replace(dm(), native_peer_id=CHAT_BASE + 2)
+    target = ReviewTarget(ChatRef("vk", -(2**52), 10, CHAT_BASE + 1, "conversation"), 50, 67)
+    issuer = ButtonRegistry(bot_id=10, authorize_review=authorize)
+    menu = issuer.prepare(event, (Choice("Оставить", "keep"),), review=target)
+    assert menu.bind(2)
+    press = ButtonPress(bot_id=10, native_peer_id=event.native_peer_id, native_author_id=42,
+                        cmid=2, payload_json=payload(menu), event_id="first")
+    selection = await issuer.resolve(press)
+    assert issuer.take_review(press, selection)
+    assert not issuer.take_review(press, selection)
+    issuer.finish_review(selection, committed=False)
+    again = replace(press, event_id="second")
+    selection = await issuer.resolve(again)
+    assert issuer.take_review(again, selection)
+    issuer.finish_review(selection, committed=True)
+    assert await issuer.resolve(replace(again, event_id="third")) is None

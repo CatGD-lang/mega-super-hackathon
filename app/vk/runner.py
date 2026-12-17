@@ -321,17 +321,28 @@ class Workers:
         deadline = claim.received_at + REPLY_TTL
         if notice.peer_id not in self.policy.peers or deadline <= self.clock():
             return
-        key = operation_key("vk-review-notice", str(notice.event_id), "send", notice.peer_id)
+        source = str(notice.event_id)
+        if notice.recovery:
+            source = f"{source}:{claim.delivery_key}"
+        key = operation_key("vk-review-notice", source, "send", notice.peer_id)
         self._menus[key] = (deadline, notice.menu)
         params = dict(peer_ids=[notice.peer_id], message=notice.menu.text,
                       dont_parse_links=1, disable_mentions=1)
         if notice.menu.keyboard is not None:
             params["keyboard"] = notice.menu.keyboard
         try:
-            await self.operations.put(
-                self.group_id, key, peer_id=notice.peer_id, method="messages.send", params=params,
-                deadline=deadline, max_attempts=1,
-            )
+            def enqueue(conn: sqlite3.Connection, now: float) -> bool:
+                if now >= deadline or (notice.recovery
+                                       and not SQLiteInbox.owns_in_transaction(conn, now, claim)):
+                    return False
+                op = SQLiteOperations.put_in_transaction(
+                    conn, now, self.group_id, key, peer_id=notice.peer_id, method="messages.send",
+                    params=params, deadline=deadline, max_attempts=1,
+                )
+                return op.status is OperationStatus.QUEUED
+
+            if not await self.operations._run(enqueue):
+                self._menus.pop(key, None)
         except BaseException:
             self._menus.pop(key, None)
             raise
@@ -377,6 +388,9 @@ class Workers:
         })
 
     async def _deliver_case(self, claim: InboxClaim, response: CaseDelivery) -> None:
+        if response.review is not None:
+            # Reissue with fresh server handles, never restore unauthenticated callbacks.
+            await self._queue_review_notice(claim, response.review)
         if self.private_cases is None:
             await self.replies.complete(claim, response.public)
             return

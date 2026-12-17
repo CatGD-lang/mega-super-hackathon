@@ -14,7 +14,7 @@ from app.db.vk_storage.ingress import InboxClaim, _SQLiteStore
 from app.db.vk_storage.moderation import _chat, _check_message
 from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.vk.domain.commands import render_plain
-from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
+from app.vk.domain.delivery import REPLY_TTL, ReplyQueue, ReviewNotice
 from app.vk.domain.membership import Directory, is_human
 
 
@@ -24,6 +24,7 @@ class CaseDelivery:
     case_id: int
     org_id: int
     public: tuple[str, ...]
+    review: ReviewNotice | None = None
 
 
 class PrivateCases(_SQLiteStore):

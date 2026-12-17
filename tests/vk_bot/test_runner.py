@@ -1289,3 +1289,73 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
         _, confirmation = await send_one(workers, 901)
         assert confirmation["peer_id"] == dest_peer
         assert await workers.operations.claim(7, ttl_seconds=1) is None
+
+
+@pytest.mark.parametrize("recoverable", [True, False])
+async def test_case_reissues_only_open_review_after_runner_restart(tmp_path, recoverable):
+    async with runtime(tmp_path) as (path, workers):
+        directory = Directory(workers.client, workers.store, clock=workers.clock)
+        records = ModerationRecords(path, clock=workers.clock)
+
+        def install():
+            reviews = Reviews(workers.store, directory, ReviewRecords(path, clock=workers.clock),
+                              peers=workers.policy.peers)
+            workers.handler = Router(
+                workers.store, directory, Moderator(workers.store, directory=directory),
+                PortalStore(path, bot_id=7, clock=workers.clock), reviews.buttons,
+                records=records, reviews=reviews,
+            )
+            return reviews
+
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute("INSERT INTO portal_orgs VALUES (1, 17, 'org', 100, 'vk')")
+            await conn.execute("UPDATE chats SET org_id = 1 WHERE chat_id = ?", (source.chat_id,))
+            await conn.commit()
+        finally:
+            await conn.close()
+
+        provider_call = workers.client.call
+
+        async def call(method, params):
+            if method == "messages.getConversationMembers":
+                return {"count": 1, "items": [{"member_id": 17, "is_admin": True}]}
+            return await provider_call(method, params)
+
+        workers.client.call = call
+        original = message(capabilities=ClientCapabilities(True, True, ("callback",)))
+        event_id = await workers.store.add_event(
+            source, user=UserRef("vk", 15), verdict="review", action="review",
+            now=100 if recoverable else 100 - 86400,
+        )
+        old = install()
+        notice = await old.notice(original, source, event_id)
+        old_handle = None
+        if notice is not None:
+            assert notice.menu.bind(20)
+            old_handle = json.loads(notice.menu.keyboard)["buttons"][0][0]["action"]["payload"]
+        new = install()
+        if old_handle:
+            old_press = ButtonPress(bot_id=7, native_peer_id=PEER, native_author_id=17, cmid=20,
+                                    event_id="old-click", payload_json=old_handle)
+            assert await new.buttons.resolve(old_press) is None
+
+        request = replace(original, native_author_id=17, cmid=21, text=f"/case #{event_id}")
+        await workers.handle(await ingest(workers, request, "recover"))
+        if recoverable:
+            _, prompt = await send_one(workers, [{
+                "peer_id": PEER, "message_id": 900, "conversation_message_id": 22,
+            }])
+            action = json.loads(prompt["keyboard"])["buttons"][0][0]["action"]
+            assert action["payload"] != old_handle
+            press = ButtonPress(bot_id=7, native_peer_id=PEER, native_author_id=17, cmid=22,
+                                event_id="new-click", payload_json=action["payload"])
+            workers.client.answer = 1
+            await workers.handle(await ingest(workers, press, "settle"))
+        else:
+            _, card = await send_one(workers, 950)
+            assert "keyboard" not in card
+            assert await workers.operations.claim(7, ttl_seconds=1) is None
+        current = await workers.store.get_event(source, event_id)
+        assert current.action == ("manual:keep" if recoverable else "review")
