@@ -1,4 +1,4 @@
-"""Remove local VK modes without changing provider permissions or membership.
+"""Manage local VK modes without changing provider permissions directly.
 
 Route parsed COMMANDS to apply with the source org. Run expire_due once on
 startup (silent), and every 60s with notify equal to the current send policy.
@@ -20,13 +20,16 @@ from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _scope, _SQLiteSt
 from app.db.vk_storage.moderation import _chat, _check_message
 from app.db.vk_storage.operations import Operation, SQLiteOperations
 from app.db.vk_storage.scoped import ChatRef, UserRef
+from app.utils.duration import MAX_DURATION, MIN_DURATION
 from app.vk.domain.commands import UNAVAILABLE
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
+from app.vk.domain.effects import SanctionExecutor, active_mode, join_stream_intact
 from app.vk.domain.membership import Directory, is_human
 from app.vk.transport.errors import VkError
-from app.vk.transport.events import CHAT_BASE
+from app.vk.transport.events import CHAT_BASE, IncomingMessage
 
 _OFF = {"rooff": "ro", "kickalloff": "raid"}
+_ON = {"ro": "ro", "kickall": "raid"}
 COMMANDS = frozenset(_OFF) | {"ro", "kickall"}
 _LABEL = {"ro": "Локальный режим тишины", "raid": "Локальный режим защиты от рейда"}
 _NOTICE_PREFIX = "vk-mode-expiry:"
@@ -44,11 +47,13 @@ def _ended(kind: str, kicked: int, *, expired: bool) -> str:
 class LocalModes(_SQLiteStore):
     def __init__(
         self, path: str | Path, directory: Directory, *, bot_id: int,
-        peers: frozenset[int], clock: Callable[[], float] = time.time,
+        peers: frozenset[int], executor: SanctionExecutor | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         super().__init__(path, clock=clock, busy_timeout_ms=5000)
         _scope(bot_id)
         self._directory, self._bot_id, self._peers = directory, bot_id, frozenset(peers)
+        self._executor = executor
 
     def _allowed(self, chat: ChatRef) -> bool:
         return (chat.platform == "vk" and chat.bot_id == self._bot_id
@@ -62,10 +67,16 @@ class LocalModes(_SQLiteStore):
         """Consume a parsed command; commit any reply in the same transaction as the change."""
         actor_id = claim.event.native_author_id
         if (name not in COMMANDS or not self._allowed(chat) or not _check_message(claim, chat)
-                or not is_human(actor_id) or name in _OFF and args is not None):
+                or not is_human(actor_id) or name in _OFF and args is not None
+                or name in _ON and args is not None and (
+                    type(args) is not int or not MIN_DURATION <= args <= MAX_DURATION
+                )):
             return ()
         minimum = Access.MODERATOR if name in {"ro", "rooff"} else Access.ADMIN
         access = await self._directory.conversation_access(chat, UserRef("vk", actor_id))
+        ro_granted = (name == "ro" and expected_org is not None and self._executor is not None
+                      and self._executor.supports_mute(chat))
+        ready = access >= minimum and ro_granted and await self._notice_permission(chat)
 
         def write(conn: sqlite3.Connection, now: float) -> None:
             row = _chat(conn, chat)
@@ -79,9 +90,15 @@ class LocalModes(_SQLiteStore):
             ).fetchone() is not None
             if access < minimum or not staff_ok:
                 text = "Не удалось подтвердить права в исходной беседе VK."
-            elif name not in _OFF:
-                # Neither observation nor execution is wired. Do not write a working rule.
-                text = UNAVAILABLE
+            elif name in _ON:
+                if (not ready or not self._executor.supports_mute(chat)
+                        or not join_stream_intact(conn, self._bot_id)):
+                    text = UNAVAILABLE
+                else:
+                    self._activate(conn, now, chat, expected_org, _ON[name], actor_id, args)
+                    duration = f"на {args} с" if args is not None else "до /rooff"
+                    text = (f"{_LABEL['ro']} включён {duration}. Новые сообщения могут быть "
+                            "удалены после публикации; права беседы VK не изменены.")
             else:
                 kind = _OFF[name]
                 removed = conn.execute(
@@ -95,6 +112,41 @@ class LocalModes(_SQLiteStore):
 
         await self._run(write)
         return ()
+
+    @staticmethod
+    def _activate(conn, now, chat, org, kind, actor, duration) -> None:
+        since = int(now)
+        conn.execute(
+            '''INSERT INTO lockdowns(platform, chat_id, kind, "until", created_at, created_by)
+               VALUES ('vk', ?, ?, ?, ?, ?)
+               ON CONFLICT(platform, chat_id, kind) DO UPDATE SET "until"=excluded."until",
+                 created_at=excluded.created_at, created_by=excluded.created_by, kicked=0''',
+            (chat.chat_id, kind, since + duration if duration is not None else None, since, actor),
+        )
+        conn.execute(
+            """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id, verdict, score,
+                                  findings_json, action, rule_id, created_at)
+               VALUES ('vk', ?, ?, ?, ?, 'allow', 0, '[]', ?, 'manual', ?)""",
+            (chat.bot_id, chat.chat_id, org, actor, f"lockdown:{kind}_started", since),
+        )
+
+    async def read_only_activation(self, claim: InboxClaim, chat: ChatRef, org: int) -> int | None:
+        event = claim.event
+        if (not self._allowed(chat) or not _check_message(claim, chat)
+                or not isinstance(event, IncomingMessage) or not is_human(event.native_author_id)
+                or self._executor is None or not self._executor.supports_mute(chat)
+                or type(event.occurred_at) is not int or event.occurred_at > claim.received_at):
+            return None
+
+        def read(conn: sqlite3.Connection, now: float) -> int | None:
+            if now >= event.occurred_at + REPLY_TTL:
+                return None
+            mode = active_mode(conn, now, chat, org, "ro")
+            if mode is None or mode["created_at"] >= event.occurred_at:
+                return None
+            return mode["id"]
+
+        return await self._run(read, write=False)
 
     async def _notice_permission(self, chat: ChatRef) -> bool:
         if not self._allowed(chat):

@@ -23,7 +23,8 @@ from app.services.strikes import DEFAULT_WARN_TTL, Punishment, StrikeDecision, S
 from app.vk.domain.delivery import REPLY_TTL
 from app.vk.transport.events import CHAT_BASE, Event, IncomingMessage
 
-from .effects import EffectResult, EffectStatus, SanctionExecutor, SanctionIntent
+from .effects import EffectResult, EffectStatus, SanctionExecutor, SanctionIntent, active_mode
+from .local_modes import LocalModes
 from .membership import Directory, is_human, matches_event
 
 _DELIVERY_CACHE_LIMIT = 4096
@@ -120,6 +121,7 @@ class Moderator:
         dedup: DedupCache | None = None, warn_ttl: int = DEFAULT_WARN_TTL,
         clock: Callable[[], float] = time.time,
         records: ModerationRecords | None = None,
+        local_modes: LocalModes | None = None,
     ) -> None:
         if type(warn_ttl) is not int or warn_ttl <= 0:
             raise ValueError("Invalid VK warning TTL")
@@ -131,6 +133,7 @@ class Moderator:
         self._clock = clock
         self._warn_ttl = warn_ttl
         self._records = records
+        self._local_modes = local_modes
         self._recent: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._inflight: set[tuple[int, str]] = set()
 
@@ -192,7 +195,10 @@ class Moderator:
             and self._executor.supports_mute(chat) and is_human(event.native_author_id)
             and await self._records.has_emulated_mute(chat, settings.org_id, event.native_author_id)
         )
-        if settings.mode not in {"review", "auto"} and not mute:
+        ro = None
+        if self._local_modes is not None and claim is not None and settings.org_id is not None:
+            ro = await self._local_modes.read_only_activation(claim, chat, settings.org_id)
+        if settings.mode not in {"review", "auto"} and not mute and ro is None:
             return ModerationOutcome(skipped="mode_off")
         key = (chat.chat_id, delivery_key)
         if key in self._recent or key in self._inflight:
@@ -200,7 +206,7 @@ class Moderator:
         self._inflight.add(key)
         try:
             outcome = await self._handle_message(
-                event, chat, settings, delivery_key, first_observed, claim, mute=mute,
+                event, chat, settings, delivery_key, first_observed, claim, mute=mute, ro=ro,
             )
         finally:
             self._inflight.remove(key)
@@ -211,7 +217,7 @@ class Moderator:
 
     async def _handle_message(
         self, event: IncomingMessage, chat: ChatRef, settings: Chat, delivery_key: str,
-        first_observed: bool, claim: InboxClaim | None, *, mute: bool,
+        first_observed: bool, claim: InboxClaim | None, *, mute: bool, ro: int | None,
     ) -> ModerationOutcome:
         user = UserRef("vk", event.native_author_id)
         human = is_human(user.user_id)
@@ -249,20 +255,24 @@ class Moderator:
         )
         mute = (mute and verified and exemption is None and not verdict.no_punish
                 and not verdict.degraded and not plan.review)
-        if mute:
+        if (mute or plan.delete or not verified or exemption is not None or verdict.no_punish
+                or verdict.degraded or plan.review):
+            ro = None
+        if mute or ro is not None:
             plan = replace(plan, delete=True)
         if not plan.review and not plan.delete:
             return ModerationOutcome(plan, skipped=plan.skipped)
         if await self._store.get_chat(chat) != settings:
             return ModerationOutcome(skipped="settings_changed")
         return await self._record(
-            event, chat, settings, user, plan, delivery_key, now, claim, first_observed, mute=mute,
+            event, chat, settings, user, plan, delivery_key, now, claim, first_observed,
+            mute=mute, ro=ro,
         )
 
     async def _record(
         self, event: IncomingMessage, chat: ChatRef, settings: Chat, user: UserRef,
         plan: ModerationPlan, delivery_key: str, now: int, claim: InboxClaim | None,
-        first_observed: bool, *, mute: bool,
+        first_observed: bool, *, mute: bool, ro: int | None,
     ) -> ModerationOutcome:
         verdict = plan.verdict
         cmid = event.cmid
@@ -282,7 +292,7 @@ class Moderator:
             if (plan.delete and not plan.review and message is not None
                     and settings.org_id and self._executor is not None
                     and self._executor.supports_action(chat, deletes=True, automatic=True)):
-                intent = "mute_delete" if mute else "auto_delete"
+                intent = "mute_delete" if mute else "ro_delete" if ro is not None else "auto_delete"
 
             queued = None
 
@@ -291,17 +301,25 @@ class Moderator:
                 if intent is not None and stamp < claim.received_at + REPLY_TTL:
                     if mute and not active_mute(conn, stamp, chat, settings.org_id, user.user_id):
                         return
+                    deadline = claim.received_at + REPLY_TTL
+                    if ro is not None:
+                        mode = active_mode(conn, stamp, chat, settings.org_id, "ro")
+                        deadline = min(deadline, event.occurred_at + REPLY_TTL)
+                        if stamp >= deadline or mode is None or mode["id"] != ro:
+                            return
                     linked = SanctionIntent(
                         delivery_key, chat, settings.org_id, user, message=message,
-                        automatic_mode=settings.mode, audit=(event_id, intent),
+                        automatic_mode=settings.mode if ro is None else None,
+                        audit=(event_id, intent), mode_event_id=ro,
                     )
-                    linked.persist(conn, stamp, deadline=claim.received_at + REPLY_TTL)
+                    linked.persist(conn, stamp, deadline=deadline)
+                    policy = intent.removesuffix("_delete")
                     conn.execute(
                         "UPDATE events SET action = ? "
                         "WHERE platform = 'vk' AND bot_id = ? AND chat_id = ? "
                         "AND org_id = ? AND id = ?",
-                        ("mute:delete_pending" if mute else "auto:delete_pending",
-                         chat.bot_id, chat.chat_id, settings.org_id, event_id),
+                        (f"{policy}:delete_pending", chat.bot_id, chat.chat_id, settings.org_id,
+                         event_id),
                     )
                     queued = linked
 

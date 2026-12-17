@@ -48,6 +48,7 @@ _DIGEST = re.compile(r"[a-f0-9]{64}").fullmatch
 _LINKS = {
     "auto_delete": (_DELETE, "auto:delete"),
     "mute_delete": (_DELETE, "mute:delete"),
+    "ro_delete": (_DELETE, "ro:delete"),
     "manual_kick": (_KICK, "manual:kick"),
     "manual_ban": (_KICK, "manual:ban"),
     "review_delete": (_DELETE, "manual:delete"),
@@ -56,6 +57,7 @@ _LINKS = {
     "ban_rejoin": (_KICK, "ban:rejoin"),
 }
 _BAN_LINKS = frozenset({"manual_ban", "review_ban"})
+_AUTOMATIC_LINKS = {"auto_delete", "mute_delete", "ro_delete", "ban_rejoin"}
 
 
 class EffectStatus(StrEnum):
@@ -92,6 +94,7 @@ class SanctionIntent:
     audit: tuple[int, str] | None = None
     ban_until: int | None = None  # 0 denotes indefinite; None is not a ban.
     ban_id: int | None = None  # Exact active policy for a rejoin.
+    mode_event_id: int | None = None  # Exact activation, not just a current mode of the same kind.
     _source_digest: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -109,21 +112,24 @@ class SanctionIntent:
             or self.actor is None and (
                 not self.rejoin and (self.message is None or (
                     self.automatic_mode not in {"auto", "review"}
-                    and not (self.mute and self.automatic_mode == "off")
+                    and not (self.mute and self.automatic_mode == "off") and not self.read_only
                 ))
             )
             or self.actor is not None and self.automatic_mode is not None
             or self.audit is not None and (
                 type(self.audit[0]) is not int or not 0 < self.audit[0] < 2**63
                 or self.audit[1] not in _LINKS or _LINKS[self.audit[1]][0] != self.method
-                or (self.audit[1] in {"auto_delete", "mute_delete", "ban_rejoin"})
-                != (self.actor is None)
+                or (self.audit[1] in _AUTOMATIC_LINKS) != (self.actor is None)
             )
             or self.rejoin and self.automatic_mode is not None
             or self.rejoin != (self.ban_id is not None)
             or self.rejoin and (type(self.ban_id) is not int or not 0 < self.ban_id < 2**63)
             or self.is_ban != (self.ban_until is not None)
             or self.is_ban and (type(self.ban_until) is not int or not 0 <= self.ban_until < 2**63)
+            or self.read_only != (self.mode_event_id is not None)
+            or self.read_only and (self.automatic_mode is not None
+                                   or type(self.mode_event_id) is not int
+                                   or not 0 < self.mode_event_id < 2**63)
         ):
             raise ScopeError("Invalid VK sanction scope")
 
@@ -140,6 +146,10 @@ class SanctionIntent:
         return self.audit is not None and self.audit[1] in _BAN_LINKS
 
     @property
+    def read_only(self) -> bool:
+        return self.audit is not None and self.audit[1] == "ro_delete"
+
+    @property
     def rejoin(self) -> bool:
         return self.audit is not None and self.audit[1] == "ban_rejoin"
 
@@ -152,6 +162,7 @@ class SanctionIntent:
         cmid = self.message.message_id if self.message else 0
         link = f"{self.audit[0]}:{self.audit[1]}:" if self.audit is not None else ""
         mode = (f"b{self.ban_until}" if self.is_ban else f"r{self.ban_id}" if self.rejoin
+                else f"l{self.mode_event_id}" if self.read_only
                 else self.automatic_mode or "-")
         return (
             f"{_KEY_PREFIX}:{self.chat.bot_id}:{self.chat.native_peer_id}:{self.chat.chat_id}:"
@@ -178,10 +189,12 @@ class SanctionIntent:
                 fields[-1], chat, org, UserRef("vk", target),
                 UserRef("vk", actor) if actor else None,
                 MessageRef(chat, cmid) if cmid else None,
-                None if mode == "-" or mode.startswith(("b", "r")) and mode != "review" else mode,
+                None if mode == "-" or mode.startswith(("b", "r", "l")) and mode != "review"
+                else mode,
                 (int(fields[9]), fields[10]) if len(fields) == 12 else None,
                 int(mode[1:]) if mode.startswith("b") else None,
                 int(mode[1:]) if mode.startswith("r") and mode != "review" else None,
+                int(mode[1:]) if mode.startswith("l") else None,
             )
         except (TypeError, ValueError):
             return None
@@ -474,6 +487,25 @@ def active_ban(conn: sqlite3.Connection, now: float, chat: ChatRef, org_id: int,
     ).fetchone()
 
 
+def active_mode(
+    conn: sqlite3.Connection, now: float, chat: ChatRef, org_id: int, kind: str,
+) -> sqlite3.Row | None:
+    """Pair the existing lockdown row with the last activation in the scoped journal."""
+    if not join_stream_intact(conn, chat.bot_id):
+        return None
+    return conn.execute(
+        '''SELECT e.id, l.created_at, l."until"
+           FROM lockdowns l JOIN events e ON e.id = (
+               SELECT id FROM events WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
+               AND action = ? ORDER BY id DESC LIMIT 1
+           )
+           WHERE l.platform = 'vk' AND l.chat_id = ? AND l.kind = ?
+           AND e.org_id = ? AND e.user_id = l.created_by AND e.created_at = l.created_at
+           AND (l."until" IS NULL OR l."until" > ?)''',
+        (chat.bot_id, chat.chat_id, f"lockdown:{kind}_started", chat.chat_id, kind, org_id, now),
+    ).fetchone()
+
+
 def _durable_scope(
     conn: sqlite3.Connection, now: float, intent: SanctionIntent, *, after_dispatch: bool = False,
 ) -> bool:
@@ -492,6 +524,13 @@ def _durable_scope(
         return False
     if intent.mute and not active_mute(conn, now, chat, intent.org_id, intent.target.user_id):
         return False
+    if intent.read_only:
+        mode = active_mode(conn, now, chat, intent.org_id, "ro")
+        if mode is None or mode["id"] != intent.mode_event_id or conn.execute(
+            "SELECT 1 FROM whitelist WHERE platform = 'vk' AND chat_id = ? AND user_id = ?",
+            (chat.chat_id, intent.target.user_id),
+        ).fetchone() is not None:
+            return False
     if intent.is_ban or intent.rejoin:
         if not join_stream_intact(conn, chat.bot_id):
             return False

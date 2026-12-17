@@ -6,12 +6,14 @@ import sqlite3
 
 import pytest
 
+from app.db.vk_storage.moderation import ModerationRecords
 from app.db.vk_storage.operations import SQLiteOperations
 from app.db.vk_storage.scoped import ScopedStore
 from app.utils.settings import DEFAULT_NOTICE_TTL
 from app.vk import runner
 from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.commands import UNAVAILABLE
+from app.vk.domain.effects import EffectCapabilities, SanctionExecutor
 from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
@@ -20,6 +22,7 @@ from app.vk.domain.portal import PortalStore
 from app.vk.domain.router import Router
 from app.vk.transport.errors import VkError
 
+from .test_moderation import HELP, Analyzer
 from .test_runner import PEER, ingest, message, runtime
 
 
@@ -105,6 +108,107 @@ async def test_start_commands_are_closed_even_for_admin(tmp_path, name):
         assert sql(path, "SELECT * FROM lockdowns") == []
         assert pending(path)[0][2]["message"] == UNAVAILABLE
         assert [method for method, _ in workers.client.calls] == ["messages.getConversationMembers"]
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "deadline", "off", "new-mode", "rebind", "gap", "admin", "whitelist", "help", "old",
+])
+async def test_ro_fences_eligible_messages_to_the_same_window(tmp_path, monkeypatch, fault):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr("app.vk.domain.commands.monotonic", workers.clock)
+        chat = await workers.store.allocate_chat(PEER, "conversation")
+        sql(path, "INSERT INTO portal_orgs VALUES (9, 17, 'old', 100, 'vk'), "
+                  "(10, 17, 'new', 100, 'vk')")
+        sql(path, "UPDATE chats SET org_id=9, mode='off' WHERE chat_id=?", (chat.chat_id,))
+        sql(path, "INSERT INTO message_feed_groups(chat_id, platform) VALUES (?, 'vk')",
+            (chat.chat_id,))
+        stop = asyncio.Event()
+        removed = []
+
+        async def call(method, params):
+            assert params["peer_id"] == PEER
+            if method == "messages.getConversationMembers":
+                return {"count": 3, "items": [
+                    {"member_id": -7, "is_admin": True}, {"member_id": 15, "is_admin": True},
+                    {"member_id": 16, "is_admin": fault == "admin", "is_owner": False},
+                ]}
+            if method == "messages.getByConversationMessageId":
+                return {"count": 1, "items": [
+                    {"peer_id": PEER, "conversation_message_id": 6, "from_id": 16},
+                ]}
+            assert method == "messages.delete"
+            assert params == {"peer_id": PEER, "cmids": [6], "delete_for_all": 1}
+            removed.extend(params["cmids"])
+            return [{"conversation_message_id": 6, "response": 1}]
+
+        workers.client.call = call
+        directory = Directory(workers.client, workers.store, clock=workers.clock)
+
+        def executor():
+            workers.operations = SQLiteOperations(
+                path, clock=workers.clock, on_terminal=runner._update_operation_audit,
+            )
+            return SanctionExecutor(
+                workers.client, workers.store, workers.operations, directory=directory,
+                capabilities=lambda ref: EffectCapabilities(
+                    delete_for_all=ref == chat, full_message_stream=ref == chat,
+                ), clock=workers.clock,
+            )
+
+        workers.sanctions = executor()
+        local = LocalModes(path, directory, bot_id=7, peers=frozenset({PEER}),
+                           executor=workers.sanctions, clock=workers.clock)
+        records = ModerationRecords(path, clock=workers.clock)
+        analyzer = Analyzer(HELP) if fault == "help" else Analyzer()
+        moderator = Moderator(workers.store, analyzer, directory=directory, records=records,
+                              executor=workers.sanctions, local_modes=local, clock=workers.clock)
+        buttons = ButtonRegistry(bot_id=7)
+        workers.handler = Router(workers.store, directory, moderator, None, buttons,
+                                 records=records, local_modes=local)
+        duration = 60 if fault == "deadline" else None
+        start = await ingest(workers, message(text="/ro 1m" if duration else "/ro"), "ro-on")
+        await workers.handle(start)
+        assert sql(path, 'SELECT "until" FROM lockdowns') == [(160 if duration else None,)]
+        workers.clock.now = 101
+        claim = await ingest(workers, message(
+            cmid=6, native_author_id=16, occurred_at=100 if fault == "old" else 101,
+        ), "new-message")
+        await workers.handle(claim)
+        assert sql(path, "SELECT message_id FROM message_feed WHERE platform='vk' AND message_id=6")
+        operation = "SELECT status, attempts FROM vk_operations WHERE method='messages.delete'"
+        if fault in {"admin", "help", "old"}:
+            assert not sql(path, operation)
+            return
+        assert sql(path, operation) == [("queued", 0)]
+        if fault in {"off", "new-mode"}:
+            workers.clock.now = 103
+            cmd = await ingest(workers, message(cmid=7, occurred_at=103, text="/rooff"), "ro-off")
+            await workers.handle(cmd)
+            assert not sql(path, "SELECT 1 FROM lockdowns")
+            if fault == "new-mode":
+                workers.clock.now = 106
+                again = message(cmid=8, occurred_at=106, text="/ro")
+                cmd = await ingest(workers, again, "ro-again")
+                await workers.handle(cmd)
+                assert sql(path, "SELECT created_at FROM lockdowns") == [(106,)]
+        elif fault == "deadline":
+            workers.clock.now = 160
+        elif fault == "rebind":
+            sql(path, "UPDATE chats SET org_id=10 WHERE chat_id=?", (chat.chat_id,))
+        elif fault == "gap":
+            sql(path, "UPDATE vk_poll_cursor SET gap_reason='history_expired'")
+        elif fault == "whitelist":
+            sql(path, "INSERT INTO whitelist(platform, chat_id, user_id, created_at) "
+                      "VALUES ('vk', ?, 16, 101)", (chat.chat_id,))
+        workers.sanctions = executor()
+
+        async def end_on_idle(_stop, _delay):
+            stop.set()
+
+        monkeypatch.setattr(runner, "_pause", end_on_idle)
+        await asyncio.wait_for(workers.dispatch_sanctions(stop), timeout=2)
+        assert removed == ([6] if fault == "ok" else [])
+        assert sql(path, operation) == ([("succeeded", 1)] if fault == "ok" else [("failed", 0)])
 
 
 @pytest.mark.parametrize("fault", ["rights", "fence", "org", "insert", "peer"])

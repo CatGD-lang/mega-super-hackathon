@@ -812,13 +812,14 @@ async def run_vk(
                 sanctions = None
                 pending_deletes = None
                 directory = Directory(client, store)
-                local_modes = LocalModes(config.database_path, directory, bot_id=group_id,
-                                         peers=policy.peers)
+                # Readiness is not a grant. Production cannot acquire effect capabilities
+                # until per-peer pilot approvals exist.
                 if policy.commands:
-                    history = History(config.database_path)
-                    # Readiness is not a grant. Production cannot acquire effect capabilities
-                    # until per-peer pilot approvals exist.
                     sanctions = SanctionExecutor(client, store, operations, directory=directory)
+                local_modes = LocalModes(config.database_path, directory, bot_id=group_id,
+                                         peers=policy.peers, executor=sanctions)
+                if sanctions is not None:
+                    history = History(config.database_path)
                     rating = ChatRating(
                         config.database_path, bot_id=group_id, directory=directory,
                         join_stream=sanctions.supports_join_stream,
@@ -837,6 +838,7 @@ async def run_vk(
                     handler = Router(
                         store, directory, Moderator(
                             store, directory=directory, records=records, executor=sanctions,
+                            local_modes=local_modes,
                         ),
                         PortalStore(config.database_path, bot_id=group_id,
                                     site_url=os.getenv("SITE_URL") or DEFAULT_SITE_URL),
