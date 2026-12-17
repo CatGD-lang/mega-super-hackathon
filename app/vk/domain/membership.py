@@ -15,7 +15,14 @@ from app.commands import Access
 from app.db.vk_storage.scoped import ChatRef, ScopedStore, ScopeError, UserRef
 from app.vk.transport.client import JsonValue, VkParam
 from app.vk.transport.errors import VkAuthError, VkError, VkTransientError
-from app.vk.transport.events import CHAT_BASE, ButtonPress, Event, IncomingMessage, ServiceAction
+from app.vk.transport.events import (
+    CHAT_BASE,
+    ButtonPress,
+    Event,
+    IncomingMessage,
+    MemberChange,
+    ServiceAction,
+)
 
 _PAGE = 200
 _MAX_PAGES = 16
@@ -110,6 +117,36 @@ class Directory:
         if not matches_event(event, chat, self._store.bot_id) or chat.peer_kind != "conversation":
             return None
         return await self.conversation_state(chat)
+
+    async def verify_join(self, event: MemberChange, chat: ChatRef) -> bool:
+        """Corroborate a join hint without taking its actor to be a verified adder."""
+        if (
+            not matches_event(event, chat, self._store.bot_id) or chat.peer_kind != "conversation"
+            or event.action not in {"chat_invite_user", "chat_invite_user_by_link"}
+            or not is_human(event.member_id) or type(event.cmid) is not int or event.cmid <= 0
+            or type(event.occurred_at) is not int or event.occurred_at <= 0
+        ):
+            return False
+        try:
+            result = await self._client.call("messages.getByConversationMessageId", {
+                "peer_id": chat.native_peer_id, "conversation_message_ids": [event.cmid],
+            })
+        except VkAuthError:
+            raise
+        except VkError:
+            return False
+        if not isinstance(result, dict) or type(result.get("count")) is not int:
+            return False
+        items = result.get("items")
+        if (result["count"] != 1 or not isinstance(items, list) or len(items) != 1
+                or not isinstance(row := items[0], dict)):
+            return False
+        action = row.get("action")
+        return (all(type(row.get(key)) is int and row[key] == expected for key, expected in (
+            ("peer_id", chat.native_peer_id), ("conversation_message_id", event.cmid),
+            ("date", event.occurred_at),
+        )) and isinstance(action, dict) and action.get("type") == event.action
+            and type(action.get("member_id")) is int and action["member_id"] == event.member_id)
 
     async def conversation_state(self, chat: ChatRef) -> Conversation | None:
         if (
@@ -252,7 +289,7 @@ class Directory:
 
     async def guard_target(
         self, chat: ChatRef, target: UserRef, *, actor: UserRef | None = None,
-        kick: bool = False,
+        kick: bool = False, rejoin: bool = False,
     ) -> Guard:
         """Check bot, target and optional moderator in the same new snapshot.
 
@@ -281,8 +318,12 @@ class Directory:
             now = int(self._clock())
             if await self._store.immunity_until(chat, target, now=now) is not None:
                 return Guard.DENIED
-            if kick and await self._store.active_punishments(chat, target, kinds=("ban",), now=now):
-                return Guard.DENIED
+            if kick:
+                banned = bool(await self._store.active_punishments(
+                    chat, target, kinds=("ban",), now=now,
+                ))
+                if banned != rejoin:
+                    return Guard.DENIED
         except (VkTransientError, aiosqlite.Error):
             return Guard.RETRYABLE
         except (_InvalidMembership, ScopeError, VkError):

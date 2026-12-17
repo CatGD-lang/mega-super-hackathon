@@ -24,6 +24,7 @@ LOCAL_CHOICES = {
 NATIVE_CHOICES = {
     "delete": "Удаление поставлено в очередь. Результат ещё не подтверждён.",
     "kick": "Исключение поставлено в очередь. Результат ещё не подтверждён.",
+    "ban": "Исключение поставлено в очередь. Локальный бан ещё не подтверждён.",
 }
 REVIEW_CHOICES = LOCAL_CHOICES | NATIVE_CHOICES | {"mute": MUTE_APPLIED}
 REVIEW_REPLY_TTL = 90
@@ -33,6 +34,7 @@ REVIEW_REPLY_TTL = 90
 class ReviewSubject:
     author: int
     cmid: int | None
+    ban_duration: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,9 +57,11 @@ class ReviewRecords(_SQLiteStore):
         ):
             return None
         return conn.execute(
-            """SELECT * FROM events WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
+            """SELECT events.*, ? AS ban_duration FROM events
+               WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
                AND org_id = ? AND id = ? AND action = 'review' AND created_at > ?""",
-            (source.bot_id, source.chat_id, org_id, event_id, now - DEFAULT_REVIEW_TTL),
+            (src["ban_duration"], source.bot_id, source.chat_id, org_id, event_id,
+             now - DEFAULT_REVIEW_TTL),
         ).fetchone()
 
     async def open_subject(
@@ -65,7 +69,9 @@ class ReviewRecords(_SQLiteStore):
     ) -> ReviewSubject | None:
         def read(conn, now):
             row = self._open(conn, now, source, destination, org_id, event_id)
-            return None if row is None else ReviewSubject(row["user_id"], row["message_id"])
+            return None if row is None else ReviewSubject(
+                row["user_id"], row["message_id"], row["ban_duration"],
+            )
 
         return await self._run(read, write=False)
 
@@ -98,7 +104,8 @@ class ReviewRecords(_SQLiteStore):
                 return False
             if decision != "keep" and not 0 < target < CHAT_BASE:
                 return False
-            if effect is not None and effect.subject != ReviewSubject(target, row["message_id"]):
+            subject = ReviewSubject(target, row["message_id"], row["ban_duration"])
+            if effect is not None and effect.subject != subject:
                 return False
             if (decision in {"warn", "mute"} or effect is not None) and conn.execute(
                 """SELECT 1 FROM immunities WHERE platform = 'vk' AND chat_id = ?

@@ -59,6 +59,7 @@ class Operation:
     deadline: float
     attempts: int
     max_attempts: int
+    finished_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +104,7 @@ def _key(value: str) -> None:
 def _operation(row: sqlite3.Row) -> Operation:
     return Operation(row["group_id"], row["peer_id"], row["operation_key"], row["method"],
                      row["random_id"], OperationStatus(row["status"]), row["not_before"],
-                     row["deadline"], row["attempts"], row["max_attempts"])
+                     row["deadline"], row["attempts"], row["max_attempts"], row["finished_at"])
 
 
 def _encode_params(method: str, peer_id: int, params: Mapping[str, object]) -> str:

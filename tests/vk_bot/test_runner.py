@@ -5,6 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
+import aiosqlite
 import pytest
 
 from app.db.database import connect, init_db
@@ -1242,10 +1243,17 @@ async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_p
         assert (await workers.operations.get(7, "sanction")).status is OperationStatus.QUEUED
 
 
-@pytest.mark.parametrize("name,grant", [("kick", True), ("mute", True), ("mute", False)])
-async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name, grant):
+@pytest.mark.parametrize("name,grant,outcome", [
+    ("kick", True, "queued"), ("mute", True, "local"), ("mute", False, "denied"),
+    ("ban", False, "denied"), ("ban", True, "ok"), ("ban", True, "unknown"),
+    ("ban", True, "rebound"), ("ban", True, "rejoined"), ("ban", True, "revoked"),
+    ("ban", True, "join_mismatch"), ("ban", True, "rights_lost"),
+    ("ban", True, "default"),
+])
+async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name, grant, outcome):
     async with runtime(tmp_path) as (path, workers):
         chat = await workers.store.allocate_chat(PEER, "conversation")
+        await workers.store.update_chat(chat, ban_duration=180)
         conn = await connect(path)
         try:
             await conn.execute("INSERT INTO portal_orgs VALUES (1, 17, 'org', 100, 'vk')")
@@ -1254,28 +1262,36 @@ async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name
         finally:
             await conn.close()
         directory = Directory(workers.client, workers.store, clock=workers.clock)
+        workers.operations = SQLiteOperations(
+            path, clock=workers.clock, on_terminal=update_sanction_audit,
+        )
         executor = SanctionExecutor(
             workers.client, workers.store, workers.operations, directory=directory,
             clock=workers.clock, capabilities=lambda ref: EffectCapabilities(
                 delete_for_all=grant and ref == chat, kick=grant and ref == chat,
                 full_message_stream=grant and ref == chat,
+                verified_join_stream=grant and ref == chat,
             ),
         )
         workers.handler = Router(
             workers.store, directory, Moderator(workers.store, directory=directory),
             PortalStore(path, bot_id=7), ButtonRegistry(bot_id=7),
+            records=ModerationRecords(path, clock=workers.clock),
             manual_sanctions=ManualSanctions(path, directory, executor, clock=workers.clock),
         )
-        workers.client.answer = {"count": 3, "items": [
+        members = {"count": 3, "items": [
             {"member_id": 15, "is_admin": False, "is_owner": False, "can_kick": True},
             {"member_id": 17, "is_admin": True}, {"member_id": -7, "is_admin": True},
         ]}
-        text = f"/{name}" + (" 2m fixture" if name == "mute" else " fixture")
+        workers.client.answer = members
+        explicit = name in {"mute", "ban"} and outcome != "default"
+        text = f"/{name}" + (" 2m fixture" if explicit else " fixture")
         claim = await ingest(workers, message(native_author_id=17, cmid=6, text=text,
                                               reply=Quote(15, "original", PEER, 5)))
         await workers.handle(claim)
         await workers.handle(claim)
         _, response = await send_one(workers, 123)
+        workers.client.answer = members
         if not grant:
             assert response["message"] == commands.UNAVAILABLE
             assert not await workers.store.recent_events(chat)
@@ -1292,21 +1308,79 @@ async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name
                 )
                 assert event.action == "manual:mute"
             else:
-                assert event.action == "manual:kick_pending"
+                assert event.action == f"manual:{name}_pending"
                 assert "не подтверждён" in response["message"]
                 operation = await workers.operations.claim(7, ttl_seconds=1)
                 assert operation.operation.method == "messages.removeChatUser"
+                if name == "ban":
+                    subject = UserRef("vk", 15)
+                    assert not await workers.store.active_punishments(chat, subject, now=100)
+                    fallback = workers.client.call
+                    writes = []
+
+                    async def call(method, params):
+                        if method == "messages.getByConversationMessageId":
+                            assert params == {"peer_id": PEER, "conversation_message_ids": [8]}
+                            return {"count": 1, "items": [{
+                                "peer_id": PEER, "conversation_message_id": 8, "date": 104,
+                                "action": {"type": "chat_invite_user",
+                                           "member_id": 16 if outcome == "join_mismatch" else 15},
+                            }]}
+                        if method != "messages.removeChatUser":
+                            return await fallback(method, params)
+                        writes.append(params)
+                        if outcome == "rebound":
+                            async with aiosqlite.connect(path) as db:
+                                await db.execute("UPDATE chats SET org_id = NULL WHERE chat_id = ?",
+                                                 (chat.chat_id,))
+                                await db.commit()
+                        return None if outcome == "unknown" else 1
+
+                    workers.client.call = call
+                    if outcome == "rights_lost":
+                        workers.client.answer["items"][2]["is_admin"] = False
+                    await executor.dispatch_claim(operation)
+                    expected = {"unknown": "manual:ban_unknown", "rebound": "manual:ban_kick_only",
+                                "rights_lost": "manual:ban_failed"}
+                    async with aiosqlite.connect(path) as db:
+                        audit = await db.execute_fetchall("SELECT action FROM events WHERE id = ?",
+                                                          (event.id,))
+                    assert audit == [(expected.get(outcome, "manual:ban"),)]
+                    if outcome == "rebound":
+                        assert await workers.store.get_event(chat, event.id) is None
+                    bans = await workers.store.active_punishments(chat, subject, now=100)
+                    until = 220 if explicit else 280
+                    assert [ban.until for ban in bans] == ([] if outcome in expected else [until])
+                    if outcome in {"rejoined", "revoked", "join_mismatch"}:
+                        workers.clock.now = 104
+                        join = MemberChange(
+                            bot_id=7, native_peer_id=PEER, native_author_id=17, member_id=15,
+                            action="chat_invite_user", cmid=8, occurred_at=104,
+                        )
+                        await workers.handle(await ingest(workers, join, "verified-rejoin"))
+                        pending = await workers.operations.claim(7, ttl_seconds=2)
+                        assert (pending is None) == (outcome == "join_mismatch")
+                        if pending is not None and outcome == "revoked":
+                            async with aiosqlite.connect(path) as db:
+                                await db.execute("UPDATE punishments SET revoked_at=104")
+                                await db.commit()
+                        if pending is not None:
+                            await executor.dispatch_claim(pending)
+                    wire = {"chat_id": PEER - CHAT_BASE, "member_id": 15}
+                    kick_count = int(outcome != "rights_lost") + int(outcome == "rejoined")
+                    assert writes == [wire] * kick_count
         assert await workers.operations.claim(7, ttl_seconds=1) is None
 
 
 @pytest.mark.parametrize("action,separate_log", [
     ("keep", False), ("warn", True), ("whitelist", True),
-    ("delete", False), ("delete", True), ("kick", True), ("mute", True),
+    ("delete", False), ("delete", True), ("kick", True), ("mute", True), ("ban", True),
 ])
 async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, separate_log):
     dest_peer = PEER + separate_log
-    case = {"keep": 0, "warn": 1, "whitelist": 2, "delete": 3, "kick": 4, "mute": 4}[action]
-    native = action in {"delete", "kick"}
+    case = {"keep": 0, "warn": 1, "whitelist": 2, "delete": 3, "kick": 4, "mute": 4,
+            "ban": 6}[action]
+    native = action in {"delete", "kick", "ban"}
     policy = RuntimePolicy(frozenset({PEER, dest_peer}), True, True)
     async with runtime(tmp_path, policy=policy) as (path, workers):
         directory = Directory(workers.client, workers.store, clock=workers.clock)
@@ -1320,7 +1394,8 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
                 clock=workers.clock, capabilities=lambda ref: EffectCapabilities(
                     delete_for_all=(native or action == "mute") and ref.native_peer_id == PEER,
                     kick=native and ref.native_peer_id == PEER,
-                    full_message_stream=action == "mute" and ref.native_peer_id == PEER,
+                    full_message_stream=action in {"mute", "ban"} and ref.native_peer_id == PEER,
+                    verified_join_stream=action == "ban" and ref.native_peer_id == PEER,
                 ),
             )
 
@@ -1409,7 +1484,10 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
             assert await records.has_emulated_mute(source, 1, 15)
             assert "права VK не изменены" in confirmation["message"]
         if native:
-            assert "Результат ещё не подтверждён" in confirmation["message"]
+            assert "ещё не подтверждён" in confirmation["message"]
+            assert not await workers.store.active_punishments(
+                source, UserRef("vk", 15), kinds=("ban",), now=100,
+            )
             workers.sanctions = executor()
             await asyncio.wait_for(workers.dispatch_sanctions(sanction_stop), timeout=1)
             assert writes == ([
@@ -1418,6 +1496,9 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
                 ("messages.removeChatUser", {"chat_id": PEER - CHAT_BASE, "member_id": 15}),
             ])
             assert (await workers.store.get_event(source, incident.id)).action == f"manual:{action}"
+            assert bool(await workers.store.active_punishments(
+                source, UserRef("vk", 15), kinds=("ban",), now=100,
+            )) == (action == "ban")
         assert await workers.operations.claim(7, ttl_seconds=1) is None
 
 

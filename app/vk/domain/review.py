@@ -25,6 +25,7 @@ _WARN = Choice("Предупредить без удаления", "warn")
 _WHITELIST = Choice("В белый список", "whitelist")
 _MUTE = Choice("Локальный мут", "mute")
 _NATIVE = (Choice("Удалить", "delete"), Choice("Исключить", "kick"))
+_BAN = Choice("Исключить и записать локальный бан", "ban")
 
 
 class Reviews:
@@ -41,7 +42,7 @@ class Reviews:
 
     def _intent(
         self, review: ReviewTarget, subject: ReviewSubject, action: str,
-        actor: int,
+        actor: int, *, ban_until: int | None = None,
     ) -> SanctionIntent | None:
         if self._executor is None or not is_human(subject.author) or not is_human(actor):
             return None
@@ -53,7 +54,7 @@ class Reviews:
         intent = SanctionIntent(
             f"review:{review.event_id}", review.source, review.org_id,
             UserRef("vk", subject.author), actor=UserRef("vk", actor), message=original,
-            audit=(review.event_id, f"review_{action}"),
+            audit=(review.event_id, f"review_{action}"), ban_until=ban_until,
         )
         return intent if self._executor.supports(intent) else None
 
@@ -99,6 +100,8 @@ class Reviews:
                 ) and (choice.action != "delete" or subject.cmid is not None))
                 if self._executor.supports_mute(source):
                     choices += (_MUTE,)
+                if self._executor.supports_ban(source):
+                    choices += (_BAN,)
         try:
             menu = self.buttons.prepare(
                 display, choices, review=target, shared_review=True, allow_callback=same_peer,
@@ -136,7 +139,10 @@ class Reviews:
         actor = UserRef("vk", event.native_author_id)
         if subject is None or subject.author == actor.user_id:
             return False
-        if (action in NATIVE_CHOICES
+        if action == "ban" and (self._executor is None
+                                 or not self._executor.supports_ban(review.source)):
+            return False
+        if (action in NATIVE_CHOICES and action != "ban"
                 and self._intent(review, subject, action, actor.user_id) is None):
             return False
         if action == "mute" and (self._executor is None
@@ -144,7 +150,8 @@ class Reviews:
             return False
         if action in {"warn", "mute"} or action in NATIVE_CHOICES:
             return await self._directory.guard_target(
-                review.source, UserRef("vk", subject.author), actor=actor, kick=action == "kick",
+                review.source, UserRef("vk", subject.author), actor=actor,
+                kick=action in {"kick", "ban"},
             ) is Guard.ALLOWED
         return await self._directory.conversation_access(review.source, actor) >= Access.MODERATOR
 
@@ -168,11 +175,21 @@ class Reviews:
                                      or not self._executor.supports_mute(review.source)):
                 return False
             if action in NATIVE_CHOICES:
-                intent = self._intent(review, subject, action, event.native_author_id)
-                if intent is None:
+                if action == "ban" and (self._executor is None
+                                         or not self._executor.supports_ban(review.source)):
+                    return False
+                if action != "ban" and self._intent(
+                    review, subject, action, event.native_author_id,
+                ) is None:
                     return False
 
                 def persist(conn, now, deadline):
+                    until = ((int(now) + subject.ban_duration if subject.ban_duration else 0)
+                             if action == "ban" else None)
+                    intent = self._intent(review, subject, action, event.native_author_id,
+                                          ban_until=until)
+                    if intent is None:
+                        raise ValueError("VK review capability changed before writing intent")
                     intent.persist(conn, now, deadline=deadline)
 
                 effect = ReviewEffect(subject, persist)

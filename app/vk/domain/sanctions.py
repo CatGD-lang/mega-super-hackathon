@@ -13,11 +13,13 @@ from app.db.vk_storage.moderation import MUTE_APPLIED, _chat, _check_message, wr
 from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.vk.domain.commands import UNAVAILABLE, SanctionArgs
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
-from app.vk.domain.effects import SanctionExecutor, SanctionIntent
-from app.vk.domain.membership import Directory, Guard, is_human
+from app.vk.domain.effects import SanctionExecutor, SanctionIntent, active_ban, join_stream_intact
+from app.vk.domain.membership import Directory, Guard, is_human, matches_event
+from app.vk.transport.events import MemberChange
 
-COMMANDS = frozenset({"mute", "kick"})
+COMMANDS = frozenset({"mute", "kick", "ban"})
 _QUEUED = "Исключение поставлено в очередь. Результат ещё не подтверждён."
+_BAN_QUEUED = "Исключение поставлено в очередь. Локальный бан ещё не подтверждён."
 _DENIED = "Не удалось подтвердить права или допустимость цели в исходной беседе VK."
 
 
@@ -38,11 +40,15 @@ class ManualSanctions(_SQLiteStore):
                 or not isinstance(args.target, UserRef) or args.target.platform != "vk"
                 or not is_human(args.target.user_id)):
             return ()
-        mute = name == "mute"
-        if expected_org is None or not (
-            self._executor.supports_mute(chat) if mute
-            else self._executor.supports_action(chat, deletes=False)
-        ):
+        mute, ban = name == "mute", name == "ban"
+        def supported() -> bool:
+            if mute:
+                return self._executor.supports_mute(chat)
+            if ban:
+                return self._executor.supports_ban(chat)
+            return self._executor.supports_action(chat, deletes=False)
+
+        if expected_org is None or not supported():
             return (UNAVAILABLE,)
         actor = UserRef("vk", claim.event.native_author_id)
         guard = await self._directory.guard_target(chat, args.target, actor=actor, kick=not mute)
@@ -59,10 +65,12 @@ class ManualSanctions(_SQLiteStore):
                     or not SQLiteInbox.owns_in_transaction(conn, now, claim)):
                 return
             uid = args.target.user_id
-            if not guard_local(conn, now, chat, access, actor.user_id, uid):
+            if not supported() or ban and not join_stream_intact(conn, chat.bot_id):
+                reply = UNAVAILABLE
+            elif not guard_local(conn, now, chat, access, actor.user_id, uid):
                 reply = _DENIED
             else:
-                tag = "manual:mute" if mute else "manual:kick_pending"
+                tag = "manual:mute" if mute else f"manual:{name}_pending"
                 event_id = conn.execute(
                     """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id, verdict,
                                           score, findings_json, action, rule_id, created_at)
@@ -75,15 +83,65 @@ class ManualSanctions(_SQLiteStore):
                                event_id=event_id, duration=duration)
                     reply = MUTE_APPLIED
                 else:
+                    duration = row["ban_duration"] if args.duration is None else args.duration
+                    until = (int(now) + duration if duration else 0) if ban else None
                     intent = SanctionIntent(claim.delivery_key, chat, expected_org, args.target,
-                                            actor=actor, audit=(event_id, "manual_kick"))
+                                             actor=actor, audit=(event_id, f"manual_{name}"),
+                                             ban_until=until)
                     intent.persist(conn, now, deadline=deadline)
-                    reply = _QUEUED
+                    reply = _BAN_QUEUED if ban else _QUEUED
             if not ReplyQueue.complete_in_transaction(conn, now, claim, (reply,)):
                 raise RuntimeError("VK manual sanction lost its inbox fence")
 
         await self._run(write)
         return ()
+
+    async def rejoin(self, claim: InboxClaim, chat: ChatRef, event: MemberChange) -> bool:
+        if (event is not claim.event or not matches_event(event, chat, claim.group_id)
+                or claim.peer_id != chat.native_peer_id
+                or not self._executor.supports_ban(chat) or not is_human(event.member_id)
+                or type(event.occurred_at) is not int
+                or not claim.received_at - REPLY_TTL < event.occurred_at <= claim.received_at):
+            return False
+        target = UserRef("vk", event.member_id)
+
+        def candidate(conn: sqlite3.Connection, now: float):
+            row = _chat(conn, chat)
+            if (row is None or row["org_id"] is None or now >= event.occurred_at + REPLY_TTL
+                    or not self._executor.supports_ban(chat)
+                    or not join_stream_intact(conn, chat.bot_id)
+                    or not SQLiteInbox.owns_in_transaction(conn, now, claim)):
+                return None
+            ban = active_ban(conn, now, chat, row["org_id"], target.user_id)
+            if ban is None or not ban["created_at"] < event.occurred_at:
+                return None
+            return row["org_id"], ban["id"]
+
+        scope = await self._run(candidate, write=False)
+        if (scope is None or not await self._directory.verify_join(event, chat)
+                or await self._directory.guard_target(chat, target, kick=True, rejoin=True)
+                is not Guard.ALLOWED):
+            return False
+
+        def write(conn: sqlite3.Connection, now: float) -> bool:
+            if candidate(conn, now) != scope or not SQLiteInbox.finish_in_transaction(
+                conn, now, claim,
+            ):
+                return False
+            org_id, ban_id = scope
+            event_id = conn.execute(
+                """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id, message_id,
+                                      verdict, score, findings_json, action, rule_id, created_at)
+                   VALUES ('vk', ?, ?, ?, ?, ?, 'allow', 0, '[]', 'ban:rejoin_pending',
+                           'manual', ?) RETURNING id""",
+                (chat.bot_id, chat.chat_id, org_id, target.user_id, event.cmid, event.occurred_at),
+            ).fetchone()[0]
+            intent = SanctionIntent(claim.delivery_key, chat, org_id, target,
+                                    audit=(event_id, "ban_rejoin"), ban_id=ban_id)
+            intent.persist(conn, now, deadline=event.occurred_at + REPLY_TTL)
+            return True
+
+        return await self._run(write)
 
 
 def guard_local(conn, now, chat, access, actor, target) -> bool:
