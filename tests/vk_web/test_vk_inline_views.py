@@ -16,6 +16,51 @@ CHAT = -(2**52)
 VK_FEED_ACTIONS = {"mute", "ban", "kick", "pin", "delete", "unmute", "unban"}
 
 
+def test_inline_declares_only_existing_w01_to_w32_routes():
+    app = create_app(backend="sqlite", serve_site=False)
+    actual = {
+        (method.upper(), path)
+        for path, methods in app.openapi()["paths"].items()
+        for method in methods
+    }
+    # W33–W34 deliberately stay out of OpenAPI; W35–W37 are the separate TG app.
+    expected = {
+        ("GET", "/api/health"),
+        ("POST", "/api/auth/register"),
+        ("POST", "/api/auth/login"),
+        ("POST", "/api/auth/logout"),
+        ("GET", "/api/auth/me"),
+        ("GET", "/api/auth/avatar"),
+        ("POST", "/api/auth/redeem"),
+        ("GET", "/api/orgs"),
+        ("POST", "/api/orgs"),
+        ("PATCH", "/api/orgs/{org_id}"),
+        ("POST", "/api/orgs/{org_id}/select"),
+        ("GET", "/api/orgs/{org_id}/members"),
+        ("GET", "/api/orgs/{org_id}/roles"),
+        ("POST", "/api/orgs/{org_id}/roles"),
+        ("POST", "/api/orgs/{org_id}/invite-codes"),
+        ("GET", "/api/orgs/{org_id}/chats"),
+        ("GET", "/api/chats"),
+        ("GET", "/api/chats/{chat_id}"),
+        ("GET", "/api/events"),
+        ("GET", "/api/quarantine"),
+        ("GET", "/api/dashboard"),
+        ("GET", "/api/rules"),
+        ("GET", "/api/graph"),
+        ("GET", "/api/users"),
+        ("GET", "/api/punishments"),
+        ("POST", "/api/internal/messages/events"),
+        ("GET", "/api/messages/stream"),
+        ("GET", "/api/message-feed/chats"),
+        ("GET", "/api/message-feed/chats/{chat_id}/messages"),
+        ("GET", "/api/message-feed/chats/{chat_id}/messages/{message_id}/media"),
+        ("POST", "/api/message-feed/chats/{chat_id}/messages/{message_id}/actions"),
+        ("GET", "/api/message-feed/actions/{action_id}"),
+    }
+    assert actual == expected
+
+
 @asynccontextmanager
 async def initialized(path):
     db = await connect(path)
