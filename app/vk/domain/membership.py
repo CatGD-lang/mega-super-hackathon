@@ -302,8 +302,8 @@ class Directory:
                 return Access.ALL
         return await self.conversation_access(chat, UserRef("vk", event.native_author_id))
 
-    async def guard_message_delete(self, chat: ChatRef, actor: UserRef) -> Guard:
-        """Explicit message cleanup checks the moderator and bot, not punishment eligibility."""
+    async def guard_message_admin(self, chat: ChatRef, actor: UserRef) -> Guard:
+        """Pin and explicit cleanup require a moderator and bot admin, not a sanction target."""
         if actor.platform != "vk" or not is_human(actor.user_id):
             return Guard.DENIED
         try:

@@ -39,7 +39,8 @@ from .membership import Directory, Guard, MethodClient, is_human
 
 _DELETE = "messages.delete"
 _KICK = "messages.removeChatUser"
-SANCTION_METHODS = (_DELETE, _KICK)
+_PIN = "messages.pin"
+SANCTION_METHODS = (_DELETE, _KICK, _PIN)
 _BACKOFF = {6: 2, 9: 16, 29: 61, 984: 16}
 _DENIED = frozenset({5, 7, 14, 15, 27, 917, 924, 925, 936, 945, 946, 983, 1017})
 _NOT_FOUND = frozenset({927, 935})
@@ -54,6 +55,7 @@ _LINKS = {
     "manual_ban": (_KICK, "manual:ban"),
     "manual_dm": (_DELETE, "manual:dm"),
     "manual_dm_command": (_DELETE, "manual:dm_command"),
+    "manual_pin": (_PIN, "manual:pin"),
     "review_delete": (_DELETE, "manual:delete"),
     "review_kick": (_KICK, "manual:kick"),
     "review_ban": (_KICK, "manual:ban"),
@@ -64,6 +66,7 @@ _BAN_LINKS = frozenset({"manual_ban", "review_ban"})
 _AUTOMATIC_LINKS = {"auto_delete", "mute_delete", "ro_delete", "ban_rejoin", "raid_join"}
 DM_RESULT_PREFIX = "vk-dm-result-v1:"
 _DM_LINKS = frozenset({"manual_dm", "manual_dm_command"})
+_MESSAGE_ADMIN_LINKS = _DM_LINKS | {"manual_pin"}
 _DM_RESULT_GRACE = 15
 
 
@@ -87,6 +90,7 @@ class EffectCapabilities:
     verified_join_stream: bool = False
     raid_kick: bool = False
     pin: bool = False
+    pin_org_id: int | None = None
     feed_actions: frozenset[str] = frozenset()
     feed_org_id: int | None = None
 
@@ -148,11 +152,14 @@ class SanctionIntent:
                 or not 0 < self.command_cmid < 2**63 or self.command_cmid == self.message.message_id
             )
             or self.purpose == "manual_dm_command" and self.actor != self.target
+            or self.purpose == "manual_pin" and self.message is None
         ):
             raise ScopeError("Invalid VK sanction scope")
 
     @property
     def method(self) -> str:
+        if self.purpose == "manual_pin":
+            return _PIN
         return _DELETE if self.message is not None else _KICK
 
     @property
@@ -232,6 +239,8 @@ class SanctionIntent:
     @property
     def params(self) -> dict:
         peer = self.chat.native_peer_id
+        if self.purpose == "manual_pin":
+            return {"peer_id": peer, "cmid": self.message.message_id}
         if self.message is not None:
             return {"peer_id": peer, "cmids": [self.message.message_id], "delete_for_all": 1}
         return {"chat_id": peer - CHAT_BASE, "member_id": self.target.user_id}
@@ -389,6 +398,8 @@ class SanctionExecutor:
         )
 
     def supports(self, intent: SanctionIntent) -> bool:
+        if intent.purpose == "manual_pin":
+            return self.supports_pin(intent.chat, intent.org_id)
         if intent.is_ban or intent.rejoin:
             return self.supports_ban(intent.chat)
         if intent.raid:
@@ -404,6 +415,13 @@ class SanctionExecutor:
 
     def supports_mute(self, chat: ChatRef) -> bool:
         return self.supports_action(chat, deletes=True, automatic=True)
+
+    def supports_pin(self, chat: ChatRef, org_id: int) -> bool:
+        if (self._capabilities is None or chat.platform != "vk" or chat.peer_kind != "conversation"
+                or chat.bot_id != self._store.bot_id):
+            return False
+        caps = self._capabilities(chat)
+        return caps.pin is True and caps.pin_org_id == org_id
 
     def supports_ban(self, chat: ChatRef) -> bool:
         return (self.supports_action(chat, deletes=False, automatic=True)
@@ -493,8 +511,8 @@ class SanctionExecutor:
                 return EffectStatus.DENIED
             if not verifies_message(payload, intent.message, intent.target):
                 return EffectStatus.DENIED
-        if intent.purpose in _DM_LINKS:
-            guard = await self._directory.guard_message_delete(intent.chat, intent.actor)
+        if intent.purpose in _MESSAGE_ADMIN_LINKS:
+            guard = await self._directory.guard_message_admin(intent.chat, intent.actor)
         else:
             guard = await self._directory.guard_target(
                 intent.chat, intent.target, actor=intent.actor, kick=intent.message is None,
@@ -536,7 +554,8 @@ class SanctionExecutor:
 
         def verify_scope(conn: sqlite3.Connection, now: float) -> bool:
             nonlocal authorized
-            authorized = _durable_scope(conn, now, intent)
+            authorized = (self.supports(intent) and (stopping is None or not stopping())
+                          and _durable_scope(conn, now, intent))
             return authorized
 
         request = await self._operations.begin_dispatch(claim, authorize=verify_scope)
@@ -552,7 +571,11 @@ class SanctionExecutor:
         if decision is None:
             try:
                 response = await self._client.call(op.method, wire)
-                decision = mutation_status(response, intent.message)
+                if intent.purpose == "manual_pin":
+                    confirmed = verifies_pin(response, intent.message, intent.target)
+                    decision = EffectStatus.APPLIED if confirmed else EffectStatus.UNKNOWN
+                else:
+                    decision = mutation_status(response, intent.message)
             except VkError as error:
                 retry_code = mutation_error_code(error, intent.message)
                 decision = mutation_error_status(error, retry_code)
@@ -631,7 +654,7 @@ def _durable_scope(
     ).fetchone()
     if row is None or intent.automatic_mode is not None and row["mode"] != intent.automatic_mode:
         return False
-    if intent.purpose not in _DM_LINKS and conn.execute(
+    if intent.purpose not in _MESSAGE_ADMIN_LINKS and conn.execute(
         """SELECT 1 FROM immunities WHERE platform = 'vk' AND chat_id = ? AND user_id = ?
            AND "until" > ?""", (chat.chat_id, intent.target.user_id, int(now)),
     ).fetchone() is not None:
@@ -719,7 +742,7 @@ def mutation_error_code(error: VkError, message: MessageRef | None = None) -> in
         return error.code
     if isinstance(error, VkBatchError) and message is not None and len(error.items) == 1:
         item = error.items[0]
-        if item.target_id == intent.message.message_id and item.outcome == "rejected":
+        if item.target_id == message.message_id and item.outcome == "rejected":
             return item.code
     return None
 

@@ -17,7 +17,7 @@ from app.vk.domain.effects import SanctionExecutor, SanctionIntent, active_ban, 
 from app.vk.domain.membership import Directory, Guard, is_human, matches_event
 from app.vk.transport.events import IncomingMessage, MemberChange
 
-COMMANDS = frozenset({"mute", "kick", "ban", "dm"})
+COMMANDS = frozenset({"mute", "kick", "ban", "dm", "pin", "npin", "unpin", "unpinall"})
 _QUEUED = "Исключение поставлено в очередь. Результат ещё не подтверждён."
 _BAN_QUEUED = "Исключение поставлено в очередь. Локальный бан ещё не подтверждён."
 _DENIED = "Не удалось подтвердить права или допустимость цели в исходной беседе VK."
@@ -37,6 +37,10 @@ class ManualSanctions(_SQLiteStore):
     ) -> tuple[str, ...]:
         if name == "dm" and isinstance(args, MessageArgs):
             return await self._delete(claim, chat, args, expected_org)
+        if name in {"pin", "npin"} and isinstance(args, MessageArgs):
+            return await self._pin(claim, chat, args, expected_org)
+        if name in {"unpin", "unpinall"}:
+            return ("Снятие закрепа недоступно: VK не гарантирует снятие только нужного закрепа.",)
         if (name not in COMMANDS or not isinstance(args, SanctionArgs)
                 or not _check_message(claim, chat) or not is_human(claim.event.native_author_id)
                 or not isinstance(args.target, UserRef) or args.target.platform != "vk"
@@ -98,9 +102,8 @@ class ManualSanctions(_SQLiteStore):
         await self._run(write)
         return ()
 
-    async def _delete(
-        self, claim: InboxClaim, chat: ChatRef, args: MessageArgs, org: int | None,
-    ) -> tuple[str, ...]:
+    @staticmethod
+    def _reply_author(claim: InboxClaim, chat: ChatRef, args: MessageArgs) -> UserRef | None:
         event = claim.event
         if (not isinstance(event, IncomingMessage) or not _check_message(claim, chat)
                 or not is_human(event.native_author_id) or args.target is None
@@ -108,11 +111,20 @@ class ManualSanctions(_SQLiteStore):
                 or event.reply.native_peer_id != chat.native_peer_id
                 or event.reply.cmid != args.target.message_id or event.cmid == event.reply.cmid
                 or not is_human(event.reply.native_author_id)):
+            return None
+        return UserRef("vk", event.reply.native_author_id)
+
+    async def _delete(
+        self, claim: InboxClaim, chat: ChatRef, args: MessageArgs, org: int | None,
+    ) -> tuple[str, ...]:
+        event = claim.event
+        target = self._reply_author(claim, chat, args)
+        if target is None:
             return (_DENIED,)
         if org is None or not self._executor.supports_action(chat, deletes=True):
             return (UNAVAILABLE,)
         actor = UserRef("vk", event.native_author_id)
-        if await self._directory.guard_message_delete(chat, actor) is not Guard.ALLOWED:
+        if await self._directory.guard_message_admin(chat, actor) is not Guard.ALLOWED:
             return (_DENIED,)
 
         def write(conn: sqlite3.Connection, now: float) -> None:
@@ -122,7 +134,6 @@ class ManualSanctions(_SQLiteStore):
                     or not self._executor.supports_action(chat, deletes=True)
                     or not SQLiteInbox.finish_in_transaction(conn, now, claim)):
                 return
-            target = UserRef("vk", event.reply.native_author_id)
             event_id = conn.execute(
                 """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id, message_id,
                                       verdict, score, findings_json, action, rule_id, created_at)
@@ -133,6 +144,43 @@ class ManualSanctions(_SQLiteStore):
             SanctionIntent(
                 claim.delivery_key, chat, org, target, actor=actor, message=args.target,
                 audit=(event_id, "manual_dm"), command_cmid=event.cmid,
+            ).persist(conn, now, deadline=deadline)
+
+        await self._run(write)
+        return ()
+
+    async def _pin(
+        self, claim: InboxClaim, chat: ChatRef, args: MessageArgs, org: int | None,
+    ) -> tuple[str, ...]:
+        target = self._reply_author(claim, chat, args)
+        if target is None:
+            return (_DENIED,)
+        if org is None or not self._executor.supports_pin(chat, org):
+            return (UNAVAILABLE,)
+        actor = UserRef("vk", claim.event.native_author_id)
+        if await self._directory.guard_message_admin(chat, actor) is not Guard.ALLOWED:
+            return (_DENIED,)
+
+        def write(conn: sqlite3.Connection, now: float) -> None:
+            row = _chat(conn, chat)
+            deadline = claim.received_at + REPLY_TTL
+            if (row is None or row["org_id"] != org or now >= deadline
+                    or not self._executor.supports_pin(chat, org)
+                    or not ReplyQueue.complete_in_transaction(conn, now, claim, (
+                        "Закрепление поставлено в очередь. Результат ещё не подтверждён; "
+                        "VK сам управляет уведомлениями.",
+                    ))):
+                return
+            event_id = conn.execute(
+                """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id, message_id,
+                                      verdict, score, findings_json, action, rule_id, created_at)
+                   VALUES ('vk', ?, ?, ?, ?, ?, 'allow', 0, '[]', 'manual:pin_pending',
+                           'manual', ?) RETURNING id""",
+                (chat.bot_id, chat.chat_id, org, target.user_id, args.target.message_id, int(now)),
+            ).fetchone()[0]
+            SanctionIntent(
+                claim.delivery_key, chat, org, target, actor=actor, message=args.target,
+                audit=(event_id, "manual_pin"),
             ).persist(conn, now, deadline=deadline)
 
         await self._run(write)
