@@ -1,9 +1,19 @@
 """Ingress cases where a syntax assertion alone cannot prove routing or side effects."""
 
+import json
+
 import pytest
 from vk_bot.test_moderation import BLOCK, Analyzer
 from vk_bot.test_review_matrix import rows
-from vk_bot.test_runner import PEER, ingest, runtime, send_one, wire_message
+from vk_bot.test_runner import (
+    PEER,
+    ingest,
+    install_router,
+    message,
+    runtime,
+    send_one,
+    wire_message,
+)
 
 from app.db.database import connect
 from app.db.repositories import Repositories
@@ -15,6 +25,33 @@ from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalStore
 from app.vk.domain.router import Router
+from app.vk.transport.events import ClientCapabilities
+
+
+async def test_C01_start_separates_public_greeting_and_private_portal(tmp_path, monkeypatch):
+    caps = ClientCapabilities(True, True, ("callback",))
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        await workers.handle(await ingest(workers, message(text="/start", capabilities=caps)))
+        method, public = await send_one(workers, 991)
+        assert method == "messages.send" and public["peer_id"] == PEER
+        assert public["message"] == "Щит-Контур — бот модерации."
+        assert "keyboard" not in public
+
+        workers.clock.now += 3
+        await workers.handle(await ingest(workers, message(
+            native_peer_id=15, text="/start", capabilities=caps,
+        ), "private-start"))
+        method, private = await send_one(workers, [{
+            "peer_id": 15, "message_id": 992, "conversation_message_id": 6,
+        }])
+        assert method == "messages.send" and private["peer_ids"] == [15]
+        assert private["message"].splitlines() == [
+            "Щит-Контур — панель модерации", "", "Ваш VK ID: 15", "Панель: http://127.0.0.1:8090/",
+        ]
+        buttons = json.loads(private["keyboard"])["buttons"][0]
+        assert [button["action"]["type"] for button in buttons] == ["callback", "callback"]
 
 
 @pytest.mark.parametrize("text", ["/unknown", "/mode@other off"])
