@@ -51,6 +51,8 @@ _LINKS = {
     "ro_delete": (_DELETE, "ro:delete"),
     "manual_kick": (_KICK, "manual:kick"),
     "manual_ban": (_KICK, "manual:ban"),
+    "manual_dm": (_DELETE, "manual:dm"),
+    "manual_dm_command": (_DELETE, "manual:dm_command"),
     "review_delete": (_DELETE, "manual:delete"),
     "review_kick": (_KICK, "manual:kick"),
     "review_ban": (_KICK, "manual:ban"),
@@ -59,6 +61,9 @@ _LINKS = {
 }
 _BAN_LINKS = frozenset({"manual_ban", "review_ban"})
 _AUTOMATIC_LINKS = {"auto_delete", "mute_delete", "ro_delete", "ban_rejoin", "raid_join"}
+DM_RESULT_PREFIX = "vk-dm-result-v1:"
+_DM_LINKS = frozenset({"manual_dm", "manual_dm_command"})
+_DM_RESULT_GRACE = 15
 
 
 class EffectStatus(StrEnum):
@@ -97,6 +102,7 @@ class SanctionIntent:
     ban_until: int | None = None  # 0 denotes indefinite; None is not a ban.
     ban_id: int | None = None  # Exact active policy for a rejoin.
     mode_event_id: int | None = None  # Exact activation, not just a current mode of the same kind.
+    command_cmid: int | None = None  # Optional follow-up deletion after a confirmed /dm.
     _source_digest: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -133,12 +139,21 @@ class SanctionIntent:
                 self.automatic_mode is not None or type(self.mode_event_id) is not int
                 or not 0 < self.mode_event_id < 2**63
             )
+            or self.command_cmid is not None and (
+                self.purpose != "manual_dm" or type(self.command_cmid) is not int
+                or not 0 < self.command_cmid < 2**63 or self.command_cmid == self.message.message_id
+            )
+            or self.purpose == "manual_dm_command" and self.actor != self.target
         ):
             raise ScopeError("Invalid VK sanction scope")
 
     @property
     def method(self) -> str:
         return _DELETE if self.message is not None else _KICK
+
+    @property
+    def purpose(self) -> str | None:
+        return self.audit[1] if self.audit is not None else None
 
     @property
     def mute(self) -> bool:
@@ -169,8 +184,9 @@ class SanctionIntent:
         cmid = self.message.message_id if self.message else 0
         link = f"{self.audit[0]}:{self.audit[1]}:" if self.audit is not None else ""
         mode = (f"b{self.ban_until}" if self.is_ban else f"r{self.ban_id}" if self.rejoin
-                else f"l{self.mode_event_id}" if self.mode_event_id is not None
-                else self.automatic_mode or "-")
+                 else f"l{self.mode_event_id}" if self.mode_event_id is not None
+                 else f"d{self.command_cmid}" if self.command_cmid is not None
+                 else self.automatic_mode or "-")
         return (
             f"{_KEY_PREFIX}:{self.chat.bot_id}:{self.chat.native_peer_id}:{self.chat.chat_id}:"
             f"{self.org_id}:{actor}:{self.target.user_id}:{cmid}:{mode}:"
@@ -196,12 +212,13 @@ class SanctionIntent:
                 fields[-1], chat, org, UserRef("vk", target),
                 UserRef("vk", actor) if actor else None,
                 MessageRef(chat, cmid) if cmid else None,
-                None if mode == "-" or mode.startswith(("b", "r", "l")) and mode != "review"
+                None if mode == "-" or mode.startswith(("b", "r", "l", "d")) and mode != "review"
                 else mode,
                 (int(fields[9]), fields[10]) if len(fields) == 12 else None,
                 int(mode[1:]) if mode.startswith("b") else None,
                 int(mode[1:]) if mode.startswith("r") and mode != "review" else None,
                 int(mode[1:]) if mode.startswith("l") else None,
+                int(mode[1:]) if mode.startswith("d") else None,
             )
         except (TypeError, ValueError):
             return None
@@ -229,6 +246,9 @@ class SanctionIntent:
         base = _LINKS[purpose][1]
         status = operation.status
         tag = base if status is OperationStatus.SUCCEEDED else f"{base}_{status.value}"
+        first_dm_result = purpose in _DM_LINKS and conn.execute(
+            "SELECT 1 FROM events WHERE id = ? AND action = ?", (event_id, f"{base}_pending"),
+        ).fetchone() is not None
         if self.is_ban and status is OperationStatus.SUCCEEDED:
             stamp = operation.finished_at
             if stamp is None or not _durable_scope(conn, stamp, self, after_dispatch=True):
@@ -257,6 +277,69 @@ class SanctionIntent:
                     "WHERE platform = 'vk' AND chat_id = ? AND kind = 'raid'",
                     (self.chat.chat_id,),
                 )
+        if changed and first_dm_result:
+            self._finish_dm(conn, operation, cleanup=purpose == "manual_dm_command")
+
+    def _finish_dm(self, conn: sqlite3.Connection, op: Operation, *, cleanup: bool) -> None:
+        now = op.finished_at
+        if (now is None or now >= op.deadline + _DM_RESULT_GRACE
+                or not _dm_scope(conn, self.chat, self.org_id)):
+            return
+        key = f"{DM_RESULT_PREFIX}{self.chat.chat_id}:{self.org_id}:{self.audit[0]}"
+        # Called only for the first terminal result; reconciliation only changes the audit.
+        confirmed = op.status is OperationStatus.SUCCEEDED
+        unknown = op.status is OperationStatus.UNKNOWN
+        if confirmed and self.command_cmid is not None and now < op.deadline:
+            event_id = conn.execute(
+                """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id, message_id,
+                                      verdict, score, findings_json, action, rule_id, created_at)
+                   VALUES ('vk', ?, ?, ?, ?, ?, 'allow', 0, '[]', 'manual:dm_command_pending',
+                           'manual', ?) RETURNING id""",
+                (self.chat.bot_id, self.chat.chat_id, self.org_id, self.actor.user_id,
+                 self.command_cmid, int(now)),
+            ).fetchone()[0]
+            SanctionIntent(
+                op.operation_key, self.chat, self.org_id, self.actor, actor=self.actor,
+                message=MessageRef(self.chat, self.command_cmid),
+                audit=(event_id, "manual_dm_command"),
+            ).persist(conn, now, deadline=op.deadline)
+            return
+        if cleanup:
+            tail = ("Команда тоже удалена." if confirmed else "Удаление команды не подтверждено."
+                    if unknown else "Команда не удалена ботом.")
+            text = f"Сообщение из ответа удалено. {tail}"
+        elif confirmed:
+            text = "Сообщение из ответа удалено. Удаление команды не подтверждено."
+        elif unknown:
+            text = "Не удалось подтвердить удаление сообщения из ответа. Команда не удалялась."
+        else:
+            text = "Бот не удалил сообщение из ответа. Удаление команды не выполнялось."
+        SQLiteOperations.put_in_transaction(
+            conn, now, op.group_id, key, peer_id=op.peer_id,
+            method="messages.send", params={"peer_id": op.peer_id, "message": text,
+                                            "dont_parse_links": 1, "disable_mentions": 1},
+            deadline=op.deadline + _DM_RESULT_GRACE, max_attempts=1,
+        )
+
+
+def _dm_scope(conn: sqlite3.Connection, chat: ChatRef, org_id: int) -> bool:
+    return conn.execute(
+        """SELECT 1 FROM chats WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
+           AND native_peer_id = ? AND org_id = ? AND peer_kind = 'conversation' AND enabled = 1""",
+        (chat.bot_id, chat.chat_id, chat.native_peer_id, org_id),
+    ).fetchone() is not None
+
+
+def dm_result_in_scope(conn: sqlite3.Connection, now: float, op: Operation) -> bool:
+    if (op.method != "messages.send" or now >= op.deadline
+            or not op.operation_key.startswith(DM_RESULT_PREFIX)):
+        return False
+    try:
+        chat_id, org_id, event_id = map(int, op.operation_key[len(DM_RESULT_PREFIX):].split(":"))
+        chat = ChatRef("vk", chat_id, op.group_id, op.peer_id, "conversation")
+    except ValueError:
+        return False
+    return 0 < org_id < 2**63 and 0 < event_id < 2**63 and _dm_scope(conn, chat, org_id)
 
 
 def update_sanction_audit(conn: sqlite3.Connection, operation: Operation) -> None:
@@ -404,11 +487,13 @@ class SanctionExecutor:
                 return EffectStatus.DENIED
             if not _verified_message(payload, intent):
                 return EffectStatus.DENIED
-        guard = (await self._directory.guard_target(intent.chat, intent.target, kick=True,
-                                                   rejoin=True) if intent.rejoin
-                 else await self._directory.guard_target(
-                     intent.chat, intent.target, actor=intent.actor, kick=intent.message is None,
-                 ))
+        if intent.purpose in _DM_LINKS:
+            guard = await self._directory.guard_message_delete(intent.chat, intent.actor)
+        else:
+            guard = await self._directory.guard_target(
+                intent.chat, intent.target, actor=intent.actor, kick=intent.message is None,
+                rejoin=intent.rejoin,
+            )
         if guard is not Guard.ALLOWED:
             return EffectStatus(guard.value)
         current = await self._store.get_chat(intent.chat)
@@ -540,7 +625,7 @@ def _durable_scope(
     ).fetchone()
     if row is None or intent.automatic_mode is not None and row["mode"] != intent.automatic_mode:
         return False
-    if conn.execute(
+    if intent.purpose not in _DM_LINKS and conn.execute(
         """SELECT 1 FROM immunities WHERE platform = 'vk' AND chat_id = ? AND user_id = ?
            AND "until" > ?""", (chat.chat_id, intent.target.user_id, int(now)),
     ).fetchone() is not None:

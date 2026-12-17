@@ -44,9 +44,11 @@ from app.vk.domain.delivery import (
     reply_key,
 )
 from app.vk.domain.effects import (
+    DM_RESULT_PREFIX,
     SANCTION_METHODS,
     EffectStatus,
     SanctionExecutor,
+    dm_result_in_scope,
     update_sanction_audit,
 )
 from app.vk.domain.exports import (
@@ -564,6 +566,7 @@ class Workers:
                 allowed = self.history is not None and await self.history.allows_delivery(op)
             expiry_notice = LocalModes.is_expiry_notice(op)
             join_notice = op.operation_key.startswith(JOIN_RATING_PREFIX)
+            dm_result = op.operation_key.startswith(DM_RESULT_PREFIX)
             modes = self.local_modes
             notice = modes.notice_context(op) if expiry_notice and modes is not None else None
             if expiry_notice:
@@ -576,15 +579,17 @@ class Workers:
             def authorize(
                 conn: sqlite3.Connection, now: float, *,
                 allowed: bool = allowed, modes: LocalModes | None = modes, op: Operation = op,
-                join_notice: bool = join_notice,
+                join_notice: bool = join_notice, dm_result: bool = dm_result,
             ) -> bool:
+                if dm_result:
+                    return allowed and dm_result_in_scope(conn, now, op)
                 if join_notice:
                     return (allowed and self.rating is not None
                             and self.rating.join_notice_in_scope(conn, now, op))
                 return allowed and modes is not None and modes.notice_in_scope(conn, now, op)
 
             dispatch = await self.operations.begin_dispatch(
-                claim, authorize=authorize if expiry_notice or join_notice else None,
+                claim, authorize=authorize if expiry_notice or join_notice or dm_result else None,
             )
             if dispatch is None:
                 continue

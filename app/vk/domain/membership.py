@@ -302,6 +302,24 @@ class Directory:
                 return Access.ALL
         return await self.conversation_access(chat, UserRef("vk", event.native_author_id))
 
+    async def guard_message_delete(self, chat: ChatRef, actor: UserRef) -> Guard:
+        """Explicit message cleanup checks the moderator and bot, not punishment eligibility."""
+        if actor.platform != "vk" or not is_human(actor.user_id):
+            return Guard.DENIED
+        try:
+            members = await self._snapshot(chat)
+            bot = members.get(-self._store.bot_id)
+            if bot is None or bot.admin is not True or bot.is_message_request:
+                return Guard.DENIED
+            access = await self._role(chat, actor, members.get(actor.user_id))
+            return Guard.ALLOWED if access >= Access.MODERATOR else Guard.DENIED
+        except VkAuthError:
+            raise
+        except (VkTransientError, aiosqlite.Error):
+            return Guard.RETRYABLE
+        except (_InvalidMembership, ScopeError, VkError):
+            return Guard.DENIED
+
     async def guard_target(
         self, chat: ChatRef, target: UserRef, *, actor: UserRef | None = None,
         kick: bool = False, rejoin: bool = False,

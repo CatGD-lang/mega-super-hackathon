@@ -11,13 +11,13 @@ from app.commands import Access
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.moderation import MUTE_APPLIED, _chat, _check_message, write_mute
 from app.db.vk_storage.scoped import ChatRef, UserRef
-from app.vk.domain.commands import UNAVAILABLE, SanctionArgs
+from app.vk.domain.commands import UNAVAILABLE, MessageArgs, SanctionArgs
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.effects import SanctionExecutor, SanctionIntent, active_ban, join_stream_intact
 from app.vk.domain.membership import Directory, Guard, is_human, matches_event
-from app.vk.transport.events import MemberChange
+from app.vk.transport.events import IncomingMessage, MemberChange
 
-COMMANDS = frozenset({"mute", "kick", "ban"})
+COMMANDS = frozenset({"mute", "kick", "ban", "dm"})
 _QUEUED = "Исключение поставлено в очередь. Результат ещё не подтверждён."
 _BAN_QUEUED = "Исключение поставлено в очередь. Локальный бан ещё не подтверждён."
 _DENIED = "Не удалось подтвердить права или допустимость цели в исходной беседе VK."
@@ -35,6 +35,8 @@ class ManualSanctions(_SQLiteStore):
         self, claim: InboxClaim, chat: ChatRef, name: str, args: object, *,
         expected_org: int | None,
     ) -> tuple[str, ...]:
+        if name == "dm" and isinstance(args, MessageArgs):
+            return await self._delete(claim, chat, args, expected_org)
         if (name not in COMMANDS or not isinstance(args, SanctionArgs)
                 or not _check_message(claim, chat) or not is_human(claim.event.native_author_id)
                 or not isinstance(args.target, UserRef) or args.target.platform != "vk"
@@ -92,6 +94,46 @@ class ManualSanctions(_SQLiteStore):
                     reply = _BAN_QUEUED if ban else _QUEUED
             if not ReplyQueue.complete_in_transaction(conn, now, claim, (reply,)):
                 raise RuntimeError("VK manual sanction lost its inbox fence")
+
+        await self._run(write)
+        return ()
+
+    async def _delete(
+        self, claim: InboxClaim, chat: ChatRef, args: MessageArgs, org: int | None,
+    ) -> tuple[str, ...]:
+        event = claim.event
+        if (not isinstance(event, IncomingMessage) or not _check_message(claim, chat)
+                or not is_human(event.native_author_id) or args.target is None
+                or args.target.chat != chat or event.reply is None
+                or event.reply.native_peer_id != chat.native_peer_id
+                or event.reply.cmid != args.target.message_id or event.cmid == event.reply.cmid
+                or not is_human(event.reply.native_author_id)):
+            return (_DENIED,)
+        if org is None or not self._executor.supports_action(chat, deletes=True):
+            return (UNAVAILABLE,)
+        actor = UserRef("vk", event.native_author_id)
+        if await self._directory.guard_message_delete(chat, actor) is not Guard.ALLOWED:
+            return (_DENIED,)
+
+        def write(conn: sqlite3.Connection, now: float) -> None:
+            row = _chat(conn, chat)
+            deadline = claim.received_at + REPLY_TTL
+            if (row is None or row["org_id"] != org or now >= deadline
+                    or not self._executor.supports_action(chat, deletes=True)
+                    or not SQLiteInbox.finish_in_transaction(conn, now, claim)):
+                return
+            target = UserRef("vk", event.reply.native_author_id)
+            event_id = conn.execute(
+                """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id, message_id,
+                                      verdict, score, findings_json, action, rule_id, created_at)
+                   VALUES ('vk', ?, ?, ?, ?, ?, 'allow', 0, '[]', 'manual:dm_pending',
+                           'manual', ?) RETURNING id""",
+                (chat.bot_id, chat.chat_id, org, target.user_id, args.target.message_id, int(now)),
+            ).fetchone()[0]
+            SanctionIntent(
+                claim.delivery_key, chat, org, target, actor=actor, message=args.target,
+                audit=(event_id, "manual_dm"), command_cmid=event.cmid,
+            ).persist(conn, now, deadline=deadline)
 
         await self._run(write)
         return ()
