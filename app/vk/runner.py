@@ -70,7 +70,7 @@ from app.vk.domain.moderation import Moderator
 from app.vk.domain.pending_deletes import PendingDeletes, update_pending_delete
 from app.vk.domain.pin_state import PinState
 from app.vk.domain.portal import PortalReply, PortalStore
-from app.vk.domain.rating import ChatRating
+from app.vk.domain.rating import JOIN_RATING_PREFIX, ChatRating
 from app.vk.domain.relief import Relief
 from app.vk.domain.reports import Reports
 from app.vk.domain.review import Reviews
@@ -195,6 +195,7 @@ class Workers:
         exports: Exports | None = None,
         upload_csv: Callable[[object, bytes], Awaitable[str]] | None = None,
         history: History | None = None,
+        rating: ChatRating | None = None,
         local_modes: LocalModes | None = None,
         sanctions: SanctionExecutor | None = None,
         pending_deletes: PendingDeletes | None = None,
@@ -214,6 +215,7 @@ class Workers:
         self.exports = exports
         self.upload_csv = upload_csv
         self.history = history
+        self.rating = rating
         self.local_modes = local_modes
         self.sanctions = sanctions
         self.pending_deletes = pending_deletes
@@ -561,6 +563,7 @@ class Workers:
             if allowed and op.operation_key.startswith(HISTORY_REPLY_PREFIX):
                 allowed = self.history is not None and await self.history.allows_delivery(op)
             expiry_notice = LocalModes.is_expiry_notice(op)
+            join_notice = op.operation_key.startswith(JOIN_RATING_PREFIX)
             modes = self.local_modes
             notice = modes.notice_context(op) if expiry_notice and modes is not None else None
             if expiry_notice:
@@ -573,11 +576,15 @@ class Workers:
             def authorize(
                 conn: sqlite3.Connection, now: float, *,
                 allowed: bool = allowed, modes: LocalModes | None = modes, op: Operation = op,
+                join_notice: bool = join_notice,
             ) -> bool:
+                if join_notice:
+                    return (allowed and self.rating is not None
+                            and self.rating.join_notice_in_scope(conn, now, op))
                 return allowed and modes is not None and modes.notice_in_scope(conn, now, op)
 
             dispatch = await self.operations.begin_dispatch(
-                claim, authorize=authorize if expiry_notice else None,
+                claim, authorize=authorize if expiry_notice or join_notice else None,
             )
             if dispatch is None:
                 continue
@@ -801,6 +808,7 @@ async def run_vk(
                 exports = None
                 upload_csv = None
                 history = None
+                rating = None
                 sanctions = None
                 pending_deletes = None
                 directory = Directory(client, store)
@@ -811,6 +819,10 @@ async def run_vk(
                     # Readiness is not a grant. Production cannot acquire effect capabilities
                     # until per-peer pilot approvals exist.
                     sanctions = SanctionExecutor(client, store, operations, directory=directory)
+                    rating = ChatRating(
+                        config.database_path, bot_id=group_id, directory=directory,
+                        join_stream=sanctions.supports_join_stream,
+                    )
                     pending_deletes = PendingDeletes(
                         operations, client, bot_id=group_id, peers=policy.peers,
                         can_delete=lambda chat: sanctions.supports_action(chat, deletes=True),
@@ -830,7 +842,7 @@ async def run_vk(
                                     site_url=os.getenv("SITE_URL") or DEFAULT_SITE_URL),
                         reviews.buttons, shortname=policy.shortname, records=records,
                         reviews=reviews, rules=ChatRules(config.database_path),
-                        rating=ChatRating(config.database_path, bot_id=group_id),
+                        rating=rating,
                         warnings=Warnings(config.database_path, directory),
                         chat_settings=ChatSettings(config.database_path),
                         roster=Roster(config.database_path, directory),
@@ -857,6 +869,7 @@ async def run_vk(
                     private_cases=private_cases,
                     exports=exports, upload_csv=upload_csv,
                     history=history,
+                    rating=rating,
                     local_modes=local_modes,
                     sanctions=sanctions,
                     pending_deletes=pending_deletes,

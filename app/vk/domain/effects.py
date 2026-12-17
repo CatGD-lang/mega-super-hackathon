@@ -288,8 +288,12 @@ class SanctionExecutor:
         return self.supports_action(chat, deletes=True, automatic=True)
 
     def supports_ban(self, chat: ChatRef) -> bool:
-        return (self._capabilities is not None
-                and self.supports_action(chat, deletes=False, automatic=True)
+        return (self.supports_action(chat, deletes=False, automatic=True)
+                and self.supports_join_stream(chat))
+
+    def supports_join_stream(self, chat: ChatRef) -> bool:
+        return (chat.platform == "vk" and chat.peer_kind == "conversation"
+                and chat.bot_id == self._store.bot_id and self._capabilities is not None
                 and self._capabilities(chat).verified_join_stream is True)
 
     async def enqueue_delete(

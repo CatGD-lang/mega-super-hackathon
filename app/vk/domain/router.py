@@ -291,10 +291,15 @@ class Router:
     async def _service(self, claim: InboxClaim, chat: ChatRef, event: ServiceAction) -> None:
         assert self._records is not None
         is_bot_hint = isinstance(event, MemberChange) and event.member_id == -chat.bot_id
-        if (self._manual_sanctions is not None and isinstance(event, MemberChange)
+        if (isinstance(event, MemberChange)
                 and event.action in {"chat_invite_user", "chat_invite_user_by_link"}
                 and not is_bot_hint):
-            await self._manual_sanctions.rejoin(claim, chat, event)
+            if self._manual_sanctions is not None and await self._manual_sanctions.rejoin(
+                claim, chat, event,
+            ):
+                return
+            if self._rating is not None:
+                await self._rating.observe_join(claim, chat, event)
             return
         if not is_bot_hint and event.action != "chat_title_update":
             return  # Do not infer human joins, permissions or sanctions from service text.
