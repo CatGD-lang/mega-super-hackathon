@@ -40,6 +40,16 @@ from app.vk.domain.delivery import (
     neutral_ack,
     reply_key,
 )
+from app.vk.domain.exports import (
+    CSV_TITLE,
+    EXPORT_UNAVAILABLE,
+    CsvUpload,
+    ExportDelivery,
+    Exports,
+    attachment,
+    upload_file_key,
+    valid_upload_host,
+)
 from app.vk.domain.feed import FeedCapture
 from app.vk.domain.feed_actions import FeedActionConsumer
 from app.vk.domain.logs import LogRoutes
@@ -77,6 +87,7 @@ class RuntimePolicy:
     commands: bool = False
     shortname: str | None = None
     branding_owner: int | None = None
+    csv_upload_host: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> RuntimePolicy:
@@ -100,8 +111,12 @@ class RuntimePolicy:
         owner = env.get("SHIELD_VK_BRANDING_OWNER_ID", "").strip()
         if owner and (not re.fullmatch(r"[0-9]{1,10}", owner) or not 0 < int(owner) < CHAT_BASE):
             raise ConfigError("SHIELD_VK_BRANDING_OWNER_ID: ожидается ID пользователя VK")
+        upload_host = env.get("SHIELD_VK_CSV_UPLOAD_HOST", "").strip().lower()
+        if upload_host and not valid_upload_host(upload_host):
+            raise ConfigError("SHIELD_VK_CSV_UPLOAD_HOST: ожидается точный хост загрузки VK")
         return cls(frozenset(map(int, parts)), flag("SHIELD_VK_DIRECT_MESSAGES"),
-                   flag("SHIELD_VK_COMMANDS"), shortname or None, int(owner) if owner else None)
+                   flag("SHIELD_VK_COMMANDS"), shortname or None, int(owner) if owner else None,
+                   upload_host or None)
 
 
 class Poller(Protocol):
@@ -144,6 +159,8 @@ class Workers:
         replies: ReplyQueue, feed: FeedCapture, client: Client, policy: RuntimePolicy,
         handler: Handler | None = None, feed_actions: FeedActionConsumer | None = None,
         private_cases: PrivateCases | None = None,
+        exports: Exports | None = None,
+        upload_csv: Callable[[object, bytes], Awaitable[str]] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
@@ -156,6 +173,8 @@ class Workers:
         self.handler = handler
         self.feed_actions = feed_actions
         self.private_cases = private_cases
+        self.exports = exports
+        self.upload_csv = upload_csv
         self.clock = clock
         self._menus: dict[str, tuple[float, MenuReply]] = {}
 
@@ -247,6 +266,8 @@ class Workers:
                 await self._queue_review_notice(claim, response)
             elif isinstance(response, CaseDelivery):
                 await self._deliver_case(claim, response)
+            elif isinstance(response, ExportDelivery):
+                await self._deliver_export(claim, response)
             elif isinstance(response, LogProbe):
                 deadline = claim.received_at + REPLY_TTL
                 self._menus[response.key] = (deadline, response.menu)
@@ -355,6 +376,54 @@ class Workers:
             raise
         except VkError:
             logger.warning("VK: private case delivery not confirmed")
+
+    async def _deliver_export(self, claim: InboxClaim, response: ExportDelivery) -> None:
+        exports, upload = self.exports, self.upload_csv
+        peer = claim.event.native_author_id
+        if exports is None or upload is None:
+            await self.replies.complete(claim, (EXPORT_UNAVAILABLE,))
+            return
+        try:
+            if not await self._dm_allowed(peer):
+                await self.replies.complete(claim, (EXPORT_UNAVAILABLE,))
+                return
+            data = await exports.consume(claim, response)
+            if data is None or not await exports.authorize(claim, response):
+                return
+            if not data.body:
+                await self._send_private_text(peer, "В журнале за этот период нет событий.")
+                return
+
+            server = await self.client.call("docs.getMessagesUploadServer", {
+                "type": "doc", "peer_id": peer,
+            })
+            endpoint = server.get("upload_url") if isinstance(server, dict) else None
+            if not await self._dm_allowed(peer) or not await exports.authorize(claim, response):
+                return
+            file_key = await upload(endpoint, data.body)
+            if not upload_file_key(file_key) or not await exports.authorize(claim, response):
+                return
+            doc = attachment(await self.client.call("docs.save", {
+                "file": file_key, "title": CSV_TITLE,
+            }))
+            if doc is None:
+                raise VkError("VK CSV document not confirmed")
+            if not await self._dm_allowed(peer) or not await exports.authorize(claim, response):
+                return
+            suffix = " · показаны только последние записи" if data.truncated else ""
+            result = await self.client.call("messages.send", {
+                "peer_id": peer, "message": "Журнал модерации" + suffix, "attachment": doc,
+                "dont_parse_links": 1, "disable_mentions": 1,
+                "random_id": secrets.randbelow(2**31 - 1) + 1,
+            })
+            if type(result) is not int or result <= 0:
+                raise VkError("VK CSV send not confirmed")
+        except VkAuthError:
+            raise
+        except VkError:
+            logger.warning("VK: private export delivery not confirmed")
+        finally:
+            await self.inbox.finish(claim)
 
     async def process(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
@@ -518,9 +587,14 @@ async def run_vk(
                 operations = SQLiteOperations(config.database_path)
                 handler = None
                 private_cases = None
+                exports = None
+                upload_csv = None
                 if policy.commands:
                     directory = Directory(client, store)
                     private_cases = PrivateCases(config.database_path, directory)
+                    if policy.direct_messages and policy.csv_upload_host:
+                        exports = Exports(config.database_path, directory)
+                        upload_csv = CsvUpload(http, policy.csv_upload_host)
                     records = ModerationRecords(config.database_path)
                     reviews = Reviews(store, directory, ReviewRecords(config.database_path),
                                       peers=policy.peers)
@@ -548,6 +622,7 @@ async def run_vk(
                         config.database_path, bot_id=group_id, peers=policy.peers,
                     ),
                     private_cases=private_cases,
+                    exports=exports, upload_csv=upload_csv,
                 )
                 async with LongPoll(client, inbox, lease) as poller:
                     await _supervise(workers, poller, lease, stop)

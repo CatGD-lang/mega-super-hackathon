@@ -12,6 +12,7 @@ from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.cases import CaseDelivery
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.commands import (
+    ExportArgs,
     MessageArgs,
     ParsedCommand,
     RatingSetting,
@@ -22,6 +23,7 @@ from app.vk.domain.commands import (
     render_check,
 )
 from app.vk.domain.delivery import LogProbe, MenuReply, ReviewNotice
+from app.vk.domain.exports import EXPORT_UNAVAILABLE, ExportDelivery
 from app.vk.domain.logs import NO_LOG_ROUTE, LogRoutes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
@@ -34,7 +36,10 @@ from app.vk.domain.settings import ChatSettings, SettingsChange, StopwordArgs
 from app.vk.domain.warnings import Warnings
 from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
 
-Response = tuple[str | MenuReply, ...] | PortalReply | ReviewNotice | LogProbe | CaseDelivery
+Response = (
+    tuple[str | MenuReply, ...] | PortalReply | ReviewNotice | LogProbe
+    | CaseDelivery | ExportDelivery
+)
 
 
 class Router:
@@ -129,6 +134,7 @@ class Router:
         report_id = None
         probe = None
         private_case_id = None
+        export = None
 
         async def portal_start(message: IncomingMessage, source: ChatRef) -> tuple[str, ...]:
             nonlocal portal_reply
@@ -144,10 +150,16 @@ class Router:
         async def command_effect(
             parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
         ) -> tuple[str, ...] | None:
-            nonlocal report_id, probe, private_case_id
+            nonlocal report_id, probe, private_case_id, export
             if parsed.name == "case":
                 assert isinstance(parsed.args, int)
                 private_case_id = parsed.args
+                return ()
+            if parsed.name == "export":
+                assert isinstance(parsed.args, ExportArgs)
+                if settings.org_id is None:
+                    return (EXPORT_UNAVAILABLE,)
+                export = ExportDelivery(source, settings.org_id, parsed.args)
                 return ()
             if self._branding is not None and parsed.name == "change_name":
                 assert isinstance(parsed.args, str)
@@ -230,6 +242,8 @@ class Router:
             return await self._reviews.notice(event, chat, report_id) or ()
         if private_case_id is not None and settings.org_id is not None and result:
             return CaseDelivery(chat, private_case_id, settings.org_id, result)
+        if export is not None:
+            return export
         return result or ()
 
     async def _service(self, claim: InboxClaim, chat: ChatRef, event: ServiceAction) -> None:

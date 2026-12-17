@@ -21,6 +21,7 @@ from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.cases import PrivateCases
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import ReplyQueue, neutral_ack, split_text
+from app.vk.domain.exports import Exports
 from app.vk.domain.feed import FeedCapture
 from app.vk.domain.logs import LogRoutes
 from app.vk.domain.membership import Directory
@@ -125,6 +126,12 @@ def test_policy_parses_strict_allowlist_without_inheriting_other_platform():
     assert RuntimePolicy.from_env({"SHIELD_VK_BRANDING_OWNER_ID": "15"}).branding_owner == 15
     with pytest.raises(ConfigError, match="BRANDING_OWNER_ID"):
         RuntimePolicy.from_env({"SHIELD_VK_BRANDING_OWNER_ID": str(PEER)})
+    assert RuntimePolicy().csv_upload_host is None
+    assert RuntimePolicy.from_env({
+        "SHIELD_VK_CSV_UPLOAD_HOST": "CSV.VK.COM",
+    }).csv_upload_host == "csv.vk.com"
+    with pytest.raises(ConfigError, match="CSV_UPLOAD_HOST"):
+        RuntimePolicy.from_env({"SHIELD_VK_CSV_UPLOAD_HOST": "https://csv.vk.com/post"})
 
 
 async def test_schema_check_never_migrates_or_creates(tmp_path):
@@ -860,6 +867,90 @@ async def test_case_content_is_ephemeral_and_only_in_callers_dm(tmp_path, monkey
             if rows:
                 _, public = await send_one(workers, 34)
                 assert public["peer_id"] == PEER and "PRIVATE_CASE_BODY" not in public["message"]
+        finally:
+            await conn.close()
+
+
+@pytest.mark.parametrize("mode", [
+    "ok", "disabled", "denied", "moved", "revoked", "dm_revoked", "unknown",
+])
+async def test_export_is_private_and_never_replayed(tmp_path, monkeypatch, mode):
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        source = await workers.store.allocate_chat(PEER, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute("INSERT INTO portal_orgs VALUES (9, 15, 'old', 100, 'vk'), "
+                               "(10, 15, 'new', 100, 'vk')")
+
+            async def assign(org):
+                await conn.execute(
+                    "UPDATE chats SET org_id=? WHERE chat_id=?", (org, source.chat_id),
+                )
+                await conn.commit()
+
+            await assign(9)
+            await workers.store.add_event(source, verdict="review", action="old-org", now=90)
+            await assign(10)
+            await workers.store.add_event(source, verdict="review", action="=FORMULA", now=95)
+            await workers.store.add_event(source, verdict="review", action="future", now=1000)
+            uploaded, saved, sent = [], [], []
+            member_allowed = True
+            dm_allowed = mode != "denied"
+
+            async def call(method, params):
+                nonlocal dm_allowed
+                if method == "messages.getConversationMembers":
+                    assert params["peer_id"] == PEER
+                    return {"count": 1, "items": [
+                        {"member_id": 15, "is_admin": member_allowed},
+                    ]}
+                if method == "messages.isMessagesFromGroupAllowed":
+                    assert params == {"group_id": 7, "user_id": 15}
+                    return {"is_allowed": int(dm_allowed)}
+                if method == "docs.getMessagesUploadServer":
+                    assert params == {"type": "doc", "peer_id": 15}
+                    if mode == "moved":
+                        await assign(9)
+                    if mode == "dm_revoked":
+                        dm_allowed = False
+                    return {"upload_url": "https://upload.vk.com/path"}
+                if method == "docs.save":
+                    saved.append(params)
+                    return {"type": "doc", "doc": {"owner_id": -7, "id": 37, "access_key": "KEY"}}
+                assert method == "messages.send" and params["peer_id"] == 15
+                sent.append(params)
+                if mode == "unknown":
+                    raise VkUnknownOutcome("fixture")
+                return 38
+
+            async def upload(endpoint, body):
+                nonlocal member_allowed
+                assert endpoint == "https://upload.vk.com/path"
+                uploaded.append(body)
+                member_allowed = mode != "revoked"
+                return "fixture-upload-key"
+
+            workers.client.call = call
+            if mode != "disabled":
+                workers.exports = Exports(path, Directory(workers.client, workers.store),
+                                          clock=workers.clock)
+                workers.upload_csv = upload
+            claim = await ingest(workers, message(text="/export 36h"))
+            await workers.handle(claim)
+            await workers.handle(claim)
+            assert not await workers.inbox.owns_claim(claim)
+            assert len(uploaded) == (1 if mode in {"ok", "revoked", "unknown"} else 0)
+            assert len(saved) == len(sent) == (1 if mode in {"ok", "unknown"} else 0)
+            if uploaded:
+                assert b"'=FORMULA" in uploaded[0] and b"old-org" not in uploaded[0]
+                assert b"future" not in uploaded[0]
+            if sent:
+                assert sent[0]["attachment"] == "doc-7_37_KEY" and "forward" not in sent[0]
+            rows = await conn.execute_fetchall("SELECT params_json FROM vk_operations")
+            assert len(rows) == (1 if mode in {"denied", "disabled"} else 0)
+            assert all("attachment" not in row[0] and "FORMULA" not in row[0] for row in rows)
         finally:
             await conn.close()
 
