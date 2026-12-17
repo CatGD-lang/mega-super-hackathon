@@ -459,6 +459,9 @@ def _action(value: str) -> str:
         "pin": "закрепить сообщение", "unpin": "открепить сообщение",
         "staff:added": "назначить в штат", "staff:changed": "сменить роль в штате",
         "staff:remove": "снять роль в штате",
+        "un": "выдать иммунитет", "unmuteall": "завершить локальные муты за период",
+        "unbanall": "завершить локальные баны за период",
+        "rollback": "завершить локальные меры за период",
     }
     return ", ".join(vk.get(part, "другое действие")
                      for part in value.removeprefix("manual:").split("+"))

@@ -29,6 +29,8 @@ from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
 from app.vk.domain.rating import ChatRating
+from app.vk.domain.relief import COMMANDS as RELIEF_COMMANDS
+from app.vk.domain.relief import Relief
 from app.vk.domain.reports import Reports
 from app.vk.domain.review import Reviews
 from app.vk.domain.roster import Roster
@@ -54,6 +56,7 @@ class Router:
         reports: Reports | None = None,
         logs: LogRoutes | None = None,
         branding: Branding | None = None,
+        relief: Relief | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -71,6 +74,7 @@ class Router:
         self._reports = reports
         self._logs = logs
         self._branding = branding
+        self._relief = relief
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -200,6 +204,10 @@ class Router:
             ):
                 return await self._warnings.apply(
                     claim, source, parsed.args, expected_org=settings.org_id,
+                )
+            if self._relief is not None and parsed.name in RELIEF_COMMANDS:
+                return await self._relief.apply(
+                    claim, source, parsed.name, parsed.args, expected_org=settings.org_id,
                 )
             return await self._preview(parsed, message, source)
 

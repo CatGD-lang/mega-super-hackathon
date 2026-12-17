@@ -29,6 +29,7 @@ from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalStore
 from app.vk.domain.rating import ChatRating
+from app.vk.domain.relief import Relief
 from app.vk.domain.reports import Reports
 from app.vk.domain.review import Reviews
 from app.vk.domain.roster import Roster
@@ -366,6 +367,7 @@ def install_router(path, workers):
                        clock=workers.clock),
         branding=Branding(path, bot_id=7, owner_id=workers.policy.branding_owner,
                           clock=workers.clock),
+        relief=Relief(path, directory, clock=workers.clock),
     )
 
 
