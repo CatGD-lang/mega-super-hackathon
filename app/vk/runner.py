@@ -27,6 +27,8 @@ from app.db.vk_storage.scoped import ChatRef, PeerKind, ScopedStore
 from app.services.feed_delivery import FeedPublisher
 from app.utils.settings import DEFAULT_SITE_URL, ConfigError
 from app.vk.config import VKConfig
+from app.vk.domain.avatars import POLL_SECONDS as AVATAR_INTERVAL
+from app.vk.domain.avatars import AvatarRefresh
 from app.vk.domain.branding import Branding
 from app.vk.domain.cases import CaseDelivery, PrivateCases
 from app.vk.domain.chat_rules import ChatRules
@@ -62,6 +64,7 @@ from app.vk.domain.feed_actions import FeedActionConsumer
 from app.vk.domain.history import HISTORY_REPLY_PREFIX, History
 from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.logs import LogRoutes
+from app.vk.domain.media import MediaWorker, valid_cdn_host
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.portal import PortalReply, PortalStore
@@ -106,6 +109,7 @@ class RuntimePolicy:
     shortname: str | None = None
     branding_owner: int | None = None
     csv_upload_host: str | None = None
+    media_cdn_hosts: frozenset[str] = frozenset()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> RuntimePolicy:
@@ -132,9 +136,13 @@ class RuntimePolicy:
         upload_host = env.get("SHIELD_VK_CSV_UPLOAD_HOST", "").strip().lower()
         if upload_host and not valid_upload_host(upload_host):
             raise ConfigError("SHIELD_VK_CSV_UPLOAD_HOST: ожидается точный хост загрузки VK")
+        raw_hosts = env.get("SHIELD_VK_MEDIA_CDN_HOSTS", "").strip()
+        hosts = [host.strip().lower() for host in raw_hosts.split(",")] if raw_hosts else []
+        if len(hosts) > 32 or any(not valid_cdn_host(host) for host in hosts):
+            raise ConfigError("SHIELD_VK_MEDIA_CDN_HOSTS: ожидаются точные имена VK CDN")
         return cls(frozenset(map(int, parts)), flag("SHIELD_VK_DIRECT_MESSAGES"),
                    flag("SHIELD_VK_COMMANDS"), shortname or None, int(owner) if owner else None,
-                   upload_host or None)
+                   upload_host or None, frozenset(hosts))
 
 
 class Poller(Protocol):
@@ -182,6 +190,7 @@ class Workers:
         history: History | None = None,
         local_modes: LocalModes | None = None,
         sanctions: SanctionExecutor | None = None,
+        media: MediaWorker | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
@@ -199,6 +208,8 @@ class Workers:
         self.history = history
         self.local_modes = local_modes
         self.sanctions = sanctions
+        self.media = media
+        self.avatars: AvatarRefresh | None = None
         self.clock = clock
         self._menus: dict[str, tuple[float, MenuReply]] = {}
         self._dm_denials: OrderedDict[int, float] = OrderedDict()
@@ -289,7 +300,9 @@ class Workers:
             await self.inbox.finish(claim)
             return
         if isinstance(event, IncomingMessage):
-            await self.feed.capture(chat, claim)
+            notice = await self.feed.capture(chat, claim)
+            if notice is not None and self.media is not None:
+                self.media.schedule(chat, claim, notice)
         if (
             self.policy.commands and self.handler is not None
             and claim.received_at + REPLY_TTL > self.clock()
@@ -630,6 +643,16 @@ class Workers:
             if not await self.feed_actions.run_once():
                 await _pause(stop, _IDLE_INTERVAL)
 
+    async def refresh_avatars(self, stop: asyncio.Event) -> None:
+        if self.avatars is None:
+            return
+        while not stop.is_set():
+            try:
+                await self.avatars.refresh()
+            except sqlite3.OperationalError:
+                logger.warning("VK: avatar cache not updated")
+            await _pause(stop, AVATAR_INTERVAL)
+
 
 async def _supervise(
     workers: Workers, poller: Poller, lease: PollLease, stop: asyncio.Event,
@@ -643,6 +666,8 @@ async def _supervise(
             jobs.add(asyncio.create_task(workers.dispatch_sanctions(stop)))
     if workers.feed_actions is not None:
         jobs.add(asyncio.create_task(workers.consume_feed_actions(stop)))
+    if workers.avatars is not None:
+        jobs.add(asyncio.create_task(workers.refresh_avatars(stop)))
     signal = asyncio.create_task(stop.wait())
     tasks = {poll, leader, signal, *jobs}
     try:
@@ -714,11 +739,17 @@ async def run_vk(
             if lease is None:
                 logger.error("VK: another Long Poll leader is active")
                 return 1
+            media = None
             try:
                 await _observe_startup_roles(client, group_id, policy.peers, stop)
                 operations = SQLiteOperations(
                     config.database_path, on_terminal=update_sanction_audit,
                 )
+                if policy.media_cdn_hosts and (policy.peers or policy.direct_messages):
+                    media = MediaWorker(
+                        config.database_path, client, bot_id=group_id, peers=policy.peers,
+                        cdn_hosts=policy.media_cdn_hosts, publisher=publisher,
+                    )
                 handler = None
                 private_cases = None
                 exports = None
@@ -776,11 +807,21 @@ async def run_vk(
                     history=history,
                     local_modes=local_modes,
                     sanctions=sanctions,
+                    media=media,
                 )
+                if media is not None and policy.direct_messages:
+                    workers.avatars = AvatarRefresh(
+                        config.database_path, bot_id=group_id, client=client,
+                        dm_allowed=workers._dm_allowed, download=media.download_avatar,
+                    )
                 async with LongPoll(client, inbox, lease) as poller:
                     await _supervise(workers, poller, lease, stop)
             finally:
-                await inbox.release(lease)
+                try:
+                    if media is not None:
+                        await media.close()
+                finally:
+                    await inbox.release(lease)
     finally:
         if publisher is not None:
             await publisher.close()

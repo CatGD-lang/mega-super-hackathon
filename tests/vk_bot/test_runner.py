@@ -140,6 +140,11 @@ def test_policy_parses_strict_allowlist_without_inheriting_other_platform():
     }).csv_upload_host == "csv.vk.com"
     with pytest.raises(ConfigError, match="CSV_UPLOAD_HOST"):
         RuntimePolicy.from_env({"SHIELD_VK_CSV_UPLOAD_HOST": "https://csv.vk.com/post"})
+    assert RuntimePolicy.from_env({
+        "SHIELD_VK_MEDIA_CDN_HOSTS": "asset.USERAPI.COM, image.vkuser.net",
+    }).media_cdn_hosts == frozenset({"asset.userapi.com", "image.vkuser.net"})
+    with pytest.raises(ConfigError, match="MEDIA_CDN_HOSTS"):
+        RuntimePolicy.from_env({"SHIELD_VK_MEDIA_CDN_HOSTS": "*.userapi.com"})
 
 
 async def test_startup_roles_only_observe_configured_peers(caplog):
@@ -202,10 +207,17 @@ async def test_feed_capture_checks_same_scope_and_publishes_once(tmp_path):
     async with runtime(tmp_path, policy=RuntimePolicy(frozenset({PEER}))) as (path, workers):
         chat = await workers.store.allocate_chat(PEER, "conversation")
         sent = []
+        scheduled = []
 
         class Publisher:
             def publish(self, *args):
                 sent.append(args)
+
+        class Media:
+            def schedule(self, ref, item, notice):
+                scheduled.append((ref, item.delivery_key, notice))
+
+        workers.media = Media()
 
         workers.feed = FeedCapture(path, bot_id=7, peers=frozenset({PEER}),
                                    publisher=Publisher(), clock=workers.clock)
@@ -226,13 +238,16 @@ async def test_feed_capture_checks_same_scope_and_publishes_once(tmp_path):
             workers.clock.now += 45
             assert await workers.feed.capture(chat, claim) is None
             claim = await workers.inbox.claim(7, ttl_seconds=45)
-            assert await workers.feed.capture(chat, claim) is not None
-            # Crash after capture, before the event is handled: no duplicate publication.
-            assert await workers.inbox.release_claim(claim)
-            claim = await workers.inbox.claim(7, ttl_seconds=45)
+            await workers.handle(claim)
+            assert len(scheduled) == 1
+            assert (scheduled[0][0], scheduled[0][2].message_id) == (chat, 5)
+            # A replay or a duplicate original cannot publish or schedule media again.
+            await workers.handle(claim)
+            claim = await ingest(workers, event, "same-original")
             await workers.handle(claim)
             assert await workers.feed.capture(chat, claim) is None
             assert sent == [(chat.chat_id, 9, 5, 0)]
+            assert len(scheduled) == 1
             foreign = await ingest(workers, replace(event, bot_id=8, cmid=6))
             assert await workers.feed.capture(chat, foreign) is None
             no_timestamp = replace(event, cmid=7, occurred_at=None)
