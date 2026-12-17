@@ -26,29 +26,32 @@ import hashlib
 import logging
 import os
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from starlette.datastructures import Headers
 from starlette.staticfiles import NotModifiedResponse
 
 from app.db.factory import create_store, resolve_backend
 from app.services import branding, portal
-from app.services.profile_avatar import AVATAR_URL, cached_avatar
+from app.services.profile_avatar import AVATAR_URL, MAX_AGE_SECONDS, cached_avatar
 from web import db_api
 from web.feed_actions import feed_actions_router
 from web.message_feed import message_feed_router
 from web.moderation_view import events_view, graph_view, rules_view
 from web.runtime import LegacyProbe
 from web.runtime import install as install_runtime
-from web.security import clear_session_cookie, set_session_cookie
+from web.security import PortalAttempts, clear_session_cookie, set_session_cookie
 
 logger = logging.getLogger(__name__)
 
@@ -191,9 +194,12 @@ READ_PERMISSIONS = {
 
 
 class RegisterBody(BaseModel):
-    telegram_id: int
+    telegram_id: StrictInt | str | None = None
     email: str
-    password: str
+    password: str = Field(max_length=1024, repr=False)
+    platform: Literal["telegram", "vk"] = "telegram"
+    user_id: StrictInt | str | None = None
+    code: str | None = Field(default=None, max_length=128, repr=False)
 
 
 class LoginBody(BaseModel):
@@ -204,10 +210,11 @@ class LoginBody(BaseModel):
     ``portal.login_identifier`` (нет идентификатора -> 400 ``bad_login``).
     """
 
-    password: str
+    password: str = Field(max_length=1024, repr=False)
     login: str | None = None
     telegram_id: int | str | None = None
     email: str | None = None
+    platform: Literal["telegram", "vk"] | None = None
 
 
 class OrgBody(BaseModel):
@@ -215,7 +222,20 @@ class OrgBody(BaseModel):
 
 
 class RedeemBody(BaseModel):
-    code: str
+    code: str = Field(max_length=128, repr=False)
+
+
+async def _avatar(conn: Any, platform: str, user_id: int, *, metadata_only=False):
+    if platform == "telegram":
+        return await cached_avatar(conn, user_id, metadata_only=metadata_only)
+    column = "1" if metadata_only else "photo"
+    async with conn.execute(
+        f"SELECT {column} FROM portal_avatars WHERE platform='vk' AND telegram_id=? "
+        "AND photo IS NOT NULL AND checked_at>?",
+        (user_id, int(time.time()) - MAX_AGE_SECONDS),
+    ) as cur:
+        row = await cur.fetchone()
+    return None if row is None else (True if metadata_only else bytes(row[0]))
 
 
 class RoleBody(BaseModel):
@@ -275,19 +295,38 @@ def create_app(
     app.state.backend = getattr(bundle, "backend", None) or chosen
     app.state.db_path = str(resolved)
     app.state.secure_cookies = bool(secure)
-    app.state.csrf_required = _flag_from_env("SHIELD_CSRF")
+    app.state.csrf_required = _flag_from_env("SHIELD_CSRF") or (bool(secure) and not contract_mode)
+
+    async def _sqlite_ready() -> bool:
+        if not resolved.is_file():
+            return False
+        try:
+            async with db_api.open_db(resolved) as conn:
+                # Exercise the schema the inline routes use, not the VK runtime.
+                for sql in (
+                    "SELECT platform, org_id FROM chats LIMIT 0",
+                    "SELECT platform, active_org_id FROM portal_sessions LIMIT 0",
+                    "SELECT platform, org_id FROM message_feed LIMIT 0",
+                    "SELECT platform, bot_id FROM feed_actions LIMIT 0",
+                ):
+                    async with conn.execute(sql):
+                        pass
+        except sqlite3.Error:
+            return False
+        return True
 
     def _probe() -> Any:
         """Объект для ``/api/ready``: бандл, а в демо — файл SQLite."""
         if app.state.bundle is not None:
             return app.state.bundle
-        return LegacyProbe(resolved)
+        return LegacyProbe(resolved, check=_sqlite_ready)
 
     install_runtime(
         app,
         secure=bool(secure),
         probe=_probe,
         csrf=app.state.csrf_required,
+        require_origin=bool(secure) and not contract_mode,
         allowed_origins=_allowed_origins_from_env(),
         csrf_paths=CSRF_ISSUE_PATHS,
     )
@@ -310,6 +349,26 @@ def create_app(
 
     app.include_router(message_feed_router(resolved))
     app.include_router(feed_actions_router(resolved))
+    attempts = PortalAttempts()
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> Response:
+        if request.url.path.startswith("/api/auth/"):
+            # A missing field can attach the entire body as the invalid input.
+            return JSONResponse({"detail": [
+                {key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()
+            ]}, status_code=422, headers={"Cache-Control": "no-store"})
+        return await request_validation_exception_handler(request, exc)
+
+    def _limit(*checks: tuple[int, str]) -> None:
+        if not attempts.allow(*checks):
+            raise HTTPException(429, "слишком много попыток", headers={
+                "Retry-After": str(PortalAttempts.WINDOW), "Cache-Control": "no-store",
+            })
+
+    def _ip(request: Request) -> str:
+        # Forwarded headers are only interpreted by the ASGI server for trusted proxies.
+        return request.client.host if request.client else "unknown"
 
     async def _fetch(call: Any) -> Any:
         """Открыть read-only соединение, выполнить запрос, закрыть."""
@@ -319,7 +378,7 @@ def create_app(
             async with db_api.open_db(resolved) as conn:
                 return await call(conn)
         except sqlite3.Error as exc:  # схема не мигрирована / битый файл
-            raise HTTPException(status_code=503, detail=f"база данных недоступна: {exc}") from exc
+            raise HTTPException(status_code=503, detail="база данных недоступна") from exc
 
     # --- Сессия портала ----------------------------------------------------
 
@@ -327,7 +386,7 @@ def create_app(
         return request.cookies.get(SESSION_COOKIE)
 
     async def _session(conn: Any, request: Request) -> dict[str, Any] | None:
-        return await portal.resolve_session(conn, session_token(request) or "")
+        return await portal.resolve_session(conn, session_token(request) or "", platform=None)
 
     async def _require_session(conn: Any, request: Request) -> dict[str, Any]:
         session = await _session(conn, request)
@@ -339,43 +398,54 @@ def create_app(
         org_id = session.get("active_org_id")
         if org_id is None:
             return []
-        return await portal.member_permissions(conn, int(org_id), session["telegram_id"])
+        return await portal.member_permissions(
+            conn, int(org_id), session["telegram_id"], platform=session["platform"],
+        )
 
-    async def _read_scope(conn: Any, request: Request, permission: str) -> tuple[int | None, bool]:
+    async def _read_access(
+        conn: Any, request: Request, permission: str,
+    ) -> tuple[int, list[str]]:
         """Только активная организация; без неё сессия видит пустые наборы."""
         session = await _require_session(conn, request)
         org_id = session.get("active_org_id")
         if org_id is None:
             # Аккаунт без организации: пустые данные вместо ошибки —
             # сайт покажет «ещё не привязано ни одного чата».
-            return 0, True
+            return 0, []
         perms = await _permissions(conn, session)
         if permission not in perms:
             raise HTTPException(status_code=403, detail="недостаточно прав")
-        return int(org_id), True
+        return int(org_id), perms
+
+    async def _read_scope(conn: Any, request: Request, permission: str) -> tuple[int, bool]:
+        org_id, _ = await _read_access(conn, request, permission)
+        return org_id, True
 
     async def _me_payload(conn: Any, session: dict[str, Any]) -> dict[str, Any]:
-        telegram_id = int(session["telegram_id"])
-        orgs = await portal.list_orgs(conn, telegram_id)
+        user_id, platform = session["telegram_id"], session["platform"]
+        orgs = await portal.list_orgs(conn, user_id, platform=platform)
         active_org_id = session.get("active_org_id")
         if active_org_id is not None and not any(org["id"] == int(active_org_id) for org in orgs):
             active_org_id = None
         role_key = None
         permissions: list[str] = []
         if active_org_id is not None:
-            role_key = await portal.get_membership(conn, int(active_org_id), telegram_id)
-            permissions = await portal.member_permissions(conn, int(active_org_id), telegram_id)
+            role_key = await portal.get_membership(conn, int(active_org_id), user_id,
+                                                   platform=platform)
+            permissions = await _permissions(conn, session)
         return {
             "authenticated": True,
-            "telegram_id": telegram_id,
+            "platform": platform,
+            "user_id": user_id if user_id <= 2**53 - 1 else str(user_id),
+            "telegram_id": user_id,
             # Почта показывается только в своём кабинете; у старых аккаунтов
             # её нет — клиент подставляет «—».
-            "email": await portal.get_account_email(conn, telegram_id),
-            "display_name": (await portal.get_profile(conn, telegram_id) or {}).get(
+            "email": await portal.get_account_email(conn, user_id, platform=platform),
+            "display_name": (await portal.get_profile(conn, user_id, platform=platform) or {}).get(
                 "display_name"
             ),
             "avatar_url": (
-                AVATAR_URL if await cached_avatar(conn, telegram_id, metadata_only=True) else None
+                AVATAR_URL if await _avatar(conn, platform, user_id, metadata_only=True) else None
             ),
             "orgs": orgs,
             "active_org_id": active_org_id,
@@ -392,52 +462,111 @@ def create_app(
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         data = await _fetch(db_api.get_health)
-        return {**data, "database": str(resolved)}
+        return {**data, "database": "data/bot.db"}
 
     # --- Аккаунт и сессии --------------------------------------------------
 
     @app.post("/api/auth/register")
-    async def register(body: RegisterBody, response: Response) -> dict[str, Any]:
+    async def register(body: RegisterBody, request: Request, response: Response) -> dict[str, Any]:
+        platform = body.platform
+        code = (body.code or "").strip().upper()
+        try:
+            raw_id = body.telegram_id if body.user_id is None else body.user_id
+            user_id = portal.normalize_telegram_id(raw_id)
+            if user_id >= (2_000_000_000 if platform == "vk" else 2**63):
+                raise ValueError
+            if body.user_id is not None:
+                if platform != "vk":
+                    raise ValueError
+                if (body.telegram_id is not None
+                        and portal.normalize_telegram_id(body.telegram_id) != user_id):
+                    raise ValueError
+        except (ValueError, portal.PortalError) as exc:
+            raise HTTPException(400, "некорректный ID пользователя") from exc
+        limits = [(24, f"register:ip:{_ip(request)}"), (6, f"register:{platform}:{user_id}")]
+        if platform == "vk" and code:
+            limits.append((6, f"portal:code:{code}"))
+        _limit(*limits)
         async with db_api.open_db_rw(resolved) as conn:
             try:
                 email = portal.normalize_email(body.email)
-                await portal.register_account(conn, body.telegram_id, email, body.password)
-                orgs = await portal.list_orgs(conn, body.telegram_id)
-                token = await portal.create_session(
-                    conn,
-                    body.telegram_id,
-                    active_org_id=orgs[-1]["id"] if orgs else None,
-                )
+                if platform == "vk":
+                    if not code:
+                        raise portal.PortalError("code_required", "нужен адресный код из лички VK")
+                    token = await portal.register_vk_account(
+                        conn, user_id, email, body.password, code,
+                    )
+                else:
+                    await portal.register_account(conn, user_id, email, body.password)
+                    orgs = await portal.list_orgs(conn, user_id)
+                    token = await portal.create_session(
+                        conn, user_id, active_org_id=orgs[-1]["id"] if orgs else None,
+                    )
             except portal.PortalError as exc:
                 status = 409 if exc.code in {"account_exists", "email_exists"} else 400
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
+            if old := session_token(request):
+                await portal.destroy_session(conn, old, platform=None)
+        response.headers["Cache-Control"] = "no-store"
         set_session_cookie(
             response,
             token,
             secure=app.state.secure_cookies,
             max_age=portal.SESSION_TTL,
         )
-        return {"authenticated": True, "telegram_id": body.telegram_id, "email": email}
+        payload = {"authenticated": True, "telegram_id": user_id, "email": email}
+        if platform == "vk":
+            payload.update(platform=platform, user_id=user_id)
+        return payload
 
     @app.post("/api/auth/login")
     async def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
+        _limit((48, f"login:ip:{_ip(request)}"))
         async with db_api.open_db_rw(resolved) as conn:
             try:
                 identifier = portal.login_identifier(body.login, body.telegram_id, body.email)
-                telegram_id = await portal.authenticate(conn, identifier, body.password)
+                platform = body.platform
+                if isinstance(identifier, str) and identifier.lower().startswith("vk:"):
+                    if platform == "telegram" or "@" in identifier:
+                        raise portal.PortalError("bad_login", "некорректный VK ID")
+                    platform, identifier = "vk", identifier[3:].strip()
+                if isinstance(identifier, str) and portal.looks_like_email(identifier):
+                    try:
+                        email = portal.normalize_email(identifier)
+                    except portal.PortalError as exc:
+                        raise portal.PortalError(
+                            "bad_credentials", "неверный id или пароль",
+                        ) from exc
+                    async with conn.execute(
+                        "SELECT platform, telegram_id FROM portal_accounts WHERE lower(email) = ?",
+                        (email,),
+                    ) as cur:
+                        account = await cur.fetchone()
+                    if account is None or (
+                        platform is not None and platform != account["platform"]
+                    ):
+                        raise portal.PortalError("bad_credentials", "неверный id или пароль")
+                    platform, identifier = account["platform"], account["telegram_id"]
+                platform = platform or "telegram"
+                user_id = await portal.resolve_login(conn, identifier, platform=platform)
+                if user_id >= 2**63:
+                    raise portal.PortalError("bad_credentials", "неверный id или пароль")
+                _limit((12, f"login:{platform}:{user_id}"))
+                await portal.authenticate(conn, user_id, body.password, platform=platform)
             except portal.PortalError as exc:
                 status = 400 if exc.code == "bad_login" else 401
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
             old = session_token(request)
             if old:
-                await portal.destroy_session(conn, old)
-            orgs = await portal.list_orgs(conn, telegram_id)
+                await portal.destroy_session(conn, old, platform=None)
+            orgs = await portal.list_orgs(conn, user_id, platform=platform)
             token = await portal.create_session(
-                conn, telegram_id, active_org_id=orgs[-1]["id"] if orgs else None
+                conn, user_id, active_org_id=orgs[-1]["id"] if orgs else None, platform=platform,
             )
-            session = await portal.resolve_session(conn, token)
+            session = await portal.resolve_session(conn, token, platform=None)
             assert session is not None
             payload = await _me_payload(conn, session)
+        response.headers["Cache-Control"] = "no-store"
         set_session_cookie(
             response,
             token,
@@ -451,8 +580,9 @@ def create_app(
         token = session_token(request)
         if token:
             async with db_api.open_db_rw(resolved) as conn:
-                await portal.destroy_session(conn, token)
+                await portal.destroy_session(conn, token, platform=None)
         clear_session_cookie(response)
+        response.headers["Cache-Control"] = "no-store"
         return {"authenticated": False}
 
     @app.get("/api/auth/me")
@@ -470,29 +600,29 @@ def create_app(
             raise HTTPException(status_code=503, detail="база данных не найдена: data/bot.db")
         async with db_api.open_db(resolved) as conn:
             session = await _require_session(conn, request)
-            photo = await cached_avatar(conn, int(session["telegram_id"]))
+            photo = await _avatar(conn, session["platform"], session["telegram_id"])
         headers = {"Cache-Control": "private, no-store"}
         if not isinstance(photo, bytes):
             return Response(status_code=204, headers=headers)
         return Response(photo, media_type="image/jpeg", headers=headers)
 
     @app.post("/api/auth/redeem")
-    async def redeem(body: RedeemBody, request: Request) -> dict[str, Any]:
+    async def redeem(body: RedeemBody, request: Request, response: Response) -> dict[str, Any]:
         """Погасить код подключения или приглашения и войти в организацию."""
         async with db_api.open_db_rw(resolved) as conn:
             session = await _require_session(conn, request)
+            user_id, platform = session["telegram_id"], session["platform"]
+            code = body.code.strip().upper()
+            _limit((24, f"redeem:ip:{_ip(request)}"), (6, f"redeem:{platform}:{user_id}"),
+                   (6, f"portal:code:{code}"))
             try:
-                result = await portal.redeem_code(conn, body.code, session["telegram_id"])
+                result = await portal.redeem_code(conn, code, user_id, platform=platform)
+                await portal.select_org(conn, session["token"], int(result["org"]["id"]),
+                                        user_id, platform=platform)
             except portal.PortalError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            await portal.select_org(
-                conn,
-                session["token"],
-                int(result["org"]["id"]),
-                session["telegram_id"],
-            )
-            session = await portal.resolve_session(conn, session["token"])
-            assert session is not None
+            session = await _require_session(conn, request)
+            response.headers["Cache-Control"] = "no-store"
             return {**await _me_payload(conn, session), "redeemed": result}
 
     # --- Организации, роли, участники --------------------------------------
@@ -501,18 +631,22 @@ def create_app(
     async def orgs(request: Request) -> dict[str, Any]:
         async with db_api.open_db_rw(resolved) as conn:
             session = await _require_session(conn, request)
-            items = await portal.list_orgs(conn, session["telegram_id"])
+            items = await portal.list_orgs(
+                conn, session["telegram_id"], platform=session["platform"],
+            )
         return {"total": len(items), "items": items}
 
     @app.post("/api/orgs")
     async def create_org(body: OrgBody, request: Request) -> dict[str, Any]:
         async with db_api.open_db_rw(resolved) as conn:
             session = await _require_session(conn, request)
+            user_id, platform = session["telegram_id"], session["platform"]
             try:
-                org = await portal.create_org(conn, session["telegram_id"], body.name)
+                org = await portal.create_org(conn, user_id, body.name, platform=platform)
+                await portal.select_org(conn, session["token"], int(org["id"]), user_id,
+                                        platform=platform)
             except portal.PortalError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            await portal.select_org(conn, session["token"], int(org["id"]), session["telegram_id"])
         return {**org, "active": True}
 
     @app.patch("/api/orgs/{org_id}")
@@ -522,7 +656,7 @@ def create_app(
             session = await _require_session(conn, request)
             try:
                 org = await portal.rename_org(
-                    conn, org_id, session["telegram_id"], body.name
+                    conn, org_id, session["telegram_id"], body.name, platform=session["platform"],
                 )
             except portal.PortalError as exc:
                 status = 403 if exc.code == "forbidden" else 400
@@ -534,16 +668,17 @@ def create_app(
         async with db_api.open_db_rw(resolved) as conn:
             session = await _require_session(conn, request)
             try:
-                await portal.select_org(conn, session["token"], org_id, session["telegram_id"])
+                await portal.select_org(conn, session["token"], org_id, session["telegram_id"],
+                                        platform=session["platform"])
             except portal.PortalError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
-            session = await portal.resolve_session(conn, session["token"])
-            assert session is not None
+            session = await _require_session(conn, request)
             return await _me_payload(conn, session)
 
     async def _require_member(conn: Any, request: Request, org_id: int) -> dict[str, Any]:
         session = await _require_session(conn, request)
-        if await portal.get_membership(conn, org_id, session["telegram_id"]) is None:
+        if await portal.get_membership(conn, org_id, session["telegram_id"],
+                                       platform=session["platform"]) is None:
             raise HTTPException(status_code=403, detail="нет доступа к организации")
         return session
 
@@ -553,11 +688,12 @@ def create_app(
             session = await _require_member(conn, request, org_id)
             try:
                 await portal.ensure_permission(
-                    conn, org_id, session["telegram_id"], portal.PERM_MEMBERS
+                    conn, org_id, session["telegram_id"], portal.PERM_MEMBERS,
+                    platform=session["platform"],
                 )
             except portal.PortalError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
-            items = await portal.members(conn, org_id)
+            items = await portal.members(conn, org_id, include_platform=True)
         return {"total": len(items), "items": items}
 
     @app.get("/api/orgs/{org_id}/roles")
@@ -587,6 +723,7 @@ def create_app(
                     body.key,
                     body.name,
                     body.perms,
+                    platform=session["platform"],
                 )
             except portal.PortalError as exc:
                 status = 403 if exc.code == "forbidden" else 400
@@ -594,25 +731,31 @@ def create_app(
         return role
 
     @app.post("/api/orgs/{org_id}/invite-codes")
-    async def invite_code(org_id: int, body: InviteBody, request: Request) -> dict[str, Any]:
+    async def invite_code(
+        org_id: int, body: InviteBody, request: Request, response: Response,
+    ) -> dict[str, Any]:
         """Код входа в эту организацию с выбранной ролью (для человека с аккаунтом)."""
         async with db_api.open_db_rw(resolved) as conn:
             session = await _require_member(conn, request, org_id)
             try:
                 code = await portal.create_invite_code(
-                    conn, org_id, session["telegram_id"], body.role_key
+                    conn, org_id, session["telegram_id"], body.role_key,
+                    platform=session["platform"],
                 )
             except portal.PortalError as exc:
                 status = 403 if exc.code == "forbidden" else 400
                 raise HTTPException(status_code=status, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
         return code
 
     @app.get("/api/orgs/{org_id}/chats")
     async def org_chats(org_id: int, request: Request) -> dict[str, Any]:
-        async with db_api.open_db_rw(resolved) as conn:
+        async def call(conn: Any) -> dict[str, Any]:
             await _require_member(conn, request, org_id)
-        items = await _fetch(lambda conn: db_api.list_chats(conn, org_id=org_id))
-        return {"total": len(items), "items": items}
+            items = await db_api.list_chats(conn, org_id=org_id)
+            return {"total": len(items), "items": items}
+
+        return await _fetch(call)
 
     # --- Чтение для дашборда (org-скоупинг по сессии) ----------------------
 
@@ -670,13 +813,13 @@ def create_app(
         after: str | None = None,
     ):
         async def call(conn: Any) -> dict[str, Any]:
-            org_id, scoped = await _read_scope(conn, request, READ_PERMISSIONS["quarantine"])
+            org_id, _ = await _read_scope(conn, request, READ_PERMISSIONS["quarantine"])
             data = await db_api.list_quarantine(
                 conn,
                 limit=limit,
                 offset=offset,
                 after=after,
-                org_id=org_id if scoped else None,
+                org_id=org_id,
             )
             return events_view(data)
 
@@ -758,7 +901,8 @@ def create_app(
         return await _fetch(call)
 
     # Статику монтируем последней: маршруты /api/* имеют приоритет.
-    app.mount("/", SiteFiles(directory=SITE_DIR, html=True, db_path=resolved), name="site")
+    if serve_site:
+        app.mount("/", SiteFiles(directory=SITE_DIR, html=True, db_path=resolved), name="site")
     return app
 
 

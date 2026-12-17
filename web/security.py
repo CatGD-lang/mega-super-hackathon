@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hmac
 import secrets
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -32,6 +33,33 @@ _BASE_SECURITY_HEADERS: dict[str, str] = {
     "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
 }
 _HSTS_HEADER = ("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+
+
+class PortalAttempts:
+    """Bound pre-auth work in the inline worker, without retaining raw codes or IPs."""
+
+    WINDOW = 60
+    MAX_KEYS = 32_768
+
+    def __init__(self) -> None:
+        self._key = secrets.token_bytes(32)
+        self._window = -1
+        self._counts: dict[bytes, int] = {}
+
+    def allow(self, *checks: tuple[int, str]) -> bool:
+        window = int(time.monotonic()) // self.WINDOW
+        if window != self._window:
+            self._counts.clear()
+            self._window = window
+        keys = [(limit, hmac.digest(self._key, value.encode(), "sha256"))
+                for limit, value in checks]
+        if any(self._counts.get(key, 0) >= limit for limit, key in keys):
+            return False
+        if len(self._counts) + sum(key not in self._counts for _, key in keys) > self.MAX_KEYS:
+            return False
+        for _, key in keys:
+            self._counts[key] = self._counts.get(key, 0) + 1
+        return True
 
 
 # --- CSRF (double-submit) ----------------------------------------------------

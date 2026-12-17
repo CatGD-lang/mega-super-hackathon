@@ -152,9 +152,11 @@ class CrossOriginGuard:
         csrf: bool = False,
         allowed: set[str] | None = None,
         csrf_paths: set[str] | frozenset[str] | None = None,
+        require_origin: bool = False,
     ) -> None:
         self.app = app
         self.csrf = csrf
+        self.require_origin = require_origin
         self.allowed = allowed
         # Пути, на которых CSRF-cookie выдаётся даже при выключенном общем
         # toggle: иначе форма, требующая CSRF всегда, не получит токен.
@@ -167,6 +169,10 @@ class CrossOriginGuard:
         headers = _header_map(scope)
         if scope.get("method") in self.UNSAFE:
             origin = headers.get("origin")
+            internal_feed = scope.get("path") == WEBHOOK_PATH
+            if self.require_origin and not internal_feed and not origin:
+                await _deny(send, 403, "недопустимый Origin")
+                return
             if origin is not None and not origin_allowed(
                 origin, headers.get("host"), allowed=self.allowed
             ):
@@ -174,7 +180,7 @@ class CrossOriginGuard:
                 await _deny(send, 403, "недопустимый Origin")
                 return
             # The internal feed webhook has its own mandatory service credential.
-            if self.csrf and scope.get("path") != WEBHOOK_PATH and not self._csrf_ok(headers):
+            if self.csrf and not internal_feed and not self._csrf_ok(headers):
                 logger.warning("отклонён запрос без CSRF-пары: %s", scope.get("path"))
                 await _deny(send, 403, "нужен CSRF-токен")
                 return
@@ -193,9 +199,9 @@ class CrossOriginGuard:
         async def send_wrapper(message: dict[str, Any]) -> None:
             if message["type"] == "http.response.start":
                 headers_out = message.setdefault("headers", [])
-                cookie = (f"{CSRF_COOKIE}={token}; Path=/; SameSite=Lax; Max-Age=43200").encode(
-                    "latin-1"
-                )
+                secure = "; Secure" if self.require_origin else ""
+                cookie = (f"{CSRF_COOKIE}={token}; Path=/; SameSite=Lax; Max-Age=43200"
+                          f"{secure}").encode("latin-1")
                 headers_out.append((b"set-cookie", cookie))
             await send(message)
 
@@ -234,6 +240,7 @@ def install(
     csrf: bool = False,
     allowed_origins: set[str] | None = None,
     csrf_paths: set[str] | frozenset[str] | None = None,
+    require_origin: bool = False,
 ) -> None:
     """Подключить инфраструктурные middleware и служебные роуты.
 
@@ -251,6 +258,7 @@ def install(
         csrf=csrf,
         allowed=allowed_origins,
         csrf_paths=csrf_paths,
+        require_origin=require_origin,
     )
     if with_metrics:
         app.include_router(metrics_router())
