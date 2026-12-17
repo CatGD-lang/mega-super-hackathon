@@ -16,7 +16,14 @@ from app.db.vk_storage.operations import SQLiteOperations, operation_key
 from app.db.vk_storage.review import REVIEW_REPLY_TTL
 from app.vk.transport.client import VkParam
 from app.vk.transport.errors import VkAuthError, VkError
-from app.vk.transport.events import CHAT_BASE, ButtonPress, DirectMessagePermission, IncomingMessage
+from app.vk.transport.events import (
+    CHAT_BASE,
+    ButtonPress,
+    DirectMessagePermission,
+    IncomingEdit,
+    IncomingMessage,
+    OutgoingMessage,
+)
 
 _MAX_MESSAGE_UNITS = 4096
 _MAX_PARTS = 16
@@ -170,6 +177,84 @@ class ReplyQueue(_SQLiteStore):
                 method="messages.send", params=body, deadline=deadline, max_attempts=1,
             )
         return True
+
+
+async def observe_outgoing(operations: SQLiteOperations, claim: InboxClaim) -> None:
+    """Settle only an unconfirmed ordinary send; never enable a menu or schedule a delete."""
+    event = claim.event
+    if (
+        type(event) is not OutgoingMessage or event.bot_id != claim.group_id
+        or event.native_peer_id != claim.peer_id or event.native_author_id != -claim.group_id
+        or type(event.random_id) is not int or event.random_id == 0
+        or type(event.cmid) is not int or event.cmid <= 0
+        or type(event.occurred_at) is not int
+    ):
+        return
+
+    def settle(conn: sqlite3.Connection, now: float) -> None:
+        if not SQLiteInbox.owns_in_transaction(conn, now, claim):
+            return
+        row = conn.execute(
+            """SELECT operation_key, params_json FROM vk_operations
+               WHERE group_id = ? AND peer_id = ? AND random_id = ?
+                 AND method = 'messages.send' AND status = 'unknown' AND attempts > 0
+                 AND ? BETWEEN CAST(created_at AS INTEGER) AND deadline
+                 AND ? <= deadline + ?""",
+            (claim.group_id, claim.peer_id, event.random_id, event.occurred_at, now, REPLY_TTL),
+        ).fetchone()
+        if row is not None:
+            params = json.loads(row["params_json"])
+            if (params.get("peer_id") == claim.peer_id and "peer_ids" not in params
+                    and "keyboard" not in params and "attachment" not in params
+                    and params.get("message") == event.text):
+                conn.execute(
+                    """UPDATE vk_operations SET status = 'succeeded', finished_at = ?,
+                       params_json = NULL WHERE group_id = ? AND operation_key = ?""",
+                    (now, claim.group_id, row["operation_key"]),
+                )
+        SQLiteInbox.finish_in_transaction(conn, now, claim)
+
+    await operations._run(settle)
+
+
+async def observe_own_edit(operations: SQLiteOperations, claim: InboxClaim) -> None:
+    """Reconcile observed plain text, not the disposition of keyboards or attachments."""
+    event = claim.event
+    if (
+        type(event) is not IncomingEdit or event.bot_id != claim.group_id
+        or event.native_peer_id != claim.peer_id or event.native_author_id != -claim.group_id
+        or type(event.cmid) is not int or event.cmid <= 0
+        or type(event.update_time) is not int or type(event.occurred_at) is not int
+        or event.update_time <= event.occurred_at
+    ):
+        return
+
+    def settle(conn: sqlite3.Connection, now: float) -> None:
+        if not SQLiteInbox.owns_in_transaction(conn, now, claim):
+            return
+        rows = conn.execute(
+            """SELECT operation_key, status, params_json FROM vk_operations
+               WHERE group_id = ? AND peer_id = ? AND method = 'messages.edit'
+                 AND status IN ('running', 'unknown') AND attempts > 0
+                 AND created_at < ? AND ? <= deadline AND ? <= deadline + ?
+                 AND json_extract(params_json, '$.cmid') = ? LIMIT 2""",
+            (claim.group_id, claim.peer_id, event.update_time, event.update_time, now, REPLY_TTL,
+             event.cmid),
+        ).fetchall()
+        if len(rows) == 1 and rows[0]["status"] == "unknown":
+            params = json.loads(rows[0]["params_json"])
+            if (params.keys() <= {"peer_id", "cmid", "message", "dont_parse_links",
+                                  "disable_mentions"} and params.get("peer_id") == claim.peer_id
+                    and params.get("message") == event.text):
+                # This confirms the observed text only; it does not authorize follow-on effects.
+                conn.execute(
+                    """UPDATE vk_operations SET status = 'succeeded', finished_at = ?,
+                       params_json = NULL WHERE group_id = ? AND operation_key = ?""",
+                    (now, claim.group_id, rows[0]["operation_key"]),
+                )
+        SQLiteInbox.finish_in_transaction(conn, now, claim)
+
+    await operations._run(settle)
 
 
 async def neutral_ack(

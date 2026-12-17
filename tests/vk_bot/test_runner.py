@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from types import SimpleNamespace
 
 import aiosqlite
 import pytest
@@ -47,10 +48,13 @@ from app.vk.transport.events import (
     ClientCapabilities,
     Delivery,
     DirectMessagePermission,
+    IncomingEdit,
     IncomingMessage,
     MemberChange,
+    OutgoingMessage,
     Quote,
     ServiceAction,
+    normalize_batch,
 )
 from app.vk.transport.inbox import CommitResult, PollCommit
 
@@ -270,6 +274,258 @@ async def test_feed_capture_checks_same_scope_and_publishes_once(tmp_path):
             assert remaining[0] == "telegram"
         finally:
             await conn.close()
+
+
+@pytest.mark.parametrize("mode", ["valid", "other_peer", "other_bot", "author", "random_id",
+                                  "no_cmid", "wrong_text", "stale", "pre_dispatch", "menu"])
+async def test_E07_outbound_echo_only_settles_exact_uncertain_plain_send(tmp_path, mode):
+    async def handler(*_args):
+        pytest.fail("Outbound echo reached command handling")
+
+    policy = RuntimePolicy(frozenset({PEER, PEER + 1}), True, True)
+    async with runtime(tmp_path, handler=handler, policy=policy) as (_, workers):
+        operations = workers.operations
+        addressing = {"peer_ids": [PEER]} if mode == "menu" else {"peer_id": PEER}
+        op = await operations.put(7, "candidate", peer_id=PEER, method="messages.send",
+                                  params=addressing | {"message": "confirmation"}, deadline=150)
+        if mode != "pre_dispatch":
+            reservation = await operations.claim(7, ttl_seconds=30)
+            assert await operations.begin_dispatch(reservation)
+            assert await operations.finish(reservation, outcome=OperationStatus.UNKNOWN)
+        event = OutgoingMessage(
+            bot_id=8 if mode == "other_bot" else 7,
+            native_peer_id=PEER + (mode == "other_peer"),
+            native_author_id=15 if mode == "author" else -7,
+            random_id=op.random_id + (mode == "random_id"),
+            cmid=None if mode == "no_cmid" else 5,
+            occurred_at=99 if mode == "stale" else 101,
+            text="other content" if mode == "wrong_text" else "confirmation",
+        )
+        await workers.handle(await ingest(workers, event))
+        expected = {"valid": OperationStatus.SUCCEEDED, "pre_dispatch": OperationStatus.QUEUED}
+        assert (await operations.get(7, "candidate")).status is expected.get(
+            mode, OperationStatus.UNKNOWN,
+        )
+        assert not workers.client.calls
+
+
+def wire_message(kind="message_new", **fields):
+    message_data = {
+        "peer_id": PEER, "from_id": 15, "date": 100, "text": "", "id": 192,
+        "conversation_message_id": 5,
+    } | fields
+    obj = {"message": message_data} if kind == "message_new" else message_data
+    return normalize_batch([{"type": kind, "group_id": 7, "object": obj}],
+                           group_id=7, generation=1, from_ts="40", to_ts="41")
+
+
+@pytest.mark.parametrize("mode", ["match", "stale", "foreign", "keyboard", "ambiguous", "running"])
+async def test_E08_own_edit_only_reconciles_unambiguous_plain_text(tmp_path, mode):
+    async with runtime(tmp_path) as (_, workers):
+        operations = workers.operations
+        params = {"peer_id": PEER, "cmid": 5, "message": "new text"}
+        if mode == "keyboard":
+            params["keyboard"] = "{}"
+        for key in (["edit-1", "edit-2"] if mode == "ambiguous" else ["edit-1"]):
+            await operations.put(7, key, peer_id=PEER, method="messages.edit", params=params,
+                                 deadline=150)
+            claim = await operations.claim(7, method="messages.edit", ttl_seconds=30)
+            assert await operations.begin_dispatch(claim)
+            if mode != "running":
+                assert await operations.finish(claim, outcome=OperationStatus.UNKNOWN)
+        delivery, = wire_message("message_edit", from_id=-7, text="new text", date=90,
+                                 update_time=99 if mode == "stale" else 101,
+                                 conversation_message_id=6 if mode == "foreign" else 5)
+        await workers.handle(await ingest(workers, delivery.event, delivery.delivery_key))
+        expected = {"match": OperationStatus.SUCCEEDED, "running": OperationStatus.RUNNING}
+        assert (await operations.get(7, "edit-1")).status is expected.get(
+            mode, OperationStatus.UNKNOWN,
+        )
+        assert not workers.client.calls
+
+
+async def mark_feed(conn, chat):
+    await conn.execute(
+        "INSERT OR IGNORE INTO portal_orgs(id,name,created_at,owner_telegram_id,owner_platform) "
+        "VALUES (9,'org',1,15,'vk'), (10,'next',1,15,'vk')",
+    )
+    await conn.execute("UPDATE chats SET org_id=9 WHERE chat_id=?", (chat.chat_id,))
+    await conn.execute("INSERT INTO message_feed_groups(chat_id,platform) VALUES (?,'vk')",
+                       (chat.chat_id,))
+    await conn.commit()
+
+
+@pytest.mark.parametrize("attachment,label", [
+    ("video", "Видео VK"), ("doc", "Документ VK"), ("gif", "Анимация VK"),
+    ("audio", "Аудио VK"), ("audio_message", "Голосовое сообщение VK"),
+    ("video_message", "Вложение VK"), ("sticker", "Стикер VK"), ("poll", "Опрос VK"),
+    ("geo", "Место VK"), ("contact", "Вложение VK"), ("dice", "Вложение VK"),
+    ("link", "Ссылка VK"),
+])
+@pytest.mark.parametrize("caption", ["", "caption"])
+async def test_E12_E24_capture_only_safe_attachment_metadata(tmp_path, attachment, label, caption):
+    async with runtime(tmp_path, policy=RuntimePolicy(frozenset({PEER}))) as (path, workers):
+        chat = await workers.store.allocate_chat(PEER, "conversation")
+        async with aiosqlite.connect(path) as conn:
+            await mark_feed(conn, chat)
+            details = {"phone": "5551234", "url": "https://example.test/private", "title": "PII"}
+            fields = ({"geo": {"coordinates": "50.0, 40.0"}} if attachment == "geo" else {
+                "attachments": [{"type": attachment, attachment: details}],
+            })
+            delivery, = wire_message(text=caption, **fields)
+            await workers.handle(await ingest(workers, delivery.event, delivery.delivery_key))
+            assert await conn.execute_fetchall(
+                "SELECT text, is_content_label, media_type, media FROM message_feed",
+            ) == [(caption or label, int(not caption), None, None)]
+            assert not workers.client.calls
+
+
+async def test_T10_vk_original_uses_the_same_global_feed_budget_as_tg(tmp_path):
+    async with runtime(tmp_path) as (path, workers):
+        chat = await workers.store.allocate_chat(PEER, "conversation")
+        async with aiosqlite.connect(path) as conn:
+            await mark_feed(conn, chat)
+            await conn.execute("""WITH RECURSIVE seq(n) AS (
+                SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 20000
+            ) INSERT INTO message_feed(chat_id,message_id,org_id,created_at)
+              SELECT -1001,n,9,n / 2000 FROM seq""")
+            await conn.commit()
+            await workers.handle(await ingest(workers, message()))
+            counts = dict(await conn.execute_fetchall(
+                "SELECT platform, count(*) FROM message_feed GROUP BY platform",
+            ))
+            assert counts == {"telegram": 19900, "vk": 1}
+            assert await conn.execute_fetchall("SELECT total FROM message_feed_budget") == [
+                (sum(counts.values()),),
+            ]
+
+
+async def test_E01_E06_E08_E38_and_rebind_never_rewrite_original(tmp_path):
+    handled = []
+
+    async def handler(claim, chat):
+        handled.append((type(claim.event), chat.peer_kind))
+        return ()
+
+    async with runtime(tmp_path, handler=handler) as (path, workers):
+        chat = await workers.store.allocate_chat(PEER, "conversation")
+        dm = await workers.store.allocate_chat(15, "dm")
+        async with aiosqlite.connect(path) as conn:
+            await mark_feed(conn, chat)
+            await mark_feed(conn, dm)
+            await workers.handle(await ingest(workers, message(text="original"), "original"))
+            await workers.handle(await ingest(workers, message(native_peer_id=15), "private"))
+            assert not wire_message("message_edit", text="foreign edit")
+            own_edit, = wire_message("message_edit", from_id=-7, text="own edit", update_time=101)
+            assert type(own_edit.event) is IncomingEdit
+            await workers.handle(await ingest(workers, own_edit.event, own_edit.delivery_key))
+            await conn.execute("UPDATE chats SET org_id=10 WHERE chat_id=?", (chat.chat_id,))
+            await conn.commit()
+            await workers.handle(await ingest(workers, message(text="replayed"), "new-delivery"))
+            assert await conn.execute_fetchall(
+                "SELECT chat_id, org_id, message_id, text FROM message_feed",
+            ) == [(chat.chat_id, 9, 5, "original")]
+            assert not await conn.execute_fetchall("SELECT * FROM message_feed_edits")
+            assert handled == [(IncomingMessage, "conversation"), (IncomingMessage, "dm"),
+                               (IncomingMessage, "conversation")]
+            install_router(path, workers)
+            for action in ("chat_photo_update", "chat_photo_remove"):
+                delivery, = wire_message(action={"type": action}, text="service")
+                await workers.handle(await ingest(workers, delivery.event, delivery.delivery_key))
+            assert not workers.client.calls
+            assert not await workers.store.recent_events(chat)
+            assert not await conn.execute_fetchall("SELECT * FROM portal_avatars")
+            assert await conn.execute_fetchall("SELECT text FROM message_feed") == [("original",)]
+
+
+async def test_E47_failed_handler_dead_letters_and_continues_without_leaking(tmp_path, caplog):
+    stop, calls = asyncio.Event(), []
+
+    async def handler(claim, _chat):
+        calls.append(claim.delivery_key)
+        if claim.delivery_key == "broken":
+            raise RuntimeError("secret sensitive text")
+        stop.set()
+        return ()
+
+    async with runtime(tmp_path, handler=handler) as (path, workers):
+        for key, cmid in [("broken", 1), ("healthy", 2)]:
+            claim = await ingest(workers, message(cmid=cmid), key)
+            assert await workers.inbox.release_claim(claim)
+        await asyncio.wait_for(workers.process(stop), timeout=2)
+        assert calls == ["broken", "healthy"]
+        assert not workers.client.calls and "secret" not in caplog.text
+        async with aiosqlite.connect(path) as conn:
+            assert await conn.execute_fetchall(
+                "SELECT status, diagnostic, payload FROM vk_inbox ORDER BY delivery_key",
+            ) == [("dead", "processing_failed", None), ("done", None, None)]
+
+
+async def test_T21_shutdown_drains_claim_and_releases_poll_lease(tmp_path, monkeypatch):
+    stop, claimed, poll_waiting, drained = (asyncio.Event() for _ in range(4))
+    closed = []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            closed.append("http")
+
+    class Poller:
+        def __init__(self, _client, inbox, lease):
+            self.inbox = inbox
+            self.lease = lease
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            closed.append("poller")
+
+        async def step(self):
+            cursor = (await self.inbox.poll_state(self.lease)).cursor
+            result = await self.inbox.commit(self.lease, PollCommit(
+                cursor, "41", (Delivery("durable", PEER, message()),),
+            ))
+            assert result is CommitResult.COMMITTED
+            try:
+                poll_waiting.set()
+                await asyncio.Future()
+            finally:
+                closed.append("request")
+
+    async def handle(self, claim):
+        claimed.set()
+        await stop.wait()
+        assert await self.inbox.finish(claim)
+        drained.set()
+
+    async def ready(*_args):
+        return SimpleNamespace(configured=True)
+
+    monkeypatch.setattr(runner.aiohttp, "ClientSession", lambda **_kw: Session())
+    monkeypatch.setattr(runner, "VkClient", lambda *_args: Client())
+    monkeypatch.setattr(runner, "LongPoll", Poller)
+    monkeypatch.setattr(runner, "probe_readiness", ready)
+    monkeypatch.setattr(Workers, "handle", handle)
+    async with runtime(tmp_path) as (path, _):
+        config = VKConfig(enabled=True, group_id=7, token="fixture", database_path=path)
+        task = asyncio.create_task(run_vk(config, RuntimePolicy(), stop))
+        try:
+            await asyncio.wait_for(asyncio.gather(claimed.wait(), poll_waiting.wait()), timeout=3)
+        finally:
+            stop.set()
+            assert await asyncio.wait_for(task, timeout=3) == 0
+        assert drained.is_set() and closed == ["request", "poller", "http"]
+        inbox = SQLiteInbox(path)
+        lease = await inbox.acquire(7, ttl_seconds=10)
+        assert lease is not None
+        try:
+            assert (await inbox.poll_state(lease)).cursor.ts == "41"
+            assert await inbox.claim(7, ttl_seconds=10) is None
+        finally:
+            await inbox.release(lease)
 
 
 async def test_ack_is_neutral_expiring_and_respects_auth_revocation(tmp_path):

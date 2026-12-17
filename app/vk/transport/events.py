@@ -163,10 +163,13 @@ def _digest(*parts: object) -> str:
 
 def _media(data: dict) -> tuple[MediaRef, ...]:
     attachments = data.get("attachments")
-    if not isinstance(attachments, list):
-        return ()
     refs = []
-    for item in attachments[:MAX_ATTACHMENTS]:
+    # VK also sends locations as a top-level object. Never retain the coordinates.
+    if isinstance(data.get("geo"), dict) and data["geo"]:
+        refs.append(MediaRef("geo"))
+    if not isinstance(attachments, list):
+        return tuple(refs)
+    for item in attachments[:MAX_ATTACHMENTS - len(refs)]:
         kind = _tag(item.get("type")) if isinstance(item, dict) else None
         if kind is None:
             continue

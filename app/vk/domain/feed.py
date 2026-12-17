@@ -14,6 +14,19 @@ from app.db.vk_storage.scoped import ChatRef
 from app.services.feed_policy import RETENTION_SECONDS
 from app.vk.transport.events import IncomingMessage
 
+_ATTACHMENT_LABELS = {
+    "photo": "Фото VK", "video": "Видео VK", "doc": "Документ VK",
+    "gif": "Анимация VK", "audio": "Аудио VK", "audio_message": "Голосовое сообщение VK",
+    "sticker": "Стикер VK", "poll": "Опрос VK", "geo": "Место VK", "link": "Ссылка VK",
+}
+
+
+def _attachment_label(event: IncomingMessage) -> str:
+    # Never echo URLs, filenames, profile details, or an unrecognized wire type.
+    return " · ".join(dict.fromkeys(
+        _ATTACHMENT_LABELS.get(ref.kind, "Вложение VK") for ref in event.media_refs
+    ))
+
 
 @dataclass(frozen=True, slots=True)
 class FeedNotice:
@@ -51,7 +64,7 @@ class FeedCapture(_SQLiteStore):
         reply = event.reply
         if reply is not None and reply.native_peer_id != event.native_peer_id:
             reply = None
-        has_media = bool(event.media_refs)
+        label = "" if event.text else _attachment_label(event)
 
         def insert(conn: sqlite3.Connection, now: float) -> FeedNotice | None:
             if (not now - RETENTION_SECONDS < event.occurred_at <= now + 60
@@ -71,9 +84,9 @@ class FeedCapture(_SQLiteStore):
                    ON CONFLICT(platform, chat_id, message_id) DO NOTHING RETURNING org_id""",
                 (
                     event.cmid, event.native_author_id, event.occurred_at,
-                    event.text or ("Вложение VK" if has_media else ""),
+                    event.text or label,
                     reply.cmid if reply else None, reply.native_author_id if reply else None,
-                    event.global_id, int(not event.text and has_media),
+                    event.global_id, int(bool(label)),
                     chat.chat_id, self._bot_id, event.native_peer_id,
                 ),
             ).fetchone()

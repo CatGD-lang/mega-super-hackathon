@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import random
@@ -41,6 +42,8 @@ from app.vk.domain.delivery import (
     ReviewNotice,
     delivered_cmid,
     neutral_ack,
+    observe_outgoing,
+    observe_own_edit,
     reply_key,
 )
 from app.vk.domain.effects import (
@@ -90,7 +93,9 @@ from app.vk.transport.events import (
     CHAT_BASE,
     ButtonPress,
     DirectMessagePermission,
+    IncomingEdit,
     IncomingMessage,
+    OutgoingMessage,
     ServiceAction,
 )
 from app.vk.transport.inbox import PollLease
@@ -277,6 +282,15 @@ class Workers:
         if not await self.inbox.owns_claim(claim):
             return
         kind = self._peer_kind(claim)
+        if isinstance(event, (OutgoingMessage, IncomingEdit)):
+            own_dm = self.policy.direct_messages and 0 < claim.peer_id < CHAT_BASE
+            if self.policy.commands and (kind == "conversation" or own_dm):
+                observe = (
+                    observe_outgoing if isinstance(event, OutgoingMessage) else observe_own_edit
+                )
+                await observe(self.operations, claim)
+            await self.inbox.finish(claim)
+            return
         if isinstance(event, DirectMessagePermission):
             if kind == "dm" and await self.replies.observe_dm_permission(claim):
                 self._dm_denials.pop(claim.peer_id, None)
@@ -527,10 +541,14 @@ class Workers:
                 await asyncio.wait_for(self.handle(claim), _HANDLER_TIMEOUT)
             except VkAuthError:
                 raise
-            except (asyncio.TimeoutError, VkError, ValueError):
+            except (sqlite3.Error, MemoryError):
+                # Infrastructure failures must stop the worker rather than discard input.
+                raise
+            except Exception:
                 # Do not retry a command after a potentially committed local action.
                 await self.inbox.finish(claim, failed=True)
-                logger.warning("VK: inbox handler did not finish normally")
+                request_id = hashlib.sha256(claim.delivery_key.encode()).hexdigest()[:12]
+                logger.warning("VK: inbox handler did not finish normally (request=%s)", request_id)
 
     async def send(self, stop: asyncio.Event) -> None:
         while not stop.is_set():

@@ -246,8 +246,9 @@ class Moderator:
             text=event.text, normalized=normalized, urls=urls, chat_id=chat.chat_id,
             forwarded=forwarded if event.forwards else None,
         ))
-        duplicate = self._dedup.is_duplicate(
-            chat.chat_id, user.user_id, " ".join((normalized, *urls)),
+        fingerprint = " ".join((normalized, *urls)).strip()
+        duplicate = bool(fingerprint) and self._dedup.is_duplicate(
+            chat.chat_id, user.user_id, f"vk:{chat.bot_id}:{settings.org_id}:{fingerprint}",
         )
         plan = plan_moderation(
             settings, verdict, active_warnings=warnings, duplicate=duplicate,

@@ -92,7 +92,7 @@ async def test_allow_and_admin_exclusion_precede_analysis(setup):
     msg = replace(MESSAGE, media_refs=(MediaRef("link", url="https://example.test"),))
     outcome = await moderator.handle(msg, chat, delivery_key="two")
     assert outcome.verdict.action is VerdictAction.ALLOW
-    assert manager.calls[0].urls == ("https://example.test",)
+    assert (manager.calls[0].text, manager.calls[0].urls) == ("example", ("https://example.test",))
     assert not await store.recent_events(chat)
 
 
@@ -154,6 +154,28 @@ async def test_whitelist_force_immunity_and_no_edit_effects(setup):
     assert result.review_event_id and not result.warning_recorded and result.delete is None
     edit = IncomingEdit(bot_id=101, native_peer_id=PEER, native_author_id=18, cmid=8)
     assert (await moderator.handle(edit, chat, delivery_key="edit")).skipped == "unsupported_event"
+
+
+async def test_T18_analyzer_dedup_does_not_cross_org_rebind(setup, tmp_path):
+    store, chat = setup
+    moderator = Moderator(store, Analyzer(BLOCK), directory=Directory(), clock=lambda: NOW)
+    first = await moderator.handle(MESSAGE, chat, delivery_key="before")
+    assert first.warning_recorded
+    conn = await connect(tmp_path / "vk.db")
+    try:
+        await conn.execute(
+            "INSERT INTO portal_orgs(id, owner_telegram_id, name, created_at) "
+            "VALUES (2, 2, 'y', 1)",
+        )
+        await conn.execute("UPDATE chats SET org_id = 2 WHERE chat_id = ?", (chat.chat_id,))
+        await conn.commit()
+    finally:
+        await conn.close()
+    second = await moderator.handle(replace(MESSAGE, cmid=8), chat, delivery_key="after")
+    assert second.warning_recorded
+    assert await store.get_event(chat, first.event_id) is None
+    event, = await store.recent_events(chat)
+    assert event.id == second.event_id
 
 
 async def test_first_observation_requires_trust_and_does_not_add_a_strike(setup):
