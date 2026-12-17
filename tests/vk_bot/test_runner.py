@@ -1349,7 +1349,7 @@ async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name
                     if outcome == "rebound":
                         assert await workers.store.get_event(chat, event.id) is None
                     bans = await workers.store.active_punishments(chat, subject, now=100)
-                    until = 220 if explicit else 280
+                    until = 220 if explicit else None
                     assert [ban.until for ban in bans] == ([] if outcome in expected else [until])
                     if outcome in {"rejoined", "revoked", "join_mismatch"}:
                         workers.clock.now = 104

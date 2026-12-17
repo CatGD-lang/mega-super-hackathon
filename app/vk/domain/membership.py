@@ -253,21 +253,41 @@ class Directory:
             before = await self._store.get_chat(chat)
             if before is None or not before.enabled:
                 return None
-            data = await self._client.call("utils.resolveScreenName", {"screen_name": username})
-            if (not isinstance(data, dict) or data.get("type") != "user"
-                    or not is_human(data.get("object_id"))):
-                return None
-            target = UserRef("vk", data["object_id"])
+            cached = await self._store.unique_nickname(chat, username)
+            if cached is not None and await self._matches_nickname(cached, username):
+                target = cached
+            else:
+                data = await self._client.call("utils.resolveScreenName", {"screen_name": username})
+                if (not isinstance(data, dict) or data.get("type") != "user"
+                        or not is_human(data.get("object_id"))):
+                    return None
+                target = UserRef("vk", data["object_id"])
             if await self.member(chat, target) is None:
                 return None
             after = await self._store.get_chat(chat)
             if after is None or not after.enabled or after.org_id != before.org_id:
                 return None
+            if target != cached:
+                await self._store.remember_nickname(chat, target, username, org_id=before.org_id)
             return target
         except VkAuthError:
             raise
         except (ScopeError, aiosqlite.Error, VkError):
             return None
+
+    async def _matches_nickname(self, target: UserRef, username: str) -> bool:
+        if not is_human(target.user_id):
+            return False
+        data = await self._client.call("users.get", {
+            "user_ids": target.user_id, "fields": "screen_name",
+            "from_group_id": self._store.bot_id,
+        })
+        if not isinstance(data, list) or len(data) != 1 or not isinstance(row := data[0], dict):
+            return False
+        name = row.get("screen_name")
+        return (type(row.get("id")) is int and row["id"] == target.user_id
+                and "deactivated" not in row and "error" not in row
+                and isinstance(name, str) and name.lower() == username.lower())
 
     async def _role(self, chat: ChatRef, user: UserRef, member: Member | None) -> Access:
         if member is None or member.is_message_request:

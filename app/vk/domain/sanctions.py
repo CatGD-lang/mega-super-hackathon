@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app.commands import Access
+from app.db.incident_text_store import clip_text
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.moderation import MUTE_APPLIED, _chat, _check_message, write_mute
 from app.db.vk_storage.scoped import ChatRef, UserRef
@@ -83,13 +84,18 @@ class ManualSanctions(_SQLiteStore):
                        VALUES ('vk', ?, ?, ?, ?, 'allow', 0, '[]', ?, 'manual', ?) RETURNING id""",
                     (chat.bot_id, chat.chat_id, expected_org, uid, tag, int(now)),
                 ).fetchone()[0]
+                if name == "kick" and (reason := clip_text(args.reason)):
+                    conn.execute(
+                        """INSERT INTO incident_texts(platform, event_id, chat_id, text, created_at)
+                           VALUES ('vk', ?, ?, ?, ?)""",
+                        (event_id, chat.chat_id, reason, int(now)),
+                    )
                 if mute:
-                    duration = row["mute_duration"] if args.duration is None else args.duration
                     write_mute(conn, now, chat, expected_org, target=uid, actor=actor.user_id,
-                               event_id=event_id, duration=duration)
+                               event_id=event_id, duration=args.duration or 0)
                     reply = MUTE_APPLIED
                 else:
-                    duration = row["ban_duration"] if args.duration is None else args.duration
+                    duration = args.duration
                     until = (int(now) + duration if duration else 0) if ban else None
                     intent = SanctionIntent(claim.delivery_key, chat, expected_org, args.target,
                                              actor=actor, audit=(event_id, f"manual_{name}"),

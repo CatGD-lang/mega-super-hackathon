@@ -13,7 +13,7 @@ from app.db.vk_storage.moderation import _chat
 from app.db.vk_storage.operations import Operation, SQLiteOperations, operation_key
 from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.services.rating import RatingSettings, Sanction, score
-from app.vk.domain.commands import RatingSetting, TargetArgs
+from app.vk.domain.commands import MAX_USER, NOT_FOUND, RatingSetting, TargetArgs
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.membership import Directory, is_human, matches_event
 from app.vk.transport.events import IncomingMessage, MemberChange
@@ -95,21 +95,26 @@ class ChatRating(_SQLiteStore):
 
     async def lookup(
         self, event: IncomingMessage, chat: ChatRef, args: TargetArgs,
+        *, directory: Directory, expected_org: int | None,
     ) -> tuple[str, ...]:
         if not self._matches(event, chat):
             return ()
+        target = args.target
+        if not isinstance(target, UserRef) or target.platform != "vk":
+            return ("Укажите VK ID или ответьте на сообщение участника.",)
+        if type(target.user_id) is not int or not 0 < target.user_id <= MAX_USER:
+            return (NOT_FOUND,)
+        if args.member_hint and await directory.member(chat, target) is None:
+            return (NOT_FOUND,)
 
         def read(conn: sqlite3.Connection, now: float) -> tuple[str, ...]:
             settings = _settings(conn, chat)
             if settings is None or not settings.lookup:
                 return ("Запрос рейтинга в этой беседе выключен.",)
-            target = args.target
-            if not isinstance(target, UserRef) or target.platform != "vk":
-                return ("Укажите VK ID или ответьте на сообщение участника.",)
-            if not is_human(target.user_id):
-                return ("Не удалось определить участника в этой беседе.",)
             row = _chat(conn, chat)
-            return _scores(conn, chat, row["org_id"], target.user_id) if row is not None else ()
+            if row is None or row["org_id"] != expected_org:
+                return ()
+            return _scores(conn, chat, expected_org, target.user_id)
 
         return await self._run(read, write=False)
 

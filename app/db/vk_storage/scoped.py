@@ -431,6 +431,33 @@ class ScopedStore:
     async def find_user(self, chat: ChatRef, username: str) -> SeenUser | None:
         return await self._run(chat, lambda c: self._seen_users.find_by_username(c, username))
 
+    async def unique_nickname(self, chat: ChatRef, username: str) -> UserRef | None:
+        async def read(chat_id: int) -> UserRef | None:
+            async with self._conn.execute(
+                "SELECT user_id FROM seen_users WHERE platform = 'vk' AND chat_id = ? "
+                "AND username = ? COLLATE NOCASE LIMIT 2", (chat_id, username),
+            ) as cursor:
+                rows = await cursor.fetchall()
+            return UserRef("vk", rows[0][0]) if len(rows) == 1 else None
+
+        return await self._run(chat, read)
+
+    async def remember_nickname(
+        self, chat: ChatRef, user: UserRef, username: str, *, org_id: int | None,
+    ) -> None:
+        async def write(chat_id: int) -> None:
+            # A directory lookup is not a new message or join. Only enrich an existing row.
+            await self._conn.execute(
+                """UPDATE seen_users SET username = ?
+                   WHERE platform = 'vk' AND chat_id = ? AND user_id = ?
+                   AND EXISTS (SELECT 1 FROM chats WHERE platform = 'vk' AND chat_id = ?
+                               AND bot_id = ? AND enabled = 1 AND org_id IS ?)""",
+                (username, chat_id, self._user(user), chat_id, chat.bot_id, org_id),
+            )
+            await self._conn.commit()
+
+        await self._run(chat, write)
+
     async def add_warning(
         self,
         chat: ChatRef,

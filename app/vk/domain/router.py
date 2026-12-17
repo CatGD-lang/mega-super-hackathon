@@ -213,11 +213,16 @@ class Router:
                     return await self._rules.get(source, claim.group_id)
                 if parsed.name == "setrules":
                     assert parsed.args is None or isinstance(parsed.args, str)
+                    if parsed.args == "":
+                        return await self._rules.get(source, claim.group_id, status_only=True)
                     await self._rules.change(claim, source, parsed.args)
                     return ()
             if self._rating is not None:
                 if parsed.name == "rating" and isinstance(parsed.args, TargetArgs):
-                    return await self._rating.lookup(message, source, parsed.args)
+                    return await self._rating.lookup(
+                        message, source, parsed.args, directory=self._directory,
+                        expected_org=settings.org_id,
+                    )
                 if parsed.name == "ratingsettings" and isinstance(parsed.args, RatingSetting):
                     return await self._rating.configure(claim, source, parsed.args)
             if self._warnings is not None and (

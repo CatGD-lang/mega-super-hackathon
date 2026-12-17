@@ -27,6 +27,7 @@ from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, ScopeErro
 from app.middlewares.throttle import DEFAULT_INTERVAL, DEFAULT_MAX_KEYS
 from app.services.branding import DEFAULT_NAME, normalize_name
 from app.services.chat_rules import CLEAR_WORDS, normalize_text, render_rules_html
+from app.services.reports import normalize_report_reason
 from app.services.review import DEFAULT_REVIEW_TTL
 from app.services.staff import AUDITOR, MODERATOR, parse_role
 from app.texts import ru
@@ -103,6 +104,7 @@ Target = UserRef | NickTarget
 class TargetArgs:
     target: Target | None = None
     operation: str | None = None
+    member_hint: bool = field(default=False, compare=False, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,7 +283,7 @@ def _message_args(name: str, raw: str, event: IncomingMessage, chat: ChatRef) ->
     if name != "unpin" and message is None:
         raise ValueError("reply required")
     if name == "report":
-        return MessageArgs(message, " ".join(raw.split())[:REASON_MAX])
+        return MessageArgs(message, normalize_report_reason(raw))
     if raw:
         raise ValueError("unexpected arguments")
     return MessageArgs(message)
@@ -303,7 +305,12 @@ def _arguments(name: str, raw: str, event: IncomingMessage, chat: ChatRef) -> Ar
         return parse_setting(name, raw)
     if name == "stopword":
         return parse_stopword(raw)
-    if name in {"rating", "me", "status", "staffdel", "un", "unwarn", "unmute", "unban"}:
+    if name == "rating":
+        target = _choose_target(raw, event)
+        return TargetArgs(target, member_hint=(
+            _reply_target(event) is not None or _MENTION.fullmatch(raw) is not None
+        ))
+    if name in {"me", "status", "staffdel", "un", "unwarn", "unmute", "unban"}:
         return TargetArgs(_choose_target(raw, event, optional=name == "me"))
     if name == "staffadd":
         # Locate a standalone role token outside a mention's display label.
@@ -739,7 +746,11 @@ async def dispatch_command(
     try:
         parsed = parse_arguments(match, event, chat)
     except ValueError:
-        return render_plain(_usage(spec))
+        usage = _usage(spec)
+        if spec.name == "setrules" and not match.raw and command_effect is not None:
+            status = await command_effect(ParsedCommand(spec, ""), event, chat)
+            return render_plain(usage + (status or ()))
+        return render_plain(usage)
     args = parsed.args
     if (resolve_nickname is not None and isinstance(args, (TargetArgs, SanctionArgs))
             and isinstance(args.target, NickTarget)):

@@ -51,7 +51,9 @@ class ChatRules(_SQLiteStore):
     def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time) -> None:
         super().__init__(path, clock=clock, busy_timeout_ms=5000)
 
-    async def get(self, chat: ChatRef, group_id: int) -> tuple[str, ...]:
+    async def get(
+        self, chat: ChatRef, group_id: int, *, status_only: bool = False,
+    ) -> tuple[str, ...]:
         if chat.platform != "vk" or chat.bot_id != group_id or chat.peer_kind != "conversation":
             return ()
 
@@ -62,6 +64,8 @@ class ChatRules(_SQLiteStore):
                    AND c.native_peer_id = ? AND c.peer_kind = 'conversation' AND c.enabled = 1""",
                 (chat.chat_id, group_id, chat.native_peer_id),
             ).fetchone()
+            if status_only:
+                return ("Правил нет." if row is None else "Правила опубликованы.",)
             return ("Правила беседы ещё не заданы.",) if row is None else _render(row["text"])
 
         return await self._run(read, write=False)

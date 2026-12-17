@@ -201,6 +201,10 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def normalize_report_reason(text: str) -> str:
+    return _clip(text, REASON_MAX)
+
+
 def render_card(
     *,
     chat_id: int,
@@ -219,7 +223,7 @@ def render_card(
         link=ru.REPORT_LINK.format(url=link) if link else "",
         target_id=target_id,
         reporter_id=reporter_id,
-        reason=html.escape(_clip(reason, REASON_MAX)) or "—",
+        reason=html.escape(normalize_report_reason(reason)) or "—",
         excerpt=html.escape(_clip(excerpt, EXCERPT_MAX)) or "—",
     )
 
