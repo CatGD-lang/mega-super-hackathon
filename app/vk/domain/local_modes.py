@@ -23,10 +23,16 @@ from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.utils.duration import MAX_DURATION, MIN_DURATION
 from app.vk.domain.commands import UNAVAILABLE
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
-from app.vk.domain.effects import SanctionExecutor, active_mode, join_stream_intact
-from app.vk.domain.membership import Directory, is_human
+from app.vk.domain.effects import (
+    SanctionExecutor,
+    SanctionIntent,
+    active_ban,
+    active_mode,
+    join_stream_intact,
+)
+from app.vk.domain.membership import Directory, Guard, is_human, matches_event
 from app.vk.transport.errors import VkError
-from app.vk.transport.events import CHAT_BASE, IncomingMessage
+from app.vk.transport.events import CHAT_BASE, IncomingMessage, MemberChange
 
 _OFF = {"rooff": "ro", "kickalloff": "raid"}
 _ON = {"ro": "ro", "kickall": "raid"}
@@ -41,7 +47,8 @@ def _ended(kind: str, kicked: int, *, expired: bool) -> str:
     if kind == "raid":
         text += (f" Подтверждённых исключений: {kicked}."
                  if type(kicked) is int and kicked >= 0 else " Счётчик исключений недоступен.")
-    return text + " Права и состав беседы VK не изменены."
+        return text + " Ранее исключённые участники не возвращаются автоматически."
+    return text + " Права беседы VK не изменены."
 
 
 class LocalModes(_SQLiteStore):
@@ -74,9 +81,14 @@ class LocalModes(_SQLiteStore):
             return ()
         minimum = Access.MODERATOR if name in {"ro", "rooff"} else Access.ADMIN
         access = await self._directory.conversation_access(chat, UserRef("vk", actor_id))
-        ro_granted = (name == "ro" and expected_org is not None and self._executor is not None
-                      and self._executor.supports_mute(chat))
-        ready = access >= minimum and ro_granted and await self._notice_permission(chat)
+        def granted() -> bool:
+            if expected_org is None or self._executor is None:
+                return False
+            if name == "ro":
+                return self._executor.supports_mute(chat)
+            return name == "kickall" and self._executor.supports_raid(chat)
+
+        ready = access >= minimum and granted() and await self._notice_permission(chat)
 
         def write(conn: sqlite3.Connection, now: float) -> None:
             row = _chat(conn, chat)
@@ -91,14 +103,20 @@ class LocalModes(_SQLiteStore):
             if access < minimum or not staff_ok:
                 text = "Не удалось подтвердить права в исходной беседе VK."
             elif name in _ON:
-                if (not ready or not self._executor.supports_mute(chat)
-                        or not join_stream_intact(conn, self._bot_id)):
+                if not ready or not granted() or not join_stream_intact(conn, self._bot_id):
                     text = UNAVAILABLE
                 else:
-                    self._activate(conn, now, chat, expected_org, _ON[name], actor_id, args)
-                    duration = f"на {args} с" if args is not None else "до /rooff"
-                    text = (f"{_LABEL['ro']} включён {duration}. Новые сообщения могут быть "
-                            "удалены после публикации; права беседы VK не изменены.")
+                    kind = _ON[name]
+                    duration = 3600 if kind == "raid" and args is None else args
+                    self._activate(conn, now, chat, expected_org, kind, actor_id, duration)
+                    window = f"на {duration} с" if duration is not None else "до /rooff"
+                    behavior = (
+                        "Новые сообщения могут быть удалены после публикации." if kind == "ro"
+                        else "Только новые подтверждённые входы по ссылке могут привести "
+                             "к исключению; приглашения не обрабатываются."
+                    )
+                    text = (f"{_LABEL[kind]} включён {window}. {behavior} "
+                            "Права беседы VK не изменены.")
             else:
                 kind = _OFF[name]
                 removed = conn.execute(
@@ -147,6 +165,65 @@ class LocalModes(_SQLiteStore):
             return mode["id"]
 
         return await self._run(read, write=False)
+
+    async def raid_join(self, claim: InboxClaim, chat: ChatRef, event: MemberChange) -> bool:
+        """Direct invites stay excluded until there is independent adder provenance."""
+        if (event is not claim.event or not self._allowed(chat)
+                or claim.peer_id != chat.native_peer_id
+                or not matches_event(event, chat, claim.group_id)
+                or event.action != "chat_invite_user_by_link" or not is_human(event.member_id)
+                or type(event.occurred_at) is not int
+                or not claim.received_at - REPLY_TTL < event.occurred_at <= claim.received_at
+                or self._executor is None or not self._executor.supports_raid(chat)):
+            return False
+        target = UserRef("vk", event.member_id)
+        deadline = event.occurred_at + REPLY_TTL
+
+        def candidate(conn: sqlite3.Connection, now: float) -> tuple[int, int] | None:
+            row = _chat(conn, chat)
+            if (row is None or row["org_id"] is None or now >= deadline
+                    or not self._executor.supports_raid(chat)
+                    or not SQLiteInbox.owns_in_transaction(conn, now, claim)):
+                return None
+            org = row["org_id"]
+            mode = active_mode(conn, now, chat, org, "raid")
+            if (mode is None or mode["created_at"] >= event.occurred_at
+                    or active_ban(conn, now, chat, org, target.user_id)):
+                return None
+            if conn.execute(
+                "SELECT 1 FROM whitelist WHERE platform = 'vk' AND chat_id = ? AND user_id = ?",
+                (chat.chat_id, target.user_id),
+            ).fetchone() is not None:
+                return None
+            return org, mode["id"]
+
+        scope = await self._run(candidate, write=False)
+        if scope is None or not await self._directory.verify_join(event, chat):
+            return False
+        if await self._directory.guard_target(chat, target, kick=True) is not Guard.ALLOWED:
+            return False
+
+        def write(conn: sqlite3.Connection, now: float) -> bool:
+            if candidate(conn, now) != scope or not SQLiteInbox.finish_in_transaction(
+                conn, now, claim,
+            ):
+                return False
+            org, mode_event_id = scope
+            event_id = conn.execute(
+                """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id, message_id,
+                                      verdict, score, findings_json, action, rule_id, created_at)
+                   VALUES ('vk', ?, ?, ?, ?, ?, 'allow', 0, '[]', 'raid:join_pending',
+                           'manual', ?) RETURNING id""",
+                (chat.bot_id, chat.chat_id, org, target.user_id, event.cmid, event.occurred_at),
+            ).fetchone()[0]
+            intent = SanctionIntent(
+                claim.delivery_key, chat, org, target, audit=(event_id, "raid_join"),
+                mode_event_id=mode_event_id,
+            )
+            intent.persist(conn, now, deadline=deadline)
+            return True
+
+        return await self._run(write)
 
     async def _notice_permission(self, chat: ChatRef) -> bool:
         if not self._allowed(chat):

@@ -55,9 +55,10 @@ _LINKS = {
     "review_kick": (_KICK, "manual:kick"),
     "review_ban": (_KICK, "manual:ban"),
     "ban_rejoin": (_KICK, "ban:rejoin"),
+    "raid_join": (_KICK, "raid:join"),
 }
 _BAN_LINKS = frozenset({"manual_ban", "review_ban"})
-_AUTOMATIC_LINKS = {"auto_delete", "mute_delete", "ro_delete", "ban_rejoin"}
+_AUTOMATIC_LINKS = {"auto_delete", "mute_delete", "ro_delete", "ban_rejoin", "raid_join"}
 
 
 class EffectStatus(StrEnum):
@@ -78,6 +79,7 @@ class EffectCapabilities:
     kick: bool = False
     full_message_stream: bool = False
     verified_join_stream: bool = False
+    raid_kick: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +112,7 @@ class SanctionIntent:
             )
             or self.message is not None and self.message.chat != self.chat
             or self.actor is None and (
-                not self.rejoin and (self.message is None or (
+                 not (self.rejoin or self.raid) and (self.message is None or (
                     self.automatic_mode not in {"auto", "review"}
                     and not (self.mute and self.automatic_mode == "off") and not self.read_only
                 ))
@@ -126,10 +128,11 @@ class SanctionIntent:
             or self.rejoin and (type(self.ban_id) is not int or not 0 < self.ban_id < 2**63)
             or self.is_ban != (self.ban_until is not None)
             or self.is_ban and (type(self.ban_until) is not int or not 0 <= self.ban_until < 2**63)
-            or self.read_only != (self.mode_event_id is not None)
-            or self.read_only and (self.automatic_mode is not None
-                                   or type(self.mode_event_id) is not int
-                                   or not 0 < self.mode_event_id < 2**63)
+            or (self.read_only or self.raid) != (self.mode_event_id is not None)
+            or self.mode_event_id is not None and (
+                self.automatic_mode is not None or type(self.mode_event_id) is not int
+                or not 0 < self.mode_event_id < 2**63
+            )
         ):
             raise ScopeError("Invalid VK sanction scope")
 
@@ -150,6 +153,10 @@ class SanctionIntent:
         return self.audit is not None and self.audit[1] == "ro_delete"
 
     @property
+    def raid(self) -> bool:
+        return self.audit is not None and self.audit[1] == "raid_join"
+
+    @property
     def rejoin(self) -> bool:
         return self.audit is not None and self.audit[1] == "ban_rejoin"
 
@@ -162,7 +169,7 @@ class SanctionIntent:
         cmid = self.message.message_id if self.message else 0
         link = f"{self.audit[0]}:{self.audit[1]}:" if self.audit is not None else ""
         mode = (f"b{self.ban_until}" if self.is_ban else f"r{self.ban_id}" if self.rejoin
-                else f"l{self.mode_event_id}" if self.read_only
+                else f"l{self.mode_event_id}" if self.mode_event_id is not None
                 else self.automatic_mode or "-")
         return (
             f"{_KEY_PREFIX}:{self.chat.bot_id}:{self.chat.native_peer_id}:{self.chat.chat_id}:"
@@ -235,12 +242,21 @@ class SanctionIntent:
                     (self.chat.chat_id, self.org_id, self.target.user_id, self.actor.user_id,
                      event_id, int(stamp), self.ban_until or None),
                 )
-        conn.execute(
+        changed = conn.execute(
             "UPDATE events SET action = ? WHERE platform = 'vk' AND bot_id = ? AND chat_id = ? "
             "AND org_id = ? AND id = ? AND user_id = ? AND action IN (?, ?)",
             (tag, self.chat.bot_id, self.chat.chat_id, self.org_id, event_id, self.target.user_id,
              f"{base}_pending", f"{base}_unknown"),
-        )
+        ).rowcount
+        if (self.raid and changed and status is OperationStatus.SUCCEEDED
+                and operation.finished_at is not None):
+            mode = active_mode(conn, operation.finished_at, self.chat, self.org_id, "raid")
+            if mode is not None and mode["id"] == self.mode_event_id:
+                conn.execute(
+                    "UPDATE lockdowns SET kicked = kicked + 1 "
+                    "WHERE platform = 'vk' AND chat_id = ? AND kind = 'raid'",
+                    (self.chat.chat_id,),
+                )
 
 
 def update_sanction_audit(conn: sqlite3.Connection, operation: Operation) -> None:
@@ -288,6 +304,8 @@ class SanctionExecutor:
     def supports(self, intent: SanctionIntent) -> bool:
         if intent.is_ban or intent.rejoin:
             return self.supports_ban(intent.chat)
+        if intent.raid:
+            return self.supports_raid(intent.chat)
         return self.supports_action(
             intent.chat, deletes=intent.message is not None, automatic=intent.actor is None,
         )
@@ -308,6 +326,9 @@ class SanctionExecutor:
         return (chat.platform == "vk" and chat.peer_kind == "conversation"
                 and chat.bot_id == self._store.bot_id and self._capabilities is not None
                 and self._capabilities(chat).verified_join_stream is True)
+
+    def supports_raid(self, chat: ChatRef) -> bool:
+        return self.supports_ban(chat) and self._capabilities(chat).raid_kick is True
 
     async def enqueue_delete(
         self, message: MessageRef, target: UserRef, *, source_id: str, actor: UserRef | None = None,
@@ -366,7 +387,7 @@ class SanctionExecutor:
             return EffectStatus.DENIED
         if not _current_scope(current, intent):
             return EffectStatus.DENIED
-        if intent.message is None and intent.actor is None and not intent.rejoin:
+        if intent.message is None and intent.actor is None and not (intent.rejoin or intent.raid):
             return EffectStatus.UNSUPPORTED
         if not self.supports(intent):
             return EffectStatus.UNSUPPORTED
@@ -495,14 +516,16 @@ def active_mode(
         return None
     return conn.execute(
         '''SELECT e.id, l.created_at, l."until"
-           FROM lockdowns l JOIN events e ON e.id = (
+           FROM lockdowns l JOIN chats c USING (platform, chat_id) JOIN events e ON e.id = (
                SELECT id FROM events WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
                AND action = ? ORDER BY id DESC LIMIT 1
            )
            WHERE l.platform = 'vk' AND l.chat_id = ? AND l.kind = ?
-           AND e.org_id = ? AND e.user_id = l.created_by AND e.created_at = l.created_at
+           AND c.bot_id = ? AND c.native_peer_id = ? AND c.org_id = ? AND c.enabled = 1
+           AND e.org_id = c.org_id AND e.user_id = l.created_by AND e.created_at = l.created_at
            AND (l."until" IS NULL OR l."until" > ?)''',
-        (chat.bot_id, chat.chat_id, f"lockdown:{kind}_started", chat.chat_id, kind, org_id, now),
+        (chat.bot_id, chat.chat_id, f"lockdown:{kind}_started", chat.chat_id, kind,
+         chat.bot_id, chat.native_peer_id, org_id, now),
     ).fetchone()
 
 
@@ -524,13 +547,15 @@ def _durable_scope(
         return False
     if intent.mute and not active_mute(conn, now, chat, intent.org_id, intent.target.user_id):
         return False
-    if intent.read_only:
-        mode = active_mode(conn, now, chat, intent.org_id, "ro")
+    if intent.mode_event_id is not None:
+        mode = active_mode(conn, now, chat, intent.org_id, "raid" if intent.raid else "ro")
         if mode is None or mode["id"] != intent.mode_event_id or conn.execute(
             "SELECT 1 FROM whitelist WHERE platform = 'vk' AND chat_id = ? AND user_id = ?",
             (chat.chat_id, intent.target.user_id),
         ).fetchone() is not None:
             return False
+    if intent.raid and active_ban(conn, now, chat, intent.org_id, intent.target.user_id):
+        return False
     if intent.is_ban or intent.rejoin:
         if not join_stream_intact(conn, chat.bot_id):
             return False

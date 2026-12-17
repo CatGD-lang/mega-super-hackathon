@@ -298,6 +298,10 @@ class Router:
                 claim, chat, event,
             ):
                 return
+            if self._local_modes is not None and await self._local_modes.raid_join(
+                claim, chat, event,
+            ):
+                return
             if self._rating is not None:
                 await self._rating.observe_join(claim, chat, event)
             return
