@@ -185,11 +185,11 @@ class Processes:
     def __init__(self, path, provider):
         self.path = path
         self.provider = provider
-        self.stop = path.parent / "stop"
         self.children = {}
 
     def start(self, role, name, **data):
         logfile = self.path.parent / f"{name}.log"
+        marker = self.path.parent / f"stop-{name}"
         # Do not inherit product config, secrets, proxies, or alternate Python modules.
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
@@ -197,14 +197,15 @@ class Processes:
         with logfile.open("wb") as log:
             child = subprocess.Popen(
                 [sys.executable, "-u", str(Path(__file__).with_name("process_entry.py")),
-                 role, str(self.path), self.provider, str(self.stop), json.dumps(data)],
+                  role, str(self.path), self.provider, str(marker), json.dumps(data)],
                 cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
             )
-        self.children[name] = (child, logfile)
+        self.children[name] = (child, logfile, marker)
 
     def assert_running(self):
-        for name, (child, _) in self.children.items():
-            assert child.poll() is None, f"{name} exited with {child.returncode}"
+        for name, (child, _, marker) in self.children.items():
+            if not marker.exists():
+                assert child.poll() is None, f"{name} exited with {child.returncode}"
 
     async def until(self, probe, label, timeout=15):
         async def wait():
@@ -220,21 +221,21 @@ class Processes:
         except TimeoutError:
             raise AssertionError(f"timed out waiting for {label}") from None
 
+    async def stop(self, name):
+        child, _, marker = self.children[name]
+        marker.touch()
+        try:
+            return await asyncio.to_thread(child.wait, 12)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            return await asyncio.to_thread(child.wait, 5)
+
     async def close(self):
-        self.stop.touch()
-
-        async def stop(child):
-            try:
-                return await asyncio.to_thread(child.wait, 12)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                return await asyncio.to_thread(child.wait, 5)
-
-        return await asyncio.gather(*(stop(child) for child, _ in self.children.values()))
+        return await asyncio.gather(*(self.stop(name) for name in self.children))
 
     def logs(self):
         return "\n".join(f"{name}:\n{path.read_text(encoding='utf-8', errors='replace')}"
-                         for name, (_, path) in self.children.items())
+                         for name, (_, path, _) in self.children.items())
 
 
 async def setup_db(path, stamp):
@@ -438,15 +439,6 @@ async def test_shared_sqlite_processes(tmp_path):
                     FROM events WHERE action='feed:delete' ORDER BY bot_id
                 """) == [("vk", 7, chat1, org1, CMID, AUTHOR), ("vk", 8, chat2, org2, CMID, AUTHOR)]
 
-                provider.stats.set()
-                await procs.until(
-                    lambda: any("Статистика" in text for text in provider.sent), "TG /stats reply",
-                )
-                # Check numbers without hard-coding command copy from an unrelated worktree.
-                stats, = [text for text in provider.sent if "Статистика" in text]
-                for field, value in {"total": 2, "allow": 1, "review": 1, "block": 0}.items():
-                    line, = [line for line in ru.STATS.splitlines() if f"{{{field}}}" in line]
-                    assert line.format(**{field: value}) in stats
                 assert rows(path, """
                     SELECT group_id, peer_id, status FROM vk_inbox ORDER BY group_id
                 """) == [(7, PEER, "done"), (8, PEER, "done")]
@@ -458,6 +450,25 @@ async def test_shared_sqlite_processes(tmp_path):
                 for browser in (one, two):
                     assert (await browser.get(urls[0])).status_code == 404
                 assert await event_from(webhook_stream, "access-revoked") == {}
+
+                # Disable VK runners independently, with the shared schema and TG/web left up.
+                assert await asyncio.gather(*(procs.stop(f"vk-{group}") for group in GROUPS)) == [
+                    0, 0,
+                ]
+                assert rows(path, """
+                    SELECT group_id, ts, lease_expires_at FROM vk_poll_cursor ORDER BY group_id
+                """) == [(7, "2", None), (8, "2", None)]
+                await assert_confirmed(two, urls[1], vk=True)  # Read-only audit survives shutdown.
+                assert (await tg.get("/api/ready")).raise_for_status().json()["backend"] == "sqlite"
+                provider.stats.set()
+                await procs.until(
+                    lambda: any("Статистика" in text for text in provider.sent), "TG /stats reply",
+                )
+                # Check numbers without hard-coding command copy from an unrelated worktree.
+                stats, = [text for text in provider.sent if "Статистика" in text]
+                for field, value in {"total": 2, "allow": 1, "review": 1, "block": 0}.items():
+                    line, = [line for line in ru.STATS.splitlines() if f"{{{field}}}" in line]
+                    assert line.format(**{field: value}) in stats
                 procs.assert_running()
                 assert not provider.errors
         except Exception as exc:
