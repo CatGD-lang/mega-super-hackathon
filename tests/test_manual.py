@@ -211,7 +211,7 @@ def test_parse_out_of_range_is_explicit_error(args: str) -> None:
 def test_parse_unknown_unit_or_repeat_is_bad_duration(args: str) -> None:
     with pytest.raises(ManualError) as info:
         parse(args)
-    assert info.value.text.startswith("Не понял срок")
+    assert info.value.text.startswith("Не удалось прочитать срок")
 
 
 def test_parse_reason_keeps_later_duration_like_words() -> None:
@@ -400,8 +400,8 @@ async def test_unknown_username_hints_to_reply_or_id(db: aiosqlite.Connection) -
         await resolve_target(make_message(), TargetRef(username="ghost"), repos.seen_users)
 
     assert info.value.text == ru.MANUAL_UNKNOWN_USERNAME.format(username="@ghost")
-    assert "ответь командой на сообщение человека" in info.value.text.lower()
-    assert "укажи id" in info.value.text
+    assert "ответьте командой на его сообщение" in info.value.text.lower()
+    assert "укажите Telegram ID" in info.value.text
 
 
 async def test_unknown_username_is_html_escaped(db: aiosqlite.Connection) -> None:
@@ -878,7 +878,7 @@ async def test_manual_warn_shares_counter_with_automatic_ones(db: aiosqlite.Conn
         ((CHAT_ID, USER), {"permissions": MUTE_PERMISSIONS, "until_date": NOW + HOUR})
     ]
     assert await repos.warnings.count_active(CHAT_ID, USER, now=NOW) == 3
-    assert outcome.text is not None and "3/3" in outcome.text
+    assert outcome.text is not None and "3 из 3" in outcome.text
 
 
 async def test_expired_and_revoked_warnings_do_not_count(db: aiosqlite.Connection) -> None:
@@ -890,7 +890,7 @@ async def test_expired_and_revoked_warnings_do_not_count(db: aiosqlite.Connectio
 
     outcome = await service.warn(CHAT_ID, Target(USER), moderator_id=MODERATOR)
 
-    assert outcome.text is not None and "1/3" in outcome.text
+    assert outcome.text is not None and "1 из 3" in outcome.text
     assert bot.names() == []
 
 
@@ -1107,7 +1107,7 @@ async def test_warn_after_unwarn_starts_from_one(db: aiosqlite.Connection) -> No
 
     outcome = await service.warn(CHAT_ID, Target(USER), moderator_id=MODERATOR)
 
-    assert outcome.text is not None and "1/3" in outcome.text
+    assert outcome.text is not None and "1 из 3" in outcome.text
 
 
 # --- dm ----------------------------------------------------------------------

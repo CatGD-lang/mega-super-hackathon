@@ -14,15 +14,17 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app.vk.config import ConfigError, load_vk_config  # noqa: E402
+from app.utils.settings import load_local_config  # noqa: E402
+from app.vk.config import ConfigError, load_vk_config, local_vk_values  # noqa: E402
 from app.vk.runner import RuntimePolicy, run_vk  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
 
 async def _main(*, check_only: bool) -> int:
-    config = load_vk_config()
-    policy = RuntimePolicy.from_env(os.environ) if config.enabled else RuntimePolicy()
+    values = local_vk_values(load_local_config(), os.environ)
+    config = load_vk_config(values)
+    policy = RuntimePolicy.from_env(values) if config.enabled else RuntimePolicy()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     installed = {}
@@ -42,7 +44,7 @@ async def _main(*, check_only: bool) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="Только настройки и схема БД")
+    parser.add_argument("--check", action="store_true", help="Проверить настройки VK через API и схему БД")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:

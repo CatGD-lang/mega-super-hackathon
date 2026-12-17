@@ -1,4 +1,4 @@
-# Runtime-зависимости (Python 3.10+)
+# Runtime-зависимости (Python 3.11+)
 aiogram==3.34.0
 aiosqlite==0.22.1
 # PostgreSQL-бэкенд (SHIELD_STORE=pg -> SHIELD_PG_DSN)

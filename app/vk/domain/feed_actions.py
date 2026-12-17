@@ -1,8 +1,8 @@
 """Fenced VK-only consumer for the shared feed queue.
 
-No live capabilities are installed in the process by default. An executor must
-independently recheck provider-side target protection and report proof, not an
-HTTP success alone. Portal authorization never grants provider capabilities.
+An executor must independently recheck provider-side target protection and
+report proof, not an HTTP success alone. Portal authorization never grants
+provider capabilities.
 """
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ def _permitted(row) -> bool:
 
 class FeedActionConsumer(_SQLiteStore):
     def __init__(
-        self, path: str | Path, *, bot_id: int, peers: frozenset[int],
+        self, path: str | Path, *, bot_id: int, peers: frozenset[int] | None,
         executors: dict[str, Callable[[FeedAction], Awaitable[ActionResult]]] | None = None,
         prepare: Callable[[FeedAction], Awaitable[ActionPlan | ActionResult]] | None = None,
         enabled: Callable[[], bool] | None = None,
@@ -163,7 +163,7 @@ class FeedActionConsumer(_SQLiteStore):
                      AND a.claim_token=? AND a.lease_expires_at>?""",
             (now, now, self._bot_id, claim.id, claim.token, now),
         ).fetchone()
-        if row is None or row["native_peer_id"] not in self._peers:
+        if row is None or (self._peers is not None and row["native_peer_id"] not in self._peers):
             return ActionResult("failed", "chat_moved")
         if (
             not _permitted(row) or row["created_at"] + _QUEUE_TTL <= now

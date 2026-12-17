@@ -75,6 +75,12 @@ class Provider:
                 {"member_id": -group, "is_admin": True},
                 {"member_id": AUTHOR, "is_admin": False, "is_owner": False},
             ]}
+        elif method == "messages.getConversationsById":
+            assert data == {"peer_ids": str(PEER), "group_id": str(group)}
+            result = {"count": 1, "items": [{
+                "peer": {"type": "chat", "id": PEER},
+                "chat_settings": {"state": "in", "acl": {"can_moderate": True}},
+            }]}
         elif method == "messages.getByConversationMessageId":
             assert data == {"peer_id": str(PEER), "conversation_message_ids": str(CMID)}
             result = {"count": 1, "items": [self.vk_message(group, AUTHOR)]}
@@ -331,14 +337,16 @@ async def test_shared_sqlite_processes(tmp_path):
         procs = Processes(path, origin)
         ready = tmp_path / "web-ready"
         try:
-            procs.start("web", "web", scopes=scopes, ready=str(ready))
+            procs.start("web", "web", scopes=scopes, ready=str(ready), self_service_groups=[7])
             panel = await procs.until(
                 lambda: ready.read_text(encoding="ascii") if ready.exists() else None, "web bind",
             )
             procs.start("telegram", "telegram", chat=TG_CHAT)
-            procs.start("vk", "vk-7", scope=scopes[0], panel=panel)
+            procs.start("vk", "vk-7", scope=scopes[0], panel=panel, self_service=True)
             procs.start("vk", "vk-8", scope=scopes[1])
             await procs.until(lambda: provider.polling == {*GROUPS, TG_BOT}, "all provider polls")
+            await procs.until(lambda: rows(path, "SELECT bot_id, delete_for_all FROM vk_feed_grants") == [(7, 1)],
+                              "self-service chat capabilities")
             async with AsyncExitStack() as stack:
                 one, two, tg, impostor = [await stack.enter_async_context(httpx.AsyncClient(
                     base_url=panel, cookies={SESSION_COOKIE: token}, timeout=5, trust_env=False,
@@ -355,7 +363,8 @@ async def test_shared_sqlite_processes(tmp_path):
                     )
                     items = (await browser.get(f"{FEED}/chats")).raise_for_status().json()["items"]
                     assert {int(i["chat_id"]) for i in items} == chats
-                    assert all(i["capabilities"] == {"actions": ["delete"]}
+                    expected = ["delete", "kick", "unban", "unmute"] if org == org1 else ["delete"]
+                    assert all(i["capabilities"] == {"actions": expected}
                                for i in items if i.get("platform") == "vk")
                 await impostor.get("/api/auth/me")  # Receive its own valid CSRF cookie.
                 assert (await impostor.get(f"{FEED}/chats")).status_code == 403
@@ -447,6 +456,7 @@ async def test_shared_sqlite_processes(tmp_path):
                     await db.commit()
                 assert (await one.get(href(chat1))).status_code == 404
                 assert (await two.get(href(chat1))).raise_for_status().json()["items"] == []
+                assert rows(path, "SELECT org_id FROM vk_feed_grants WHERE bot_id=7 AND chat_id=?", (chat1,)) != [(org1,)]
                 for browser in (one, two):
                     assert (await browser.get(urls[0])).status_code == 404
                 assert await event_from(webhook_stream, "access-revoked") == {}

@@ -126,7 +126,7 @@ def test_cursor_roundtrip() -> None:
 
 
 def test_cursor_unicode_roundtrip() -> None:
-    data = {"title": "Щит-Контур 🛡", "name": "Иван"}
+    data = {"title": "Phylax Chat Manager 🛡", "name": "Иван"}
     assert decode_cursor(encode_cursor(data)) == data
 
 

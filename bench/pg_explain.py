@@ -1,4 +1,4 @@
-"""EXPLAIN-аудит горячих запросов PostgreSQL «Щит-Контур».
+"""EXPLAIN-аудит горячих запросов PostgreSQL Phylax Chat Manager.
 
 Зачем
 -----
@@ -1027,7 +1027,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Разобрать аргументы командной строки утилиты."""
     parser = argparse.ArgumentParser(
         prog="python -m bench.pg_explain",
-        description="EXPLAIN-аудит горячих запросов PostgreSQL «Щит-Контур»",
+        description="EXPLAIN-аудит горячих запросов PostgreSQL Phylax Chat Manager",
     )
     parser.add_argument("--dsn", default=os.environ.get(DSN_ENV, ""), help="DSN PostgreSQL")
     parser.add_argument(

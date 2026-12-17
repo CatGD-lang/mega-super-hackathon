@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Callable
+from html import escape
 from pathlib import Path
 
 from app.commands import Access
@@ -12,14 +13,16 @@ from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.moderation import _chat, _check_message
 from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.services.immunity import IMMUNITY_SECONDS
-from app.vk.domain.commands import NOT_FOUND, TargetArgs
+from app.services.strikes import format_duration
+from app.texts import rollback, ru
+from app.vk.domain.commands import NOT_FOUND, TargetArgs, _date
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.membership import Directory, is_human
+from app.vk.domain.presentation import actor_name, template
 
 _TARGETED = {"un": ("mute",), "unmute": ("mute",), "unban": ("ban",)}
 _WINDOWED = {"unmuteall": ("mute",), "unbanall": ("ban",), "rollback": ("mute", "ban")}
 COMMANDS = frozenset(_TARGETED | _WINDOWED)
-_LABEL = {"mute": "Локальные муты", "ban": "Локальные баны"}
 
 
 class Relief(_SQLiteStore):
@@ -82,25 +85,50 @@ class Relief(_SQLiteStore):
                 revoked = conn.execute(
                     "UPDATE punishments SET revoked_at = ? WHERE platform = 'vk' AND chat_id = ? "
                     "AND org_id IS ? AND kind = ? AND effect = 'emulated' AND revoked_at IS NULL "
-                    f'AND ("until" IS NULL OR "until" > ?) AND {where}',
+                    f'AND ("until" IS NULL OR "until" > ?) AND {where} RETURNING user_id',
                     (stamp, chat.chat_id, expected_org, kind, stamp, value),
-                ).rowcount
-                counts.append(revoked)
-            lines = [f"{_LABEL[kind]}: завершено записей — {count}."
-                     for kind, count in zip(kinds, counts, strict=True)]
+                )
+                counts.append(len({row[0] for row in revoked}))
+            who = escape(actor_name(conn, chat, uid)) if uid is not None else ""
+            lines = []
             if name == "un":
-                conn.execute(
+                (until,) = conn.execute(
                     """INSERT INTO immunities(platform, chat_id, user_id, until, granted_by,
                                               created_at)
                        VALUES ('vk', ?, ?, ?, ?, ?)
                        ON CONFLICT(platform, chat_id, user_id) DO UPDATE SET
                          until=MAX(immunities.until, excluded.until),
-                         granted_by=excluded.granted_by, created_at=excluded.created_at""",
+                          granted_by=excluded.granted_by, created_at=excluded.created_at
+                       RETURNING until""",
                     (chat.chat_id, uid, stamp + IMMUNITY_SECONDS, actor_id, stamp),
-                )
-                lines.insert(0, "Иммунитет от автомодерации выдан минимум на 5 минут.")
-            lines.append("Права и состав беседы VK не изменены.")
-            if not ReplyQueue.complete_in_transaction(conn, now, claim, ("\n".join(lines),)):
+                ).fetchone()
+                lines.append(ru.UN_GRANTED.format(who=who, minutes=IMMUNITY_SECONDS // 60,
+                                                  until=_date(until)).replace(
+                    "Защита не распространяется на запрещённые ссылки.",
+                    "Защита действует в этой беседе VK.",
+                ))
+                if counts[0]:
+                    lines.append(ru.UN_LIFTED.format(who=who))
+            elif name == "unmute":
+                lines.append(("🔊 С {who} снят локальный запрет писать." if counts[0] else
+                              "У {who} нет действующего запрета писать.").format(who=who))
+            elif name == "unban":
+                lines.append(("🟢 С {who} снята локальная блокировка." if counts[0] else
+                              "У {who} нет действующей блокировки.").format(who=who))
+            else:
+                period = format_duration(window)
+                for kind, count in zip(kinds, counts, strict=True):
+                    done, empty = ((rollback.ROLLBACK_MUTE_DONE, rollback.ROLLBACK_MUTE_NONE)
+                                   if kind == "mute" else
+                                   (rollback.ROLLBACK_BAN_DONE, rollback.ROLLBACK_BAN_NONE))
+                    if name != "rollback" or count:
+                        lines.append((done if count else empty).format(period=period, count=count))
+                if not lines:
+                    lines.append(rollback.ROLLBACK_NONE.format(period=period))
+            if any(counts):
+                lines.append("Сняты только локальные меры; права и состав беседы VK не изменены.")
+            reply = template("\n".join(lines))
+            if not ReplyQueue.complete_in_transaction(conn, now, claim, (reply,)):
                 raise RuntimeError("VK relief lost its inbox fence")
             if name == "un" or any(counts):
                 conn.execute(

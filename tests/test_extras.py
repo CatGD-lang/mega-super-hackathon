@@ -432,7 +432,7 @@ async def test_setlog_rejections(repos: Repositories) -> None:
         ru.LOG_PRIVATE_CHAT,
         ru.LOG_NOT_ADMIN,
     ]
-    assert message.answers[5].startswith("Бот не может писать")
+    assert message.answers[5] == ru.LOG_CANT_WRITE
     chat = await repos.chats.get(CHAT_ID)
     assert chat is None or chat.log_channel_id is None
 
@@ -453,7 +453,7 @@ async def test_testlog_and_dellog(repos: Repositories) -> None:
 
     bot.send_error = "forbidden"
     await cmd_testlog(message, bot, repos, Access.MODERATOR)  # type: ignore[arg-type]
-    assert message.answers[-1].startswith("Не удалось записать")
+    assert message.answers[-1] == ru.LOG_TEST_FAILED
 
     await cmd_dellog(message, bot, repos, Access.MODERATOR)  # type: ignore[arg-type]
     assert message.answers[-1] == ru.LOG_DELETED
@@ -613,9 +613,9 @@ async def test_me_for_self_without_data(repos: Repositories) -> None:
     await cmd_me(message, args(None), FakeBot(), repos, Access.ALL)  # type: ignore[arg-type]
     text = message.answers[0]
     assert text.startswith(ru.STATUS_SELF)
-    assert f"Вход в чат: {ru.STATUS_UNKNOWN}" in text
-    assert "Предупреждения: 0/3" in text
-    assert f"Наказания: {ru.STATUS_NO_PUNISHMENTS}" in text
+    assert f"В чате с: {ru.STATUS_UNKNOWN}" in text
+    assert "Действующие предупреждения: 0/3" in text
+    assert f"Действующие ограничения: {ru.STATUS_NO_PUNISHMENTS}" in text
 
 
 async def test_me_shows_join_date_warnings_and_punishments(repos: Repositories) -> None:
@@ -636,11 +636,34 @@ async def test_me_shows_join_date_warnings_and_punishments(repos: Repositories) 
     await cmd_me(message, args(None), FakeBot(), repos, Access.ALL)  # type: ignore[arg-type]
 
     text = message.answers[0]
-    assert "Вход в чат: 14.11.2023 UTC" in text
-    assert "Предупреждения: 2/3" in text
-    assert "бан бессрочно" in text
-    assert "мут до " in text
-    assert "кик" not in text
+    assert "В чате с: 14.11.2023 UTC" in text
+    assert "Действующие предупреждения: 2/3" in text
+    assert "блокировка (без срока)" in text
+    assert "запрет писать (до " in text
+    assert "исключение" not in text
+
+
+async def test_me_splits_long_punishment_list(repos: Repositories) -> None:
+    untils = [4_000_000_000 + i * 60 for i in range(100)]
+    for until in untils:
+        await repos.punishments.add(
+            CHAT_ID, TARGET_ID, "mute", source="manual", until=until, now=NOW
+        )
+    target = target_user(username=None)
+    target.full_name = "Участник <&> " + "😀" * 32
+    message = FakeMessage(reply_user=target)
+
+    await cmd_me(message, args(None), FakeBot(), repos, Access.ALL)  # type: ignore[arg-type]
+
+    assert len(message.answers) > 1
+    entries = []
+    for answer in message.answers:
+        plain = "".join(ElementTree.fromstring(f"<card>{answer}</card>").itertext())
+        assert len(plain.encode("utf-16-le")) // 2 <= 4096
+        assert target.full_name in plain
+        entries.extend(plain.partition("Действующие ограничения: ")[2].splitlines()[0].split(", "))
+    dates = [time.strftime("%d.%m.%Y %H:%M", time.gmtime(until)) for until in reversed(untils)]
+    assert entries == [f"запрет писать (до {date} UTC)" for date in dates]
 
 
 async def test_me_ignores_revoked_punishment(repos: Repositories) -> None:
@@ -653,7 +676,7 @@ async def test_me_ignores_revoked_punishment(repos: Repositories) -> None:
 
     await cmd_me(message, args(None), FakeBot(), repos, Access.ALL)  # type: ignore[arg-type]
 
-    assert f"Наказания: {ru.STATUS_NO_PUNISHMENTS}" in message.answers[0]
+    assert f"Действующие ограничения: {ru.STATUS_NO_PUNISHMENTS}" in message.answers[0]
 
 
 async def test_me_for_other_user_by_reply_and_id(repos: Repositories) -> None:
@@ -664,11 +687,11 @@ async def test_me_for_other_user_by_reply_and_id(repos: Repositories) -> None:
     by_reply = FakeMessage(reply_user=target_user())
     await cmd_me(by_reply, args(None), bot, repos, Access.ALL)  # type: ignore[arg-type]
     assert by_reply.answers[0].startswith(ru.STATUS_OTHER.format(who="@victim"))
-    assert "Предупреждения: 1/3" in by_reply.answers[0]
+    assert "Действующие предупреждения: 1/3" in by_reply.answers[0]
 
     by_id = FakeMessage()
     await cmd_me(by_id, args(str(TARGET_ID)), bot, repos, Access.ALL)  # type: ignore[arg-type]
-    assert "Предупреждения: 1/3" in by_id.answers[0]
+    assert "Действующие предупреждения: 1/3" in by_id.answers[0]
 
     unknown = FakeMessage()
     await cmd_me(unknown, args("@ghost"), bot, repos, Access.ALL)  # type: ignore[arg-type]
@@ -682,7 +705,7 @@ async def test_me_uses_chat_warn_limit(repos: Repositories) -> None:
 
     await cmd_me(message, args(None), FakeBot(), repos, Access.ALL)  # type: ignore[arg-type]
 
-    assert "Предупреждения: 0/5" in message.answers[0]
+    assert "Действующие предупреждения: 0/5" in message.answers[0]
 
 
 async def test_me_works_on_database_without_manual_tables(tmp_path) -> None:
@@ -700,7 +723,7 @@ async def test_me_works_on_database_without_manual_tables(tmp_path) -> None:
 
         await cmd_me(message, args(None), FakeBot(), old_repos, Access.ALL)  # type: ignore[arg-type]
 
-        assert f"Вход в чат: {ru.STATUS_UNKNOWN}" in message.answers[0]
-        assert f"Наказания: {ru.STATUS_UNKNOWN}" in message.answers[0]
+        assert f"В чате с: {ru.STATUS_UNKNOWN}" in message.answers[0]
+        assert f"Действующие ограничения: {ru.STATUS_PUNISHMENTS_UNKNOWN}" in message.answers[0]
     finally:
         await conn.close()

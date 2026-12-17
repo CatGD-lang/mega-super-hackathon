@@ -1,4 +1,4 @@
-"""API веб-дашборда «Щит-Контур» через TestClient (сервер не запускается).
+"""API веб-дашборда Phylax Chat Manager через TestClient (сервер не запускается).
 
 Каждый тест получает временную БД с применённой схемой (фикстура ``db``),
 заполняет её через репозитории бота и проверяет ответы ``/api/*``.
@@ -293,7 +293,7 @@ def test_static_site_served(client) -> None:
     response = client.get("/")
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
-    assert "Щит-Контур" in response.text
+    assert "Phylax Chat Manager" in response.text
 
     css = client.get("/assets/css/app.css")
     assert css.status_code == 200

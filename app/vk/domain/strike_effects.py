@@ -33,11 +33,11 @@ def apply_limit(
         return EffectStatus.UNSUPPORTED
     mute, ban = kind is Punishment.MUTE, kind is Punishment.BAN
     if mute:
-        if not (mute_authorized and executor.supports_mute(chat)
+        if not (mute_authorized and executor.supports_mute(chat, org_id)
                 and join_stream_intact(conn, chat.bot_id)):
             return EffectStatus.UNSUPPORTED
-    elif not (executor.supports_ban(chat) if ban else executor.supports_action(
-        chat, deletes=False, automatic=actor is None,
+    elif not (executor.supports_ban(chat, org_id) if ban else executor.supports_action(
+        chat, deletes=False, automatic=actor is None, org_id=org_id,
     )):
         return EffectStatus.UNSUPPORTED
     elif (ban and not join_stream_intact(conn, chat.bot_id)

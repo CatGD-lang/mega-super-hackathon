@@ -141,7 +141,7 @@ def create_transport_app(
     webhook_path = f"{prefix}/{{bot_id}}/webhook"
 
     app = FastAPI(
-        title="Щит-Контур · приём Telegram-webhook",
+        title="Phylax Chat Manager · приём Telegram-webhook",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

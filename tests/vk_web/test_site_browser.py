@@ -10,7 +10,7 @@ import pytest
 import uvicorn
 
 from app.db.database import connect, init_db
-from app.services import portal
+from app.services import portal, portal_identity
 from web import message_feed
 from web.app import create_app
 
@@ -41,6 +41,7 @@ async def chromium():
 
 @pytest.fixture
 async def site(tmp_path, monkeypatch):
+    monkeypatch.setattr(message_feed, "load_local_config", lambda: None)
     path = tmp_path / "browser.sqlite"
     db = await connect(path)
     now = int(time.time())
@@ -142,6 +143,77 @@ async def register_vk(page, base, *, invite=None):
     response = await submit(page, "register-form", "/api/auth/register")
     assert response.status == 200 and response.request.post_data_json["code"] == CODE
     await page.locator("#account-view").wait_for()
+
+
+async def test_browser_lists_vk_and_telegram_chats_together(chromium, site):
+    base, db, vk, _, now, _, _ = site
+    await db.executemany(
+        "INSERT INTO chats(chat_id,title,org_id,created_at,updated_at) VALUES (?,?,?,?,?)",
+        [(-101, "Telegram first", vk, now, now), (-102, "Telegram second", vk, now, now)],
+    )
+    await db.executemany("INSERT INTO message_feed_groups(chat_id) VALUES (?)", [(-101,), (-102,)])
+    await db.commit()
+    context = await chromium.new_context(base_url=base)
+    try:
+        page = await context.new_page()
+        await register_vk(page, base)
+        assert await page.locator("#org-vk-command").inner_text() == f"/linkchat {vk}"
+        chats = page.locator("#org-chat-list li")
+        await chats.get_by_text("VK fixture chat · VK", exact=True).wait_for()
+        assert set(await chats.all_text_contents()) == {
+            "Telegram first · Telegram", "Telegram second · Telegram", "VK fixture chat · VK",
+        }
+        assert await page.locator("#kpi-chats").inner_text() == "3"
+
+        await page.goto("/integrations.html")
+        vk_row = page.get_by_role("row", name="VK fixture chat", exact=False)
+        await vk_row.get_by_text(str(CHAT), exact=True).wait_for()
+        await page.get_by_role("row", name="Telegram first", exact=False).wait_for()
+        await page.get_by_role("row", name="Telegram second", exact=False).wait_for()
+
+        await page.goto("/dashboard.html")
+        await page.get_by_role("cell", name="VK fixture chat · VK", exact=True).wait_for()
+        await page.get_by_role("cell", name="Telegram first · Telegram", exact=True).wait_for()
+
+        await page.goto("/messages.html")
+        for label in (
+            "Telegram first · Telegram", "Telegram second · Telegram", "VK fixture chat · VK",
+        ):
+            await page.get_by_role("tab", name=label, exact=True).wait_for()
+    finally:
+        await context.close()
+
+
+async def test_browser_adds_telegram_login_to_existing_vk_account(chromium, site):
+    base, db, vk, _, _, _, _ = site
+    target = 187
+    path = (await db.execute_fetchall("PRAGMA database_list"))[0][2]
+    code = await portal_identity.issue_telegram(path, target)
+    context = await chromium.new_context(base_url=base)
+    try:
+        page = await context.new_page()
+        await register_vk(page, base)
+        await page.locator("#link-identity").wait_for()
+        assert "Telegram ID" in await page.locator("#link-id-label").inner_text()
+        assert code
+        await page.fill("#link-id", str(target))
+        await page.fill("#link-code", code)
+        await page.fill("#link-password", PASSWORD)
+        response = await submit(page, "link-identity", "/api/auth/link-identity")
+        assert response.status == 200
+        await page.locator("#link-identity").wait_for(state="hidden")
+        assert str(target) in await page.locator("[data-identity=telegram]").inner_text()
+        assert await page.input_value("#link-code") == ""
+        await page.click("#logout")
+        await page.locator("#login-form").wait_for()
+        await page.fill("#login", str(target))
+        await page.fill("#login-password", PASSWORD)
+        logged_in = await submit(page, "login-form", "/api/auth/login")
+        assert logged_in.status == 200
+        data = await logged_in.json()
+        assert (data["platform"], data["user_id"], data["active_org_id"]) == ("vk", USER, vk)
+    finally:
+        await context.close()
 
 
 async def test_browser_identity_invite_switch_and_logout(chromium, site):
@@ -317,6 +389,90 @@ async def test_browser_exact_original_plain_text_media_and_action_results(chromi
         assert await page.locator(".feed-message").count() == 3
         assert await page.locator(".feed-message[data-edit-id='0']").count() == 2
         assert await page.locator(".feed-message:not([data-edit-id='0']) .feed-action").count() == 0
+    finally:
+        await context.close()
+
+
+async def test_browser_vk_feed_name_without_original_self_link(chromium, site):
+    base, db, vk, _, now, *_ = site
+    await db.execute("DELETE FROM message_feed_edits WHERE chat_id=?", (CHAT,))
+    await db.execute("DELETE FROM message_feed WHERE chat_id=?", (CHAT,))
+    await db.commit()
+    context = await chromium.new_context(base_url=base)
+    try:
+        page = await context.new_page()
+        await register_vk(page, base)
+        await page.goto("/messages.html")
+        empty = page.get_by_role("heading", name="Сообщений нет", exact=True)
+        await empty.wait_for()
+
+        await db.execute(
+            "INSERT INTO message_feed(platform,chat_id,message_id,org_id,created_at,user_id,text) "
+            "VALUES ('vk',?,?,?,?,?,'VK live message')", (CHAT, ORIGINAL, vk, now, AUTHOR),
+        )
+        await db.commit()
+        await page.get_by_text("Пользователь VK", exact=True).wait_for()
+        assert await empty.count() == 0
+
+        await db.execute("INSERT INTO vk_feed_names VALUES (?,?,?,?,?)",
+                         (BOT, vk, AUTHOR, "Автор VK", now))
+        await db.commit()
+        await page.get_by_text("Автор VK", exact=True).wait_for()
+        assert await page.get_by_role("link", name="Открыть сообщение в панели", exact=True).count() == 0
+
+        await db.execute(
+            "INSERT INTO message_feed(platform,chat_id,message_id,org_id,created_at,user_id,text) "
+            "VALUES ('vk',?,?,?,?,?,'Bot reply')", (CHAT, ORIGINAL + 1, vk, now, -BOT),
+        )
+        await db.commit()
+        await page.reload()
+        await page.get_by_text("VK live message", exact=True).wait_for()
+        assert await page.get_by_text("Bot reply", exact=True).count() == 0
+    finally:
+        await context.close()
+
+
+async def test_browser_discovered_actions_change_without_page_reload(chromium, site):
+    base, db, vk, _, now, *_ = site
+    chat_id = CHAT - 3
+    await db.execute(
+        "INSERT INTO chats(platform,chat_id,title,org_id,bot_id,native_peer_id,peer_kind,created_at,updated_at) "
+        "VALUES ('vk',?,'Dynamic VK chat',?,?,2000000002,'conversation',?,?)", (chat_id, vk, BOT, now, now),
+    )
+    await db.execute("INSERT INTO message_feed_groups(platform,chat_id) VALUES ('vk',?)", (chat_id,))
+    await db.execute(
+        "INSERT INTO message_feed(platform,chat_id,message_id,org_id,created_at,user_id,text) "
+        "VALUES ('vk',?,?,?,?,?,'Dynamic VK message')", (chat_id, ORIGINAL, vk, now, AUTHOR),
+    )
+    await db.commit()
+    context = await chromium.new_context(base_url=base)
+    try:
+        page = await context.new_page()
+        await register_vk(page, base)
+        await page.goto("/messages.html")
+        await page.get_by_role("tab", name="Dynamic VK chat").click()
+        await page.get_by_text("Dynamic VK message", exact=True).wait_for()
+        assert await page.get_by_role("button", name="Кик", exact=True).count() == 0
+        await db.execute(
+            "INSERT INTO vk_poll_cursor(group_id,epoch,lease_expires_at,ts,last_live_poll_at) "
+            "VALUES (?,1,?,'1',?)", (BOT, now + 90, now),
+        )
+        await db.execute(
+            "INSERT INTO vk_feed_grants(bot_id,chat_id,org_id,epoch,checked_at,admin,delete_for_all,pin) "
+            "VALUES (?,?,?,1,?,1,1,1)", (BOT, chat_id, vk, now),
+        )
+        await db.commit()
+        for label in ("Локальный мут 1 ч", "Локальный бан", "Кик", "Закрепить", "Удалить"):
+            await page.get_by_role("button", name=label, exact=True).wait_for()
+        assert await page.get_by_role("button", name="Открепить", exact=True).count() == 0
+        await db.execute("UPDATE vk_poll_cursor SET gap_reason='history_expired'")
+        await db.commit()
+        await page.get_by_role("button", name="Локальный мут 1 ч", exact=True).wait_for(state="hidden")
+        await page.get_by_role("button", name="Локальный бан", exact=True).wait_for(state="hidden")
+        assert await page.get_by_role("button", name="Удалить", exact=True).is_visible()
+        await db.execute("UPDATE vk_poll_cursor SET lease_expires_at=NULL")
+        await db.commit()
+        await page.get_by_role("button", name="Удалить", exact=True).wait_for(state="hidden")
     finally:
         await context.close()
 

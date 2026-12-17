@@ -384,7 +384,7 @@ async def test_all_failed_reports_zero_and_keeps_records(db: aiosqlite.Connectio
 
     assert not result.ok
     assert result.text.startswith(texts.ROLLBACK_MUTE_DONE.format(period="1 ч", count=0))
-    assert "&lt;boom&gt;" in result.text and "<boom>" not in result.text
+    assert ru.MANUAL_TG_ERROR in result.text and "boom" not in result.text
     assert await revoked_at(repos, record) is None
 
 
@@ -520,7 +520,7 @@ async def test_rollback_all_keeps_a_failed_kind_and_lifts_the_other(
     assert await revoked_at(repos, ban) is None
     assert texts.ROLLBACK_MUTE_DONE.format(period="1 ч", count=1) in result.text
     assert texts.ROLLBACK_FAILED.format(count=1, error="") not in result.text
-    assert "Не удалось: 1." in result.text
+    assert "Не удалось снять ограничения. Участников: 1." in result.text
 
 
 # --- хендлеры -----------------------------------------------------------------

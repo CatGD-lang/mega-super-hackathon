@@ -247,10 +247,6 @@ def format_until(until: int) -> str:
     return datetime.fromtimestamp(until, tz=UTC).strftime("%d.%m %H:%M UTC")
 
 
-def _error_text(exc: Exception) -> str:
-    return html.escape(getattr(exc, "message", None) or str(exc))
-
-
 @dataclass(frozen=True, slots=True)
 class JoinResult:
     """Итог вступления в режиме атаки: kicked — исключён, text — уведомление."""
@@ -332,8 +328,8 @@ class LockdownService:
         try:
             chat = await self.bot.get_chat(chat_id)
             permissions = getattr(chat, "permissions", None)
-        except TelegramAPIError as exc:
-            return texts.RO_FAILED.format(error=_error_text(exc))
+        except TelegramAPIError:
+            return texts.RO_FAILED
         saved = (
             permissions.model_dump_json(exclude_none=True)
             if isinstance(permissions, ChatPermissions)
@@ -347,9 +343,9 @@ class LockdownService:
             await self.bot.set_chat_permissions(
                 chat_id, LOCKED_PERMISSIONS, use_independent_chat_permissions=True
             )
-        except TelegramAPIError as exc:
+        except TelegramAPIError:
             await self.repo.remove(chat_id, RO)
-            return texts.RO_FAILED.format(error=_error_text(exc))
+            return texts.RO_FAILED
         await self._journal(chat_id, "ro", moderator_id, until=until)
         if until is not None:
             return texts.RO_ON_UNTIL.format(until=format_until(until))
@@ -371,18 +367,20 @@ class LockdownService:
         moderator_id: int | None,
         expiry_cutoff: int | None = None,
     ) -> str | None:
-        permissions = DEFAULT_PERMISSIONS
+        saved_permissions = None
         if state is not None and state.permissions_json:
             try:
-                permissions = ChatPermissions.model_validate_json(state.permissions_json)
+                saved_permissions = ChatPermissions.model_validate_json(state.permissions_json)
             except ValueError:
                 logger.warning("испорченные права чата %s в БД, ставлю по умолчанию", chat_id)
         try:
             await self.bot.set_chat_permissions(
-                chat_id, permissions, use_independent_chat_permissions=True
+                chat_id,
+                saved_permissions or DEFAULT_PERMISSIONS,
+                use_independent_chat_permissions=True,
             )
-        except TelegramAPIError as exc:
-            return texts.RO_FAILED.format(error=_error_text(exc))
+        except TelegramAPIError:
+            return texts.RO_FAILED
         expired = expiry_cutoff is not None
         if expiry_cutoff is not None:
             assert state is not None
@@ -396,7 +394,7 @@ class LockdownService:
         await self._journal(chat_id, "rooff", moderator_id, expired=expired)
         if expired:
             return texts.RO_EXPIRED
-        if state is None or not state.permissions_json:
+        if saved_permissions is None:
             return texts.RO_OFF_DEFAULT
         return texts.RO_OFF
 

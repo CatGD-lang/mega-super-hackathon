@@ -9,10 +9,19 @@ import time
 from asyncio import Lock
 from collections.abc import Callable
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
-from app.analysis.stopwords import DETECTOR_NAME
+from app.analysis.stopwords import (
+    DETECTOR_NAME,
+    MAX_LENGTH,
+    MAX_SCORE,
+    MAX_WORDS,
+    MIN_LENGTH,
+    MIN_SCORE,
+    StopwordError,
+)
 from app.db.contract.models import Chat, ChatFilter
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.moderation import _chat, _check_message
@@ -25,10 +34,13 @@ from app.services.stopwords import (
     read_stopwords,
     stopword_options,
 )
-from app.services.warn_settings import parse_warn_action, parse_warn_limit
+from app.services.strikes import format_duration
+from app.services.warn_settings import describe_chat_limit, parse_warn_action, parse_warn_limit
+from app.texts import labels, ru
 from app.utils.duration import parse_duration
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.membership import is_human
+from app.vk.domain.presentation import template
 
 MODES = frozenset({"off", "review", "auto"})
 OFF_DURATIONS = frozenset({"0", "off", "нет", "бессрочно", "навсегда"})
@@ -55,11 +67,6 @@ _WRITABLE_FIELDS = {
     "warnaction": {"limit_action", "limit_duration"}, "dellog": {"log_channel_id"},
 }
 _STOPWORD_LOCKS: WeakKeyDictionary[ScopedStore, Lock] = WeakKeyDictionary()
-_ADD_TEXT = {
-    AddStatus.ADDED: "Стоп-слово добавлено.",
-    AddStatus.DUPLICATE: "Стоп-слово уже в списке.",
-    AddStatus.LIMIT: "Достигнут предел списка стоп-слов.",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,55 +132,86 @@ def parse_stopword(raw: str) -> StopwordArgs:
     if op in {"add", "remove"} and rest:
         return StopwordArgs(op, rest[0])
     if op == "weight":
-        return StopwordArgs(op, score=small_number(rest[0]) if rest else None)
+        value = small_number(rest[0]) if rest else None
+        if value is None or MIN_SCORE <= value <= MAX_SCORE:
+            return StopwordArgs(op, score=value)
     raise ValueError("invalid stopword operation")
 
 
+def stopword_usage(raw: str) -> str:
+    parts = raw.split(maxsplit=1)
+    operation = STOPWORD_OPS.get(parts[0].lower()) if parts else None
+    if operation in {"add", "remove"} and len(parts) == 1:
+        text = ru.STOPWORD_NEED_WORD.format(action="add" if operation == "add" else "del")
+    elif operation == "weight":
+        text = ru.STOPWORD_WEIGHT_BAD.format(min_score=MIN_SCORE, max_score=MAX_SCORE)
+    else:
+        text = ru.STOPWORD_USAGE.format(limit=MAX_WORDS, max_length=MAX_LENGTH)
+    return template(text)
+
+
+def _stopword_error(error: StopwordError) -> str:
+    text = {"too_long": ru.STOPWORD_TOO_LONG.format(max_length=MAX_LENGTH),
+            "too_short": ru.STOPWORD_TOO_SHORT.format(min_length=MIN_LENGTH)}
+    return template(text.get(str(error), ru.STOPWORD_BLANK))
+
+
+def _added(status: AddStatus, word: str, count: int) -> str:
+    text = {AddStatus.ADDED: ru.STOPWORD_ADDED, AddStatus.DUPLICATE: ru.STOPWORD_EXISTS,
+            AddStatus.LIMIT: ru.STOPWORD_LIMIT}[status]
+    return template(text.format(word=escape(word), count=count, limit=MAX_WORDS))
+
+
+def _removed(word: str | None) -> str:
+    text = ru.STOPWORD_REMOVED.format(word=escape(word)) if word else ru.STOPWORD_NOT_FOUND
+    return template(text)
+
+
 def _term(seconds: int) -> str:
-    return f"{seconds} с" if seconds else "бессрочно"
+    return format_duration(seconds)
 
 
-def _threshold(row: Chat) -> str:
-    return f"Пороги: проверка — {row.review_threshold}, блокировка — {row.block_threshold}."
-
-
-def _mode(row: Chat) -> str:
-    return {
-        "off": "Модерация выключена.", "review": "Модерация: ручная проверка.",
-        "auto": "Модерация: автоматическая в пределах доступных прав VK.",
-    }.get(row.mode, "Режим модерации неизвестен.")
-
-
-def _edit(row: Chat) -> str:
-    action = {"ignore": "игнорировать", "reanalyze": "проверять заново", "delete": "удалять"}
-    return f"Политика правок: {action.get(row.edit_policy, 'неизвестна')}. {EDIT_LIMITATION}"
-
-
-def _warn(row: Chat) -> str:
-    limit = row.limit_duration
-    action = {
-        "mute": f"локальный мут ({_term(limit or row.mute_duration)})",
-        "ban": f"локальный бан ({_term(limit or row.ban_duration)})",
-        "kick": "исключение из беседы",
-        None: "по умолчанию: локальный мут на лимите, локальный бан сверх лимита",
-    }.get(row.limit_action, "неизвестно")
-    return f"Лимит предупреждений: {row.max_warnings}. Действие: {action}."
-
-
-def _render_setting(name: str, row: Chat) -> str:
+def _render_setting(name: str, row: Chat, previous: Chat | None = None) -> str:
+    mode = labels.MODES.get(row.mode, "не распознан")
+    thresholds = dict(review=row.review_threshold, block=row.block_threshold)
+    notice = "Автоматические действия зависят от допусков и прав бота в VK."
     if name == "dellog":
-        return "Назначение журнала очищено."
-    if name in {"mode", "on", "off"}:
-        return f"{_mode(row)} {_threshold(row)}"
-    if name == "threshold":
-        return _threshold(row)
-    if name == "editpolicy":
-        return _edit(row)
-    if name in {"warnlimit", "warnaction"}:
-        return f"{_warn(row)} {_LOCAL_EFFECTS}"
-    if name == "muteduration":
-        return f"Срок локального мута: {_term(row.mute_duration)}."
-    return f"Срок локального бана: {_term(row.ban_duration)}."
+        text = ru.LOG_DELETED.replace("Канал журнала отключён", "Беседа журнала отключена")
+    elif name in {"mode", "on", "off"}:
+        if previous is None:
+            text = ru.MODE_CURRENT.format(mode=mode, **thresholds).split("\n\nВ режиме", 1)[0]
+        elif previous.mode == row.mode:
+            text = ru.MODE_SAME.format(mode=mode)
+        elif name == "on":
+            text = ru.MODE_ON
+        elif name == "off":
+            text = ru.MODE_OFF
+        else:
+            text = ru.MODE_SET.format(new=mode, old=labels.MODES.get(previous.mode, "не распознан"))
+        if row.mode != "off":
+            text += "\n\n" + notice
+    elif name == "threshold":
+        text = (ru.THRESHOLD_SET if previous else ru.THRESHOLD_CURRENT).format(**thresholds)
+    elif name == "editpolicy":
+        text = (ru.EDITPOLICY_SET if previous else ru.EDITPOLICY_CURRENT).format(
+            policy=labels.EDITS.get(row.edit_policy, "не распознана"),
+        ) + "\n\n" + EDIT_LIMITATION
+    elif name in {"warnlimit", "warnaction"}:
+        if name == "warnlimit":
+            message = ru.WARNLIMIT_SET if previous else ru.WARNLIMIT_CURRENT
+        else:
+            message = ru.WARNACTION_SET if previous else ru.WARNACTION_CURRENT
+        text = message.format(limit=row.max_warnings, action=describe_chat_limit(row))
+        text += "\n\n" + _LOCAL_EFFECTS
+    elif name == "muteduration":
+        text = (ru.MUTEDURATION_SET if previous else ru.MUTEDURATION_CURRENT).format(
+            duration=_term(row.mute_duration),
+        )
+    else:
+        text = (ru.BANDURATION_SET if previous else ru.BANDURATION_CURRENT).format(
+            duration=_term(row.ban_duration),
+        )
+    return template(text)
 
 
 class ChatSettings(_SQLiteStore):
@@ -200,7 +238,7 @@ class ChatSettings(_SQLiteStore):
                 return
             effective = Chat.from_row({**dict(row), **fields})
             if not ReplyQueue.complete_in_transaction(
-                conn, now, claim, (_render_setting(name, effective),),
+                conn, now, claim, (_render_setting(name, effective, Chat.from_row(row)),),
             ):
                 return
             conn.execute(
@@ -235,20 +273,27 @@ class ChatSettings(_SQLiteStore):
             current = read_stopwords(row)
             options = None
             if args.operation == "add":
-                result = plan_add(current, args.word)
-                text = _ADD_TEXT[result.status]
-                if result.status is AddStatus.ADDED:
-                    options = stopword_options(row, (*current.words, result.word), current.score)
+                try:
+                    result = plan_add(current, args.word)
+                except StopwordError as error:
+                    text = _stopword_error(error)
+                else:
+                    added = result.status is AddStatus.ADDED
+                    text = _added(result.status, result.word, len(current.words) + added)
+                    if added:
+                        options = stopword_options(
+                            row, (*current.words, result.word), current.score,
+                        )
             elif args.operation == "remove":
                 word = plan_remove(current, args.word)
-                text = "Стоп-слово удалено." if word else "Стоп-слово не найдено."
+                text = _removed(word)
                 if word is not None:
                     words = tuple(item for item in current.words if item != word)
                     options = stopword_options(row, words, current.score)
             else:
                 assert args.operation == "weight" and args.score is not None
                 options = stopword_options(row, current.words, args.score)
-                text = f"Вес стоп-слов: {args.score}."
+                text = template(ru.STOPWORD_WEIGHT_SET.format(score=args.score))
             committed = ReplyQueue.complete_in_transaction(conn, now, claim, (text,))
             if committed and options is not None:
                 conn.execute(
@@ -269,34 +314,29 @@ async def apply_setting(
 ) -> str:
     if name == "dellog":
         return (
-            "Назначение журнала очищено."
+            template(ru.LOG_DELETED.replace("Канал журнала отключён", "Беседа журнала отключена"))
             if await store.set_log_chat(chat, None) else "Настройки беседы недоступны."
         )
+    previous = await store.get_chat(chat)
     row = (
         await store.update_chat(chat, **dict(change.fields))
-        if change.fields else await store.get_chat(chat)
+        if change.fields else previous
     )
     if row is None:
         return "Настройки беседы недоступны."
-    mute = f"Срок локального мута: {_term(row.mute_duration)}."
-    ban = f"Срок локального бана: {_term(row.ban_duration)}."
     if name == "settings":
         log = await store.resolve_log_chat(chat)
-        filters = await store.list_filters(chat)
         whitelist = await store.list_whitelist(chat)
-        first = {
-            "none": "без дополнительных правил",
-            "review": "отправлять на проверку",
-            "block": "блокировать в пределах доступных прав",
-        }.get(row.first_message_action, "неизвестно")
-        return "\n".join((
-            _mode(row), _threshold(row), _edit(row), _warn(row), mute, ban, _LOCAL_EFFECTS,
-            f"Первое наблюдаемое сообщение участника: {first}.",
-            f"Назначение журнала: {log.native_peer_id if log else 'не задано'}.",
-            f"Включено фильтров: {sum(item.enabled for item in filters)}. "
-            f"Записей в белом списке: {len(whitelist)}.",
-        ))
-    return _render_setting(name, row)
+        return template(ru.SETTINGS.replace("Канал журнала", "Беседа журнала").format(
+            mode=labels.MODES.get(row.mode, "не распознан"), review=row.review_threshold,
+            block=row.block_threshold, max_warnings=row.max_warnings,
+            limit_action=describe_chat_limit(row), mute=_term(row.mute_duration),
+            ban=_term(row.ban_duration),
+            first=labels.FIRST_MESSAGE.get(row.first_message_action, "нет данных"),
+            edit=labels.EDITS.get(row.edit_policy, "нет данных"),
+            log=log.native_peer_id if log else "не задана", whitelisted=len(whitelist),
+        ) + "\n\n" + EDIT_LIMITATION + " " + _LOCAL_EFFECTS)
+    return _render_setting(name, row, previous if change.fields else None)
 
 
 class _ScopedFilters:
@@ -332,15 +372,20 @@ async def apply_stopword(args: StopwordArgs, chat: ChatRef, store: ScopedStore) 
         service = StopwordService(_ScopedFilters(store, chat))  # type: ignore[arg-type]
         cid = chat.chat_id
         if args.operation == "add":
-            result = await service.add(cid, args.word)
-            return (_ADD_TEXT[result.status],)
+            try:
+                result = await service.add(cid, args.word)
+            except StopwordError as error:
+                return (_stopword_error(error),)
+            return (_added(result.status, result.word, len((await service.get(cid)).words)),)
         if args.operation == "remove":
-            removed = await service.remove(cid, args.word)
-            return ("Стоп-слово удалено." if removed else "Стоп-слово не найдено.",)
+            return (_removed(await service.remove(cid, args.word)),)
         if args.score is not None:
             await service.set_score(cid, args.score)
+            return (template(ru.STOPWORD_WEIGHT_SET.format(score=args.score)),)
         current = await service.get(cid)
-        weight = f"Вес стоп-слов: {current.score}."
         if args.operation == "weight":
-            return (weight,)
-        return (weight, *current.words) if current.words else (f"Стоп-слов нет. {weight}",)
+            return (template(ru.STOPWORD_WEIGHT_CURRENT.format(score=current.score)),)
+        return (template(ru.STOPWORD_LIST.format(
+            count=len(current.words), limit=MAX_WORDS, score=current.score,
+            words="\n".join(f"• {escape(word)}" for word in current.words),
+        ) if current.words else ru.STOPWORD_EMPTY),)

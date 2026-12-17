@@ -98,6 +98,20 @@ def test_force_action_bans_immediately() -> None:
     assert decision.reason == "force_action"
 
 
+@pytest.mark.parametrize(("saved", "effective"), [(0, 0), (1, 60), (29, 60), (30, 30)])
+def test_short_punishments_remain_temporary(saved: int, effective: int) -> None:
+    policy = StrikePolicy(mute_duration=saved, ban_duration=saved)
+    assert policy.escalate(2).duration == effective
+    assert policy.escalate(3).duration == effective
+    assert policy.decide(make_verdict(VerdictAction.BLOCK, forced=True), 0).duration == effective
+
+
+@pytest.mark.parametrize("action", [Punishment.MUTE, Punishment.BAN])
+def test_short_limit_duration_overrides_chat_duration(action: Punishment) -> None:
+    policy = StrikePolicy(limit_action=action, limit_duration=15)
+    assert policy.escalate(2).duration == 60
+
+
 def test_policy_from_chat_reads_chat_fields() -> None:
     class FakeChat:
         max_warnings = 5

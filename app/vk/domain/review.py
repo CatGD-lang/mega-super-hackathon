@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from html import escape
 
 from app.commands import Access
 from app.db.contract.models import Chat
@@ -19,11 +20,14 @@ from app.db.vk_storage.review import (
 )
 from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, UserRef
 from app.services.cooldown import Cooldown
-from app.services.strikes import StrikePolicy
+from app.services.strikes import StrikePolicy, render_template
+from app.texts import ru
+from app.texts.labels import reason_label
 from app.vk.domain.buttons import ButtonRegistry, ButtonSelection, Choice, ReviewTarget
 from app.vk.domain.delivery import MenuReply, ReviewNotice
 from app.vk.domain.effects import SanctionExecutor, SanctionIntent
 from app.vk.domain.membership import Directory, Guard, is_human
+from app.vk.domain.presentation import template
 from app.vk.domain.strike_effects import apply_limit, limit_reply
 from app.vk.transport.events import CHAT_BASE, ButtonPress, IncomingMessage
 
@@ -42,16 +46,22 @@ _HELP = (
 class Reviews:
     def __init__(
         self, store: ScopedStore, directory: Directory, records: ReviewRecords,
-        *, peers: frozenset[int], executor: SanctionExecutor | None = None,
+        *, peers: frozenset[int], linked_peers: bool = False, executor: SanctionExecutor | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._store = store
         self._directory = directory
         self._records = records
         self._peers = peers
+        self._linked_peers = linked_peers
         self._executor = executor
         self._notices = Cooldown(30, clock=clock)
         self.buttons = ButtonRegistry(bot_id=store.bot_id, authorize_review=self.authorize)
+
+    async def _allows(self, chat: ChatRef) -> bool:
+        return chat.native_peer_id in self._peers or (
+            self._linked_peers and await self._store.resolve_feed_chat(chat.native_peer_id) == chat
+        )
 
     def _intent(
         self, review: ReviewTarget, subject: ReviewSubject, action: str,
@@ -76,11 +86,11 @@ class Reviews:
         *, recover: bool = False, automatic: bool = False,
     ) -> ReviewNotice | None:
         settings = await self._store.get_chat(source)
-        if settings is None or settings.org_id is None or source.native_peer_id not in self._peers:
+        if settings is None or settings.org_id is None or not await self._allows(source):
             return None
         destination = (source if settings.log_channel_id is None
                        else await self._store.resolve_log_chat(source))
-        if destination is None or destination.native_peer_id not in self._peers:
+        if destination is None or not await self._allows(destination):
             return None
         target = ReviewTarget(source, settings.org_id, event_id)
         if recover and await self._directory.access(event, source) < Access.MODERATOR:
@@ -111,11 +121,11 @@ class Reviews:
             choices += (_WARN, _WHITELIST)
             if self._executor is not None:
                 choices += tuple(choice for choice in _NATIVE if self._executor.supports_action(
-                    source, deletes=choice.action == "delete",
+                    source, deletes=choice.action == "delete", org_id=target.org_id,
                 ) and (choice.action != "delete" or subject.cmid is not None))
-                if self._executor.supports_mute(source):
+                if self._executor.supports_mute(source, target.org_id):
                     choices += (_MUTE,)
-                if self._executor.supports_ban(source):
+                if self._executor.supports_ban(source, target.org_id):
                     choices += (_BAN,)
         try:
             menu = self.buttons.prepare(
@@ -123,16 +133,23 @@ class Reviews:
             )
         except ValueError:
             return None  # Bounded menu registry; the durable review is still open.
+        # The shared layout only receives stored metadata, never the private excerpt
+        # or the reporter's reason or identity.
+        text = template(render_template(
+            ru.REVIEW_NOTIFY, author=f"VK ID {subject.author}", chat_id=source.native_peer_id,
+            message_id=subject.cmid if subject.cmid is not None else "неизвестно",
+            score=subject.score, rules=escape(reason_label(subject.rule_id)),
+        ))
+        text += f"\n\nЗапись № {event_id} · /case {event_id}"
         return ReviewNotice(destination.native_peer_id, event_id, MenuReply(
-            f"Инцидент №{event_id}: требуется решение модератора." + menu.text_suffix,
-            menu.bind, menu.keyboard_json, open_review,
+            text + menu.text_suffix, menu.bind, menu.keyboard_json, open_review,
         ), recovery=recover)
 
     async def help_notice(
         self, event: IncomingMessage, source: ChatRef, event_id: int,
     ) -> ReviewNotice | None:
         if (not is_human(event.native_author_id) or event.native_peer_id != source.native_peer_id
-                or event.bot_id != source.bot_id or source.native_peer_id not in self._peers):
+                or event.bot_id != source.bot_id or not await self._allows(source)):
             return None
         settings = await self._store.get_chat(source)
         if settings is None or settings.org_id is None:
@@ -159,8 +176,8 @@ class Reviews:
         if (
             review is None or action not in REVIEW_CHOICES
             or event.bot_id != self._store.bot_id
-            or event.native_peer_id not in self._peers
-            or review.source.native_peer_id not in self._peers
+            or not CHAT_BASE < event.native_peer_id < 2**63
+            or not await self._allows(review.source)
         ):
             return False
         # A text selection in review must explicitly quote this bot's notice.
@@ -170,7 +187,7 @@ class Reviews:
         ):
             return False
         destination = await self._store.resolve_chat(event.native_peer_id)
-        if destination is None:
+        if destination is None or not await self._allows(destination):
             return False
         subject = await self._records.open_subject(
             review.source, destination, review.org_id, review.event_id,
@@ -179,13 +196,13 @@ class Reviews:
         if subject is None or subject.author == actor.user_id:
             return False
         if action == "ban" and (self._executor is None
-                                 or not self._executor.supports_ban(review.source)):
+                                 or not self._executor.supports_ban(review.source, review.org_id)):
             return False
         if (action in NATIVE_CHOICES and action != "ban"
                 and self._intent(review, subject, action, actor.user_id) is None):
             return False
         if action == "mute" and (self._executor is None
-                                 or not self._executor.supports_mute(review.source)):
+                                 or not self._executor.supports_mute(review.source, review.org_id)):
             return False
         if action in {"warn", "mute"} or action in NATIVE_CHOICES:
             return await self._directory.guard_target(
@@ -210,12 +227,14 @@ class Reviews:
                 return False
             action = choice.choice.action
             effect = None
-            if action == "mute" and (self._executor is None
-                                     or not self._executor.supports_mute(review.source)):
+            if action == "mute" and (self._executor is None or not self._executor.supports_mute(
+                review.source, review.org_id,
+            )):
                 return False
             if action in NATIVE_CHOICES:
-                if action == "ban" and (self._executor is None
-                                         or not self._executor.supports_ban(review.source)):
+                if action == "ban" and (self._executor is None or not self._executor.supports_ban(
+                    review.source, review.org_id,
+                )):
                     return False
                 if action != "ban" and self._intent(
                     review, subject, action, event.native_author_id,

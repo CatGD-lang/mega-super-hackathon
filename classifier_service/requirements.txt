@@ -1,4 +1,4 @@
-# Рантайм сервиса-классификатора (Python 3.10+). aiogram и ядро бота не нужны.
+# Рантайм сервиса-классификатора (Python 3.12+). aiogram и ядро бота не нужны.
 # Тестовые зависимости (httpx для TestClient, pytest) - в requirements-dev.txt в корне.
 fastapi==0.166.0
 uvicorn==0.56.0

@@ -176,7 +176,7 @@ class SQLiteInbox(_SQLiteStore):
             row = conn.execute(
                 """INSERT INTO vk_poll_cursor(group_id, epoch, lease_expires_at) VALUES (?, 1, ?)
                    ON CONFLICT(group_id) DO UPDATE SET epoch = epoch + 1,
-                       lease_expires_at = excluded.lease_expires_at
+                       lease_expires_at = excluded.lease_expires_at, last_live_poll_at = NULL
                    WHERE lease_expires_at IS NULL OR lease_expires_at <= ?
                    RETURNING epoch""", (group_id, now + ttl_seconds, now),
             ).fetchone()
@@ -263,10 +263,13 @@ class SQLiteInbox(_SQLiteStore):
             conn.execute(
                 """UPDATE vk_poll_cursor SET ts = ?, revision = ?, generation = ?, gap_reason = ?,
                    gap_from_ts = ?, gap_to_ts = ?, gap_revision = ?, last_ingest_seq = ?,
-                   retained_count = retained_count + ? WHERE group_id = ?""",
+                    retained_count = retained_count + ?,
+                    last_live_poll_at = CASE WHEN ? THEN ? ELSE last_live_poll_at END
+                    WHERE group_id = ?""",
                 (cursor.ts, cursor.revision, cursor.generation, gap.reason.value if gap else None,
                  gap.from_ts if gap else None, gap.to_ts if gap else None,
-                 gap.revision if gap else None, seq, len(inserts), group_id),
+                 gap.revision if gap else None, seq, len(inserts),
+                 change.expected.ts is not None and gap is None, now, group_id),
             )
             return CommitResult.COMMITTED
 

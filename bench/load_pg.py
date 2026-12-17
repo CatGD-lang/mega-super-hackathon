@@ -778,7 +778,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench.load_pg",
         description=(
-            "Нагрузочный харнесс чтений дашборда «Щит-Контур» на async-пуле PostgreSQL. "
+            "Нагрузочный харнесс чтений дашборда Phylax Chat Manager на async-пуле PostgreSQL. "
             "Фаза нагрузки — только SELECT."
         ),
     )

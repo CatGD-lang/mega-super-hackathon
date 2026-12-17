@@ -52,6 +52,7 @@ from app.services.manual import (
 )
 from app.services.stopwords import AddStatus, StopwordService
 from app.texts import ru
+from app.utils.punishment_pages import render_punishment_pages
 
 STOPWORD_ADD = frozenset({"add", "добавить"})
 STOPWORD_DEL = frozenset({"del", "remove", "rm", "удалить", "убрать"})
@@ -81,10 +82,6 @@ async def _allowed(message: Message, bot: Bot, name: str, access: Access | None)
     return await ensure_allowed(message, bot, get_spec(name), access)
 
 
-def _reason(exc: TelegramAPIError) -> str:
-    return html.escape(str(getattr(exc, "message", None) or exc)[:120])
-
-
 # --- /stopword ---------------------------------------------------------------
 
 
@@ -104,7 +101,7 @@ def _render_words(words: tuple[str, ...]) -> str:
         item = f"<code>{html.escape(word)}</code>"
         size += len(item.encode("utf-16-le")) // 2 + 2
         if size > LIST_TEXT_LIMIT:
-            shown.append(f"… и ещё {len(words) - index}")
+            shown.append(f"и ещё {len(words) - index}")
             break
         shown.append(item)
     return ", ".join(shown)
@@ -363,8 +360,8 @@ async def cmd_setlog(
             ru.LOG_LINKED_NOTE.format(title=_chat_title(message, chat.title)),
             disable_notification=True,
         )
-    except TelegramAPIError as exc:
-        await message.answer(ru.LOG_CANT_WRITE.format(reason=_reason(exc)))
+    except TelegramAPIError:
+        await message.answer(ru.LOG_CANT_WRITE)
         return
 
     await repos.chats.update(chat.chat_id, log_channel_id=info.id)
@@ -395,8 +392,8 @@ async def cmd_testlog(
             ru.LOG_TEST_NOTE.format(title=_chat_title(message, chat.title), chat_id=chat.chat_id),
             disable_notification=True,
         )
-    except TelegramAPIError as exc:
-        await message.answer(ru.LOG_TEST_FAILED.format(reason=_reason(exc)))
+    except TelegramAPIError:
+        await message.answer(ru.LOG_TEST_FAILED)
         return
     await message.answer(ru.LOG_TEST_OK.format(channel_id=chat.log_channel_id))
 
@@ -499,11 +496,11 @@ async def cmd_setrules(
 # --- /me ---------------------------------------------------------------------
 
 
-def _render_punishments(status: MemberStatus) -> str:
+def _render_punishments(status: MemberStatus) -> list[str]:
     if status.punishments is None:
-        return ru.STATUS_UNKNOWN
+        return [ru.STATUS_PUNISHMENTS_UNKNOWN]
     if not status.punishments:
-        return ru.STATUS_NO_PUNISHMENTS
+        return [ru.STATUS_NO_PUNISHMENTS]
     parts = []
     for item in status.punishments:
         until = (
@@ -512,9 +509,11 @@ def _render_punishments(status: MemberStatus) -> str:
             else ru.STATUS_UNTIL.format(time=_utc(item.until, "%d.%m.%Y %H:%M"))
         )
         parts.append(
-            ru.STATUS_PUNISHMENT.format(kind=ru.STATUS_KINDS.get(item.kind, item.kind), until=until)
+            ru.STATUS_PUNISHMENT.format(
+                kind=ru.STATUS_KINDS.get(item.kind, "неизвестное ограничение"), until=until
+            )
         )
-    return ", ".join(parts)
+    return parts
 
 
 @handler("me")
@@ -549,12 +548,15 @@ async def cmd_me(
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
     status = await member_status(repos, chat.chat_id, target.user_id, warn_limit=chat.max_warnings)
     joined = ru.STATUS_UNKNOWN if status.joined_at is None else _utc(status.joined_at, "%d.%m.%Y")
-    await message.answer(
-        ru.STATUS.format(
+
+    def render(punishments: str) -> str:
+        return ru.STATUS.format(
             title=title,
             joined=joined,
             warnings=status.warnings,
             limit=status.warn_limit,
-            punishments=_render_punishments(status),
+            punishments=punishments,
         )
-    )
+
+    for page in render_punishment_pages(render, _render_punishments(status)):
+        await message.answer(page)

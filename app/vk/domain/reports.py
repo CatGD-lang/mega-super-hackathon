@@ -13,9 +13,11 @@ from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.moderation import _chat, _check_message, protected_original
 from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.services.reports import EXCERPT_MAX, REPORT_COOLDOWN, REPORT_RULE_ID
+from app.texts import ru
 from app.vk.domain.commands import MessageArgs
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.membership import Directory, is_human
+from app.vk.domain.presentation import template
 
 _UNCONFIRMED = "Не удалось подтвердить, что сообщение принадлежит участнику VK вне штата."
 
@@ -37,15 +39,22 @@ class Reports(_SQLiteStore):
         if (
             quote is None or message is None or message.chat != chat
             or quote.native_peer_id != claim.peer_id or quote.cmid != message.message_id
-            or not is_human(quote.native_author_id) or quote.native_author_id == reporter
         ):
             return None, (_UNCONFIRMED,)
+        if quote.native_author_id == reporter:
+            return None, (ru.REPORT_SELF,)
+        if quote.native_author_id == -chat.bot_id:
+            return None, (ru.REPORT_BOT,)
+        if not is_human(quote.native_author_id):
+            return None, (ru.REPORT_NO_AUTHOR,)
         if expected_org is None:
             return None, ("Жалобы доступны после привязки беседы к организации.",)
         target = quote.native_author_id
         member = await self._directory.member(chat, UserRef("vk", target))
-        if member is None or member.admin is not False:
+        if member is None or member.admin is None:
             return None, (_UNCONFIRMED,)
+        if member.admin:
+            return None, (ru.REPORT_STAFF,)
 
         def write(conn: sqlite3.Connection, now: float) -> int | None:
             row = _chat(conn, chat)
@@ -57,7 +66,7 @@ class Reports(_SQLiteStore):
                 "SELECT 1 FROM staff WHERE platform = 'vk' AND chat_id = ? AND user_id = ?",
                 (chat.chat_id, target),
             ).fetchone() is not None:
-                ReplyQueue.complete_in_transaction(conn, now, claim, (_UNCONFIRMED,))
+                ReplyQueue.complete_in_transaction(conn, now, claim, (ru.REPORT_STAFF,))
                 return None
             if protected_original(conn, chat, expected_org, message.message_id, target):
                 ReplyQueue.complete_in_transaction(
@@ -67,12 +76,12 @@ class Reports(_SQLiteStore):
             stamp = int(now)
             prior = conn.execute(
                 "SELECT 1 FROM reports WHERE platform = 'vk' AND chat_id = ? AND org_id = ? "
-                "AND reporter_id = ? AND created_at > ? AND message_id = ?",
-                (chat.chat_id, expected_org, reporter, stamp - REPORT_COOLDOWN, message.message_id),
+                "AND message_id = ?",
+                (chat.chat_id, expected_org, message.message_id),
             ).fetchone()
             if prior is not None:
                 ReplyQueue.complete_in_transaction(
-                    conn, now, claim, ("Вы уже жаловались на это сообщение.",),
+                    conn, now, claim, (ru.REPORT_DUPLICATE,),
                 )
                 return None
             last = conn.execute(
@@ -82,10 +91,12 @@ class Reports(_SQLiteStore):
             ).fetchone()[0]
             if last is not None and (remaining := last + REPORT_COOLDOWN - stamp) > 0:
                 ReplyQueue.complete_in_transaction(
-                    conn, now, claim, (f"Отправить новую жалобу можно через {remaining} с.",),
+                    conn, now, claim, (ru.REPORT_COOLDOWN.format(seconds=remaining),),
                 )
                 return None
-            if not ReplyQueue.complete_in_transaction(conn, now, claim, ("Жалоба принята.",)):
+            if not ReplyQueue.complete_in_transaction(
+                conn, now, claim, (template(ru.REPORT_ACCEPTED),),
+            ):
                 return None
             findings = [{"rule_id": REPORT_RULE_ID, "title": "Жалоба участника",
                          "category": "report", "severity": "low", "score": 0}]

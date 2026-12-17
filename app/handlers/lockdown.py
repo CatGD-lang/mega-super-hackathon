@@ -75,8 +75,8 @@ async def _duration(
         return True, None
     try:
         return True, parse_duration(args)
-    except DurationError as exc:
-        await _say(bot, message.chat.id, moderation, texts.BAD_DURATION.format(error=exc))
+    except DurationError:
+        await _say(bot, message.chat.id, moderation, texts.BAD_DURATION)
         return False, None
 
 

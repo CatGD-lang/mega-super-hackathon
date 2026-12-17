@@ -118,10 +118,10 @@ async def test_mode_switches_and_shows_current(db: aiosqlite.Connection) -> None
     chat = await repos.chats.get(CHAT_ID)
     assert chat is not None
     assert chat.mode == "auto"
-    assert "auto" in message.answers[-1]
+    assert "Сейчас: автоматическая" in message.answers[-1]
 
     await cmd_mode(message, CommandObject(args=None), bot, repos)  # type: ignore[arg-type]
-    assert "review-порог" in message.answers[-1].lower() or "Review-порог" in message.answers[-1]
+    assert "Отправлять на проверку: от 30 баллов" in message.answers[-1]
 
 
 async def test_mode_rejects_unknown_value(db: aiosqlite.Connection) -> None:
@@ -171,8 +171,8 @@ async def test_check_shows_verdict_without_actions(db: aiosqlite.Connection) -> 
     )
 
     assert moderation.calls == ["спам и ссылка"]
-    assert "block" in message.answers[-1]
-    assert "test_rule" in message.answers[-1]
+    assert "Решение: <b>блокировка</b>" in message.answers[-1]
+    assert "Тестовое правило" in message.answers[-1] and "test_rule" not in message.answers[-1]
     assert await repos.events.recent(chat_id=CHAT_ID) == []
 
 
@@ -196,18 +196,18 @@ async def test_stats_counts_events_and_warnings(db: aiosqlite.Connection) -> Non
     repos = Repositories.from_connection(db)
     await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
     await repos.events.add(CHAT_ID, verdict="review", score=40, rule_id="spam_rule")
-    await repos.events.add(CHAT_ID, verdict="block", score=80, rule_id="recr_rule")
+    await repos.events.add(CHAT_ID, verdict="block", score=80, rule_id="chat_stopword")
     await repos.warnings.add(CHAT_ID, USER_ID, rule_id="spam_rule", ttl_seconds=3600)
     message = FakeMessage()
 
     await cmd_stats(message, FakeBot(), db, repos)  # type: ignore[arg-type]
 
     text = message.answers[-1]
-    assert "Событий: <code>2</code>" in text
-    assert "На проверку: <code>1</code>" in text
-    assert "Заблокировано: <code>1</code>" in text
-    assert "Активных варнов: <code>1</code>" in text
-    assert "recr_rule" in text
+    assert "Всего записей: <b>2</b>" in text
+    assert "На проверку: 1" in text
+    assert "Заблокировано: 1" in text
+    assert "Действующих предупреждений: 1" in text
+    assert "стоп-слово чата — 1" in text
 
 
 async def test_stats_requires_admin(db: aiosqlite.Connection) -> None:
@@ -322,9 +322,26 @@ async def test_wl_list_shows_entries(db: aiosqlite.Connection) -> None:
 
     await cmd_wl(message, CommandObject(args=None), FakeBot(), repos)  # type: ignore[arg-type]
 
-    text = message.answers[-1]
-    assert "777" in text
-    assert "888" in text
+    users = "\n".join(ru.WL_ENTRY.format(user_id=user_id) for user_id in (777, 888))
+    assert message.answers == [ru.WL_LIST.format(count=2, users=users)]
+
+
+async def test_wl_list_splits_long_output_without_losing_entries(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    await repos.chats.get_or_create(CHAT_ID, title="Тестовый чат")
+    user_ids = range(10**18, 10**18 + 200)
+    for user_id in reversed(user_ids):
+        await repos.whitelist.add(CHAT_ID, user_id)
+    message = FakeMessage()
+
+    await cmd_wl(message, CommandObject(args="list"), FakeBot(), repos)  # type: ignore[arg-type]
+
+    header = ru.WL_LIST.format(count=len(user_ids), users="")
+    assert len(message.answers) > 1
+    assert all(text.startswith(header) and len(text) <= 4096 for text in message.answers)
+    assert "\n".join(text.removeprefix(header) for text in message.answers) == "\n".join(
+        ru.WL_ENTRY.format(user_id=user_id) for user_id in user_ids
+    )
 
 
 async def test_wl_list_empty(db: aiosqlite.Connection) -> None:
@@ -383,10 +400,10 @@ async def test_settings_shows_chat_configuration(db: aiosqlite.Connection) -> No
     await cmd_settings(message, FakeBot(), repos)  # type: ignore[arg-type]
 
     text = message.answers[-1]
-    assert "auto" in text
-    assert "<code>5</code>" in text
+    assert "Модерация: автоматическая" in text
+    assert "Предупреждений до наказания: 5" in text
     assert "<code>-1009</code>" in text
-    assert "<code>1</code>" in text  # белый список
+    assert "Участников в белом списке: 1" in text
     assert "1 ч" in text
 
 
@@ -431,7 +448,7 @@ async def test_threshold_shows_current_and_rejects_garbage(db: aiosqlite.Connect
     message = FakeMessage()
 
     await cmd_threshold(message, CommandObject(args=None), FakeBot(), repos)  # type: ignore[arg-type]
-    assert "<code>30</code>" in message.answers[-1]
+    assert "Отправлять на проверку: от 30 баллов" in message.answers[-1]
 
     await cmd_threshold(message, CommandObject(args="высоко 70"), FakeBot(), repos)  # type: ignore[arg-type]
     assert message.answers[-1] == ru.THRESHOLD_USAGE
@@ -491,7 +508,7 @@ async def test_editpolicy_sets_and_shows_policy(db: aiosqlite.Connection) -> Non
     await cmd_editpolicy(message, CommandObject(args="Удалять"), FakeBot(), repos)  # type: ignore[arg-type]
     chat = await repos.chats.get(CHAT_ID)
     assert chat is not None and chat.edit_policy == "delete"
-    assert "<code>delete</code>" in message.answers[-1]
+    assert "Теперь: удалять." in message.answers[-1]
 
 
 async def test_editpolicy_rejects_unknown_value(db: aiosqlite.Connection) -> None:
@@ -528,7 +545,7 @@ async def test_lastlog_lists_recent_events(db: aiosqlite.Connection) -> None:
         CHAT_ID,
         verdict="block",
         score=80,
-        rule_id="spam_rule",
+        rule_id="chat_stopword",
         action="delete+ban",
         message_id=10,
     )
@@ -537,10 +554,10 @@ async def test_lastlog_lists_recent_events(db: aiosqlite.Connection) -> None:
     await cmd_lastlog(message, CommandObject(args="5"), FakeBot(), repos)  # type: ignore[arg-type]
 
     text = message.answers[-1]
-    assert "spam_rule" in text
-    assert "block" in text
-    assert "<code>80</code>" in text
-    assert "delete+ban" in text
+    assert "Причина: стоп-слово чата" in text
+    assert "блокировка (80 из 100)" in text
+    assert "Действие: удалить сообщение, заблокировать участника" in text
+    assert "chat_stopword" not in text and "delete+ban" not in text
 
 
 async def test_lastlog_empty_and_usage(db: aiosqlite.Connection) -> None:

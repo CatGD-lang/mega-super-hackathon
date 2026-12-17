@@ -84,8 +84,10 @@ async def vk(db: Path, provider: str, data: dict, stop: asyncio.Event) -> None:
         enabled=True, group_id=group, token=f"e2e-vk-{group}", database_path=db,
         feed_webhook_secret=VK_SECRET if panel else "",
     )
-    policy = runner.RuntimePolicy(peers=frozenset({peer}), commands=True)
-    grants = {
+    self_service = data.get("self_service", False)
+    policy = runner.RuntimePolicy(peers=frozenset() if self_service else frozenset({peer}),
+                                  commands=True, self_service=self_service)
+    grants = None if self_service else {
         ChatRef("vk", chat, group, peer, "conversation"): EffectCapabilities(
             delete_for_all=True, feed_actions=frozenset({"delete"}), feed_org_id=org,
         ),
@@ -105,13 +107,16 @@ async def vk(db: Path, provider: str, data: dict, stop: asyncio.Event) -> None:
 
 async def web(db: Path, data: dict, stop: asyncio.Event) -> None:
     from web.app import create_app
+    from web import message_feed
 
     os.environ["SHIELD_VK_GROUP_ID"] = str(data["scopes"][0][0])
     os.environ["SHIELD_VK_FEED_WEBHOOK_SECRET"] = VK_SECRET
-    app = create_app(
-        db, backend="sqlite", serve_site=False, secure_cookies=False,
-        vk_feed_grants={(bot, chat, org): {"delete"} for bot, _, chat, org in data["scopes"]},
-    )
+    with patch.object(message_feed, "load_local_config", return_value=None):
+        app = create_app(
+            db, backend="sqlite", serve_site=False, secure_cookies=False,
+            vk_feed_grants={(bot, chat, org): {"delete"} for bot, _, chat, org in data["scopes"]
+                            if bot not in data.get("self_service_groups", ())},
+        )
     server = uvicorn.Server(uvicorn.Config(
         app, host="127.0.0.1", port=0, access_log=False, timeout_graceful_shutdown=3,
     ))

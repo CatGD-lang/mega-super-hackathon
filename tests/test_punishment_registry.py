@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import aiosqlite
+import pytest
 
 from app.analysis.manager import create_manager
 from app.analysis.rules import load_ruleset
@@ -15,6 +19,7 @@ from app.services.actions import ModerationAction
 from app.services.dedup import DedupCache
 from app.services.moderation import ModerationRequest, ModerationService
 from app.services.strikes import Punishment
+from app.services.telegram_executor import TelegramActionExecutor
 
 MANAGER = create_manager(load_ruleset())
 
@@ -96,10 +101,36 @@ async def test_auto_mute_on_limit_is_recorded_with_until(db: aiosqlite.Connectio
     assert records[0].until == NOW + 3600
 
 
-async def test_review_button_ban_is_recorded_as_manual(db: aiosqlite.Connection) -> None:
+async def test_short_auto_mute_matches_notice_and_registry(db: aiosqlite.Connection) -> None:
+    service, repos = build(db)
+    bot = SimpleNamespace(
+        delete_message=AsyncMock(return_value=True),
+        restrict_chat_member=AsyncMock(return_value=True),
+        send_message=AsyncMock(),
+    )
+    service.executor = TelegramActionExecutor(bot, notice_ttl=0, clock=lambda: NOW)
+    await repos.chats.get_or_create(CHAT_ID)
+    await repos.chats.update(
+        CHAT_ID, mode="auto", review_threshold=10, block_threshold=30,
+        max_warnings=1, mute_duration=15,
+    )
+
+    outcome = await service.handle(request(REVIEW_TEXT))
+
+    assert outcome.punishment is Punishment.MUTE
+    assert bot.restrict_chat_member.call_args.kwargs["until_date"] == NOW + 60
+    assert "Срок: 1 мин" in bot.send_message.call_args.args[1]
+    records = await repos.punishments.list_for_user(CHAT_ID, USER_ID)
+    assert [(r.kind, r.until) for r in records] == [("mute", NOW + 60)]
+
+
+@pytest.mark.parametrize(("duration", "until"), [(0, None), (15, NOW + 60)])
+async def test_review_button_ban_is_recorded_as_manual(
+    db: aiosqlite.Connection, duration: int, until: int | None,
+) -> None:
     service, repos = build(db)
     await repos.chats.get_or_create(CHAT_ID)
-    await repos.chats.update(CHAT_ID, ban_duration=0)
+    await repos.chats.update(CHAT_ID, ban_duration=duration)
     outcome = await service.handle(request(REVIEW_TEXT))
     assert outcome.review_event_id is not None
 
@@ -108,7 +139,7 @@ async def test_review_button_ban_is_recorded_as_manual(db: aiosqlite.Connection)
     assert resolution is not None
     records = await repos.punishments.list_for_user(CHAT_ID, USER_ID)
     assert [(r.kind, r.source, r.moderator_id) for r in records] == [("ban", "manual", ADMIN_ID)]
-    assert records[0].until is None
+    assert records[0].until == until
 
 
 async def test_review_keep_records_nothing(db: aiosqlite.Connection) -> None:

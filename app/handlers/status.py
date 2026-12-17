@@ -21,6 +21,7 @@ from app.filters.roles import ensure_allowed
 from app.handlers.manual import _say
 from app.services.manual import ManualError, Target, message_args, parse_args, resolve_target
 from app.texts import status as texts
+from app.utils.punishment_pages import render_punishment_pages
 
 
 def format_date(timestamp: int | None) -> str:
@@ -30,9 +31,9 @@ def format_date(timestamp: int | None) -> str:
     return datetime.fromtimestamp(timestamp, tz=UTC).strftime(texts.STATUS_DATE_FORMAT)
 
 
-def format_punishments(records: list[PunishmentRecord]) -> str:
+def format_punishments(records: list[PunishmentRecord]) -> list[str]:
     if not records:
-        return texts.STATUS_NO_PUNISHMENTS
+        return [texts.STATUS_NO_PUNISHMENTS]
     parts = []
     for record in records:
         until = (
@@ -40,15 +41,15 @@ def format_punishments(records: list[PunishmentRecord]) -> str:
             if record.until is not None
             else texts.STATUS_FOREVER
         )
-        kind = texts.KIND_LABELS.get(record.kind, record.kind)
+        kind = texts.KIND_LABELS.get(record.kind, "неизвестное ограничение")
         parts.append(texts.STATUS_PUNISHMENT.format(kind=kind, until=until))
-    return ", ".join(parts)
+    return parts
 
 
 async def render_status(
     repos: Repositories, chat_id: int, target: Target, *, now: int | None = None
-) -> str:
-    """Текст карточки участника по данным БД."""
+) -> list[str]:
+    """Сообщения карточки участника по данным БД."""
     moment = int(time.time()) if now is None else int(now)
     seen = await repos.seen_users.get(chat_id, target.user_id)
     joined = None
@@ -56,13 +57,17 @@ async def render_status(
         joined = seen.joined_at if seen.joined_at is not None else seen.first_seen
     warns = await repos.warnings.count_active(chat_id, target.user_id, now=moment)
     active = await repos.punishments.list_active(chat_id, target.user_id, now=moment)
-    return texts.STATUS_CARD.format(
-        who=target.mention,
-        user_id=target.user_id,
-        joined=format_date(joined),
-        warns=warns,
-        punishments=format_punishments(active),
-    )
+
+    def render(punishments: str) -> str:
+        return texts.STATUS_CARD.format(
+            who=target.mention,
+            user_id=target.user_id,
+            joined=format_date(joined),
+            warns=warns,
+            punishments=punishments,
+        )
+
+    return render_punishment_pages(render, format_punishments(active))
 
 
 def _has_reply(message: Message) -> bool:
@@ -93,4 +98,5 @@ async def cmd_status(
     except ManualError as exc:
         await _say(message, moderation, exc.text)
         return
-    await _say(message, moderation, await render_status(repos, message.chat.id, target))
+    for page in await render_status(repos, message.chat.id, target):
+        await _say(message, moderation, page)

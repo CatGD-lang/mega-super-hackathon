@@ -1,107 +1,158 @@
 """Все тексты интерфейса. Хендлеры не содержат строк напрямую."""
 
-START = """<b>{project_name}</b> | Бот модерации
-Версия: <code>{version}</code>
+START = """<b>{project_name} — бот модерации</b>
 
-Проверяю текст, ссылки и пересылки в группах.
+Проверяю сообщения, ссылки и пересылки в группе.
 
-💬 Чтобы подключить модерацию, добавьте бота в группу и выдайте права администратора.
-<code>/mode review</code> — только уведомлять
-<code>/mode auto</code> — удалять и наказывать
+Добавьте меня в группу, назначьте администратором и выберите режим:
+• <code>/mode review</code> — сообщать о подозрительных сообщениях
+• <code>/mode auto</code> — удалять нарушения и наказывать по настройкам
 
-Список команд: /help"""
+💬 Все доступные команды: /help"""
+
+# У VK обычный текст, а Telegram поддерживает HTML-разметку.
+START_PLAIN = START.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", "")
 
 # Справку собирает app.commands.render_help из реестра команд.
-HELP_TITLE = "<b>Команды</b>"
-HELP_STAFF = "<b>Сотрудникам</b>"
-HELP_ADMIN = "<b>Администраторам</b>"
+HELP_TITLE = "<b>Команды бота</b>"
+HELP_STAFF = "<b>Для модерации</b>"
+HELP_ADMIN = "<b>Для администраторов</b>"
 HELP_LINE = "{command} — {summary}"
-HELP_SYNONYMS = " ({words})"
+HELP_SYNONYMS = " <i>({words})</i>"
 HELP_PREFIXES = (
-    "💬 Команды принимаются с <code>/</code>, <code>!</code> и <code>.</code>. "
-    "Регистр не важен: <code>!пинг</code> = <code>/ping</code>."
+    "Начинайте команды с <code>/</code>, <code>!</code> или <code>.</code>. "
+    "Регистр не важен: <code>!ПИНГ</code> — то же, что <code>/ping</code>."
 )
 
-HELP_ADMIN_TAIL = """<b>Режимы</b>
-<code>off</code> — бот ничего не делает
-<code>review</code> — спорное уходит админам, без наказаний
-<code>auto</code> — удаляет и наказывает по матрице
+HELP_ADMIN_TAIL = """<b>Как работает модерация</b>
+<code>off</code> — выключена
+<code>review</code> — ручная проверка; за запрещённые ссылки бот может наказать сам
+<code>auto</code> — удалять нарушения и наказывать по настройкам
 
-<b>Как подключить</b>
-1. Добавьте бота в группу.
-2. Выдайте права администратора.
-3. Узнайте chat_id командой /id.
-4. Когда всё готово, включите /mode auto."""
+<b>Как подключить бота</b>
+Добавьте бота в группу, назначьте администратором и выберите режим через /mode."""
 
-PONG = "🟢 Бот на связи"
+COMMAND_SUMMARIES = {
+    "start": "начать работу",
+    "help": "посмотреть доступные команды",
+    "ping": "проверить, отвечает ли бот",
+    "id": "узнать Telegram ID пользователя и чата",
+    "rating": "рейтинг нарушений: в чате и общий",
+    "check": "проверить текст без наказания",
+    "lastlog": "последние записи модерации",
+    "wl": "управлять белым списком",
+    "on": "включить ручную проверку",
+    "off": "выключить модерацию",
+    "threshold": "баллы для проверки и блокировки",
+    "muteduration": "срок запрета писать по умолчанию",
+    "banduration": "срок блокировки по умолчанию",
+    "editpolicy": "что делать с изменёнными сообщениями",
+    "mute": "запретить писать (без срока — бессрочно)",
+    "unmute": "вернуть право писать по правилам чата",
+    "ban": "заблокировать участника (без срока — бессрочно)",
+    "unban": "снять блокировку участника",
+    "kick": "исключить из чата с возможностью вернуться",
+    "warn": "предупредить участника",
+    "unwarn": "снять все действующие предупреждения",
+    "dm": "удалить сообщение, на которое ответили, и команду",
+    "unpin": "открепить указанное или последнее сообщение",
+    "warnaction": "наказание за достижение лимита предупреждений",
+    "unmuteall": "снять запреты писать от бота за указанный период",
+    "unbanall": "снять блокировки от бота за указанный период",
+    "rollback": "снять ограничения бота за указанный период",
+    "kickall": "включить защиту от рейда: исключать новых участников",
+    "kickalloff": "выключить защиту от рейда",
+    "un": "дать временную защиту от автомодерации",
+    "staff": "посмотреть команду модерации",
+    "staffadd": "добавить участника в команду модерации",
+    "staffdel": "убрать участника из команды модерации",
+    "setrules": "опубликовать или убрать правила чата",
+    "me": "ваши предупреждения и ограничения",
+    "status": "предупреждения и ограничения участника",
+    "setlog": "выбрать канал для уведомлений",
+    "dellog": "вернуть уведомления в этот чат",
+    "case": "открыть запись о модерации",
+    "export": "получить файл с журналом модерации",
+}
 
-ID = """🆔 <b>Данные чата и участника</b>
+HELP_ARGS = {
+    "wl": "[add/remove] [@имя или ID]",
+    "threshold": "[балл проверки] [балл блокировки]",
+    "staffadd": "<auditor/moderator> [@имя или ID]",
+    "staffdel": "[@имя или ID]",
+    "setlog": "<ID канала или @имя>",
+    "case": "<номер записи>",
+}
 
-chat_id: <code>{chat_id}</code>
-chat_type: <code>{chat_type}</code>
-user_id: <code>{user_id}</code>"""
+PONG = "🟢 <b>Я на связи.</b>"
 
-BOT_ADDED = """<b>Бот добавлен в чат</b>
-chat_id: <code>{chat_id}</code>
+ID = """<b>🆔 Идентификаторы Telegram</b>
 
-Режим модерации: /mode review (по умолчанию) или /mode auto.
+ID чата: <code>{chat_id}</code>
+Тип чата: {chat_type}
+Ваш Telegram ID: <code>{user_id}</code>"""
 
-💬 Для удаления сообщений и наказаний выдайте боту права администратора.
-Проверить связь: /ping"""
+BOT_ADDED = """<b>Я в вашей группе</b>
+ID чата: <code>{chat_id}</code>
 
-# --- Портал «Щит-Контур» (личные сообщения) ----------------------------
+По умолчанию — ручная проверка (<code>/mode review</code>).
+Включить автомодерацию: <code>/mode auto</code>.
 
-PORTAL_START = """<b>{project_name}</b>
+Для удаления сообщений и ограничения участников назначьте меня администратором.
+Проверить, что я на связи: /ping"""
 
-Версия: <code>{version}</code>
+# --- Портал Phylax Chat Manager (личные сообщения) ---------------------
+
+PORTAL_START = """<b>{project_name} — панель модерации</b>
+
 Ваш Telegram ID: <code>{user_id}</code>
-Панель: {site_url}
+Сайт: {site_url}
 
-💬 Для регистрации на сайте укажите этот Telegram ID и задайте пароль на сайте.
-Чтобы подключить организацию к панели, создайте её и получите код подключения.
-Чаты, в которые вы добавили бота, привяжутся автоматически."""
+Для регистрации нужны этот Telegram ID, email и пароль.
+
+Создайте организацию здесь и получите код для подключения к панели.
+Группы, в которые вы добавили бота, подключаются автоматически."""
 
 PORTAL_BTN_CREATE = "Создать организацию"
 PORTAL_BTN_CODE = "Получить код подключения"
 
 PORTAL_ORG_CREATED = """<b>Организация создана</b>
-Название: <b>{name}</b>
-ID: <code>{org_id}</code>
+{name} · № <code>{org_id}</code>
 
-💬 Нажмите «Получить код подключения» и введите код при регистрации на сайте {site_url}.
-После этого организация появится в панели."""
+Нажмите «Получить код подключения» и введите его на сайте {site_url}."""
 
-PORTAL_ORG_LIMIT = """Достигнут лимит организаций: {limit} на владельца.
+PORTAL_ORG_LIMIT = (
+    "Можно создать не больше {limit} организаций. Получите код для одной из уже созданных."
+)
 
-Выберите организацию для кода подключения."""
-
-PORTAL_NO_ORGS = """Организаций пока нет.
-
-Сначала нажмите «Создать организацию»."""
+PORTAL_NO_ORGS = "Организаций пока нет. Нажмите «Создать организацию», чтобы добавить первую."
 
 PORTAL_CODE = """<b>Код подключения</b>
-Организация: <b>{name}</b>
+Организация: {name}
 Код: <code>{code}</code>
 
-⏱ Срок действия: {minutes} мин. Код одноразовый.
+Код действует {minutes} мин. и его можно использовать один раз.
 
-💬 Введите код на сайте {site_url}: при регистрации (для своей организации)
-или после входа в разделе «Организации»."""
+Введите его на сайте {site_url}: при регистрации или после входа в разделе «Организации»."""
 
-PORTAL_CODE_CHOOSE = """<b>Выберите организацию</b>
-Код подключения будет выдан для той, которую выберете."""
+PORTAL_CODE_CHOOSE = "<b>Для какой организации нужен код?</b>\n\nВыберите её в списке ниже."
 
-PORTAL_CALLBACK_FAILED = "Не получилось: {reason}"
+PORTAL_CALLBACK_FAILED = "Не удалось выполнить действие. {reason}"
+PORTAL_ERRORS = {
+    "org_missing": "Организация больше недоступна.",
+    "forbidden": "Код может получить только владелец организации.",
+}
+PORTAL_TRY_AGAIN = "Попробуйте ещё раз чуть позже."
 
 BRANDING_USAGE = (
-    "💬 Чтобы изменить название, введите <code>/change_name Новое название</code>.\n"
-    "От 1 до 64 символов, без переносов строк."
+    "<b>Как изменить название</b>\n\nВведите <code>/change_name Новое название</code>.\n"
+    "Название должно быть от 1 до 64 символов и помещаться в одну строку."
 )
-BRANDING_UNAVAILABLE = "Не удалось сохранить название проекта. Попробуйте позже."
-BRANDING_CHANGED = "<b>Название проекта изменено</b>\nТеперь: {name}"
+BRANDING_UNAVAILABLE = "Название не сохранилось. Попробуйте ещё раз чуть позже."
+BRANDING_CHANGED = "<b>Название обновлено</b>\nНовое название: {name}"
 BRANDING_TELEGRAM_PENDING = (
-    "\nНазвание в сообщениях бота и на сайте сохранено. Telegram не подтвердил смену имени "
-    "в профиле бота. Чтобы повторить попытку, отправьте эту же команду ещё раз."
+    "\n\nВ сообщениях и на сайте название уже обновилось, но в профиле бота ещё нет. "
+    "Чтобы обновить его и там, отправьте команду ещё раз."
 )
 
 # --- Проверка прав при старте (логи) -----------------------------------
@@ -124,500 +175,520 @@ RIGHTS_PRIVACY_FAIL = "не удалось получить get_me для про
 # --- Модерация ---------------------------------------------------------
 # Плейсхолдеры в стиле %name% подставляет services.strikes.render_template.
 
-REVIEW_NOTIFY = """⚠️ <b>Сообщение на проверке</b>
+REVIEW_NOTIFY = """⚠️ <b>На проверку:</b> сообщение от %author%
 
-Чат: <code>%chat_id%</code>
-Сообщение: <code>%message_id%</code>
-Пользователь: <code>%user_id%</code>
-Балл: <code>%score%</code>
-Правила: <code>%rules%</code>"""
+Чат: № %chat_id% · Сообщение: № %message_id%
+Риск: <b>%score% из 100</b>
+💬 Причина: %rules%"""
 
-REVIEW_DEGRADED_NOTIFY = """⚠️ <b>Нужна ручная проверка</b>
+AUTO_MODERATION_NOTIFY = """⚠️ <b>Подозрительное сообщение</b> от %author%
 
-Чат: <code>%chat_id%</code>
-Сообщение: <code>%message_id%</code>
-Пользователь: <code>%user_id%</code>
+Чат: № %chat_id% · Сообщение: № %message_id%
+Риск: <b>%score% из 100</b>
+💬 Причина: %rules%"""
 
-Бот не удалял сообщение и не выдавал наказание: анализ не завершился вовремя.
-💬 Проверьте сообщение вручную."""
+AUTO_SANCTION_UNCONFIRMED = "Наказание не подтверждено."
 
-SELF_HARM_HELP = """<b>Нужна помощь</b>
-Если тебе тяжело, не оставайся один: позвони 8-800-2000-122
-(круглосуточно, бесплатно) или напиши близкому человеку."""
+REVIEW_DEGRADED_NOTIFY = """⚠️ <b>Проверьте сообщение</b> от %author%
 
-SELF_HARM_NOTIFY = """⚠️ <b>Возможное самоповреждение</b>
+Чат: № %chat_id% · Сообщение: № %message_id%
 
-Чат: <code>%chat_id%</code>
-Пользователь: <code>%user_id%</code>
-Сообщение: <code>%message_id%</code>
+Бот не завершил проверку: сообщение осталось в чате, автор не наказан."""
 
-Сообщение не удалено. Покажите участнику контакты помощи."""
+SELF_HARM_HELP = """<b>Не обязательно справляться в одиночку</b>
 
-STRIKE_REASON = "«%title%» (%rule_id%)"
+Если вам сейчас тяжело, напишите близкому человеку или позвоните по номеру <b>8-800-2000-122</b>.
+Звонок бесплатный, линия работает круглосуточно."""
 
-WARN_TEXT = "❗ %username% получает предупреждение (%count%/%limit%)\n💬 Причина: %reason%"
-MUTE_TEXT = "🔇 %username% получает мут\n⏱ Срок: %duration%\n💬 Причина: %reason%"
-KICK_TEXT = "%username% исключён из чата\n💬 Причина: %reason%"
-BAN_TEXT = "🔴 %username% получает бан\n⏱ Срок: %duration%\n💬 Причина: %reason%"
+SELF_HARM_NOTIFY = """⚠️ <b>Участнику может понадобиться помощь</b>
+
+Чат: № %chat_id% · Сообщение: № %message_id%
+Автор: %author%
+
+В сообщении могут быть признаки самоповреждения. Поделитесь с автором контактами помощи."""
+
+WARN_TEXT = "❗ <b>Предупреждение: %username%</b> (%count% из %limit%)\n💬 Причина: %reason%"
+MUTE_TEXT = "🔇 <b>%username% не может писать в чате</b>\n⏱ Срок: %duration%\n💬 Причина: %reason%"
+KICK_TEXT = "<b>%username% исключён из чата</b>\n💬 Причина: %reason%"
+BAN_TEXT = "🔴 <b>%username% заблокирован</b>\n⏱ Срок: %duration%\n💬 Причина: %reason%"
 
 # --- Админ-команды -----------------------------------------------------
 
-ADMIN_ONLY = "⚠️ Команда доступна только администраторам чата."
+ADMIN_ONLY = "У вас нет прав на это действие в чате."
 
-GROUP_ONLY = "💬 Отправьте эту команду в группе."
+GROUP_ONLY = "Эта команда работает в группе. Отправьте её там."
 
-PRIVATE_ONLY = "💬 Отправьте эту команду в личных сообщениях бота."
+PRIVATE_ONLY = "Эта команда работает только в личной переписке с ботом."
 
-MODE_ON = "<b>Модерация включена</b>\nРежим: <code>review</code>"
-MODE_OFF = "<b>Модерация выключена</b>\nРежим: <code>off</code>"
-MODE_SAME = "В чате уже действует режим <code>{mode}</code>."
+MODE_ON = "<b>Ручная проверка включена</b>\nПодозрительные сообщения отправляю на проверку."
+MODE_OFF = "<b>Модерация выключена</b>\nБольше не проверяю сообщения в этом чате."
+MODE_SAME = "Режим не изменился: {mode}."
 
 MODE_USAGE = """<b>Режим чата</b>
 
-💬 Чтобы сменить режим, введите <code>/mode off|review|auto</code>."""
+Варианты: <code>/mode off</code>, <code>/mode review</code> или <code>/mode auto</code>."""
 
-MODE_INVALID = """⚠️ Неизвестный режим: <code>{mode}</code>
-Доступно: <code>off</code>, <code>review</code>, <code>auto</code>."""
+MODE_INVALID = """Такого режима нет: <code>{mode}</code>.
 
-MODE_CURRENT = """<b>Режим чата</b>
+Выберите режим: <code>off</code>, <code>review</code> или <code>auto</code>."""
 
-Режим: <code>{mode}</code>
-Review-порог: <code>{review}</code>
-Block-порог: <code>{block}</code>
+MODE_CURRENT = """<b>Модерация чата</b>
 
-<code>off</code> — ничего не делать
-<code>review</code> — уведомлять админов
-<code>auto</code> — удалять и наказывать"""
+Сейчас: <b>{mode}</b>
+Отправлять на проверку: от {review} баллов
+Блокировать: от {block} баллов
 
-MODE_SET = """<b>Режим изменён</b>
-Было: <code>{old}</code>
-Стало: <code>{new}</code>"""
+<code>/mode off</code> — выключить
+<code>/mode review</code> — отправлять на проверку
+<code>/mode auto</code> — модерировать автоматически
 
-CHECK_USAGE = "💬 Чтобы проверить текст, введите <code>/check текст сообщения</code>."
+В режиме <code>review</code> бот может сам наказать за запрещённую ссылку,
+а с политикой <code>delete</code> — удалить изменённое сообщение после проверки."""
 
-CHECK_EMPTY_RULES = "Правила не сработали."
+MODE_SET = """<b>Режим модерации изменён</b>
+Сейчас: {new}
+Раньше: {old}"""
+
+CHECK_USAGE = "Добавьте текст после команды: <code>/check текст сообщения</code>."
+
+CHECK_EMPTY_RULES = "Бот ничего подозрительного не заметил."
 
 CHECK_RESULT = """<b>Результат проверки</b>
 
-Вердикт: <code>{action}</code>
-Балл: <code>{score}</code>
-Категории: <code>{categories}</code>
+Решение: <b>{action}</b>
+Риск: {score} из 100
+Категории: {categories}
 
-<b>Правила</b>
+<b>Что заметил бот</b>
 {rules}"""
 
-CHECK_RULE = "▫️ <code>{rule_id}</code> — {title} ({score})"
+CHECK_RULE = "• {title} — оценка {score}"
+CHECK_MORE_RULES = "Других признаков: {count}"
 
-STATS_RULE = "▫️ <code>{rule_id}</code> — {count}"
+STATS_RULE = "• {reason} — {count}"
 
-STATS = """📊 <b>Статистика чата</b>
+STATS = """<b>Статистика модерации</b>
 
-Режим: <code>{mode}</code>
-Событий: <code>{total}</code>
-Разрешено: <code>{allow}</code>
-На проверку: <code>{review}</code>
-Заблокировано: <code>{block}</code>
-Активных варнов: <code>{warnings}</code>
+Режим: {mode}
+Всего записей: <b>{total}</b>
+Разрешено: {allow}
+На проверку: {review}
+Заблокировано: {block}
+Действующих предупреждений: {warnings}
 
-<b>Топ правил</b>
+<b>Самые частые причины</b>
 {rules}"""
 
-STATS_FAIL = "⚠️ Не удалось загрузить статистику. Подробности в журнале бота."
+STATS_FAIL = "Статистика сейчас недоступна. Попробуйте позже."
 
 SETTINGS = """<b>Настройки чата</b>
 
-Режим: <code>{mode}</code>
-Порог проверки: <code>{review}</code>
-Порог блокировки: <code>{block}</code>
+Модерация: {mode}
+Проверять от {review} баллов, блокировать от {block}
 
-Лимит предупреждений: <code>{max_warnings}</code>
-Действие при достижении лимита: <code>{limit_action}</code>
-Мут: <code>{mute}</code>
-Бан: <code>{ban}</code>
-Первое сообщение: <code>{first}</code>
-Редактирование: <code>{edit}</code>
-Лог-канал: <code>{log}</code>
-Белый список: <code>{whitelisted}</code>"""
+Предупреждений до наказания: {max_warnings}
+Если лимит достигнут: {limit_action}
+Срок запрета писать: {mute}
+Срок блокировки: {ban}
 
-THRESHOLD_CURRENT = """<b>Пороги</b>
-Проверка: <code>{review}</code>
-Блокировка: <code>{block}</code>
+Первое сообщение участника: {first}
+Изменённые сообщения: {edit}
+Канал журнала: <code>{log}</code>
+Участников в белом списке: {whitelisted}"""
 
-💬 Изменить пороги: <code>/threshold 30 70</code>"""
+THRESHOLD_CURRENT = """<b>Настройка оценки риска</b>
+Отправлять на проверку: от {review} баллов
+Блокировать: от {block} баллов
 
-THRESHOLD_SET = """<b>Пороги обновлены</b>
-Проверка: <code>{review}</code>
-Блокировка: <code>{block}</code>"""
+Пример настройки: <code>/threshold 30 70</code>"""
+
+THRESHOLD_SET = """<b>Настройки оценки риска сохранены</b>
+Отправлять на проверку: от {review} баллов
+Блокировать: от {block} баллов"""
 
 THRESHOLD_USAGE = (
-    "💬 Укажите пороги проверки и блокировки: <code>/threshold review block</code>.\n"
-    "Пример: <code>/threshold 30 70</code>"
+    "Укажите два числа: сначала балл для проверки, затем для блокировки.\n\n"
+    "Например: <code>/threshold 30 70</code>."
 )
 
-THRESHOLD_INVALID = """Нужно <code>0 &lt;= review &lt; block &lt;= 100</code>.
-Например: <code>/threshold 30 70</code>"""
+THRESHOLD_INVALID = (
+    "Введите два числа от 0 до 100. Балл для проверки должен быть меньше балла для блокировки.\n\n"
+    "Например: <code>/threshold 30 70</code>."
+)
 
-DURATION_USAGE = """⚠️ Срок не распознан.
-Примеры: <code>30m</code>, <code>2h</code>,
-<code>1d</code>, <code>1w</code>. <code>0</code> или <code>off</code> — бессрочно."""
+DURATION_USAGE = (
+    "Укажите число и единицу времени: <code>30m</code> — 30 минут, <code>2h</code> — 2 часа, "
+    "<code>1d</code> — день, <code>1w</code> — неделя. "
+    "Если срок не нужен, укажите <code>0</code> или <code>off</code>."
+)
 
-MUTEDURATION_CURRENT = """<b>Мут по умолчанию</b>
-⏱ Срок: <code>{duration}</code>
+MUTEDURATION_CURRENT = """<b>На сколько бот запрещает писать</b>
+Срок по умолчанию: {duration}
 
-💬 Изменить срок: <code>/muteduration 2h</code>; <code>0</code> — бессрочно."""
+Например, на два часа: <code>/muteduration 2h</code>. Значение <code>0</code> — без срока."""
 
-MUTEDURATION_SET = """<b>Мут по умолчанию обновлён</b>
-⏱ Срок: <code>{duration}</code>"""
+MUTEDURATION_SET = "<b>Срок запрета писать изменён</b>\nПо умолчанию: {duration}"
 
-BANDURATION_CURRENT = """<b>Бан по умолчанию</b>
-⏱ Срок: <code>{duration}</code>
+BANDURATION_CURRENT = """<b>На сколько бот блокирует участника</b>
+Срок по умолчанию: {duration}
 
-💬 Изменить срок: <code>/banduration 1d</code>; <code>0</code> — навсегда."""
+Например, на сутки: <code>/banduration 1d</code>. Значение <code>0</code> — без срока."""
 
-BANDURATION_SET = """<b>Бан по умолчанию обновлён</b>
-⏱ Срок: <code>{duration}</code>"""
+BANDURATION_SET = "<b>Срок блокировки изменён</b>\nПо умолчанию: {duration}"
 
-EDITPOLICY_CURRENT = """<b>Политика правок</b>
-Сейчас: <code>{policy}</code>
+EDITPOLICY_CURRENT = """<b>Что делать с изменёнными сообщениями</b>
+Сейчас: {policy}
 
 <code>ignore</code> — правки не проверяются
 <code>reanalyze</code> — правка проверяется как новое сообщение
-<code>delete</code> — правка удаляется без проверки
+<code>delete</code> — проверять и удалять изменённые сообщения
 
-💬 Изменить политику: <code>/editpolicy reanalyze</code>"""
+Например, чтобы проверять их заново: <code>/editpolicy reanalyze</code>."""
 
-EDITPOLICY_SET = """<b>Политика правок обновлена</b>
-Теперь: <code>{policy}</code>"""
+EDITPOLICY_SET = "<b>Настройка изменённых сообщений сохранена</b>\nТеперь: {policy}."
 
-EDITPOLICY_INVALID = """⚠️ Неизвестная политика: <code>{value}</code>.
-Допустимо: <code>ignore</code>, <code>reanalyze</code>, <code>delete</code>."""
+EDITPOLICY_INVALID = """Бот не понял вариант <code>{value}</code>.
 
-LASTLOG_USAGE = "💬 Чтобы посмотреть журнал, введите <code>/lastlog [1-20]</code>."
+Выберите <code>ignore</code>, <code>reanalyze</code> или <code>delete</code>."""
 
-LASTLOG_EMPTY = """<b>Журнал</b>
-Событий пока нет."""
+LASTLOG_USAGE = "Укажите от 1 до 20 записей. Например: <code>/lastlog 10</code>."
 
-LASTLOG = """🗓 <b>Последние события</b>
+LASTLOG_EMPTY = "В журнале модерации пока нет записей."
+
+LASTLOG = """<b>Последние записи модерации</b>
 
 {events}"""
 
 LASTLOG_ENTRY = (
-    "▫️ <code>#{event_id}</code> {time} | {verdict} | "
-    "балл <code>{score}</code> | {rule_id} | {action}"
+    "<b>№ {event_id}</b> · {time} · {verdict} ({score} из 100)\n"
+    "Причина: {reason} · Действие: {action}"
 )
 
 WL_USAGE = """<b>Белый список</b>
 <code>/wl</code> — показать список
-<code>/wl add @username</code> — добавить
-<code>/wl remove @username</code> — убрать
+<code>/wl add @username</code> — добавить участника
+<code>/wl remove @username</code> — убрать участника
 
-💬 Вместо @username можно указать числовой ID или отправить
-<code>/wl add</code> / <code>/wl remove</code> ответом на сообщение участника."""
+Вместо @имени подойдёт Telegram ID. Можно ответить на сообщение участника командой
+<code>/wl add</code> или <code>/wl remove</code>.
 
-WL_EMPTY = """<b>Белый список</b>
-В списке пока никого нет."""
+За запрещённые ссылки бот может наказать даже участников из белого списка."""
 
-WL_LIST = """<b>Белый список</b>
-Пользователей: <code>{count}</code>
+WL_EMPTY = "В белом списке пока никого нет."
+
+WL_LIST = """<b>Белый список · {count}</b>
 
 {users}"""
 
-WL_ENTRY = "▫️ <code>{user_id}</code>"
+WL_ENTRY = "• <code>{user_id}</code>"
 
-WL_ADDED = "Пользователь <code>{user_id}</code> добавлен в белый список."
+WL_ADDED = "Участник <code>{user_id}</code> добавлен в белый список чата."
 
-WL_EXISTS = "Пользователь <code>{user_id}</code> уже в белом списке."
+WL_EXISTS = "Участник <code>{user_id}</code> уже есть в белом списке."
 
-WL_REMOVED = "Пользователь <code>{user_id}</code> убран из белого списка."
+WL_REMOVED = "Участник <code>{user_id}</code> удалён из белого списка."
 
-WL_NOT_FOUND = "Пользователя <code>{user_id}</code> нет в белом списке."
+WL_NOT_FOUND = "В белом списке нет участника с номером <code>{user_id}</code>."
 
-WL_BAD_TARGET = """Участник не указан.
-
-💬 Укажите @username, числовой ID или ответьте на сообщение участника."""
+WL_BAD_TARGET = "Укажите @имя или Telegram ID либо ответьте командой на сообщение участника."
 
 # --- pins & warn settings ---
 
-PIN_NEED_REPLY = "💬 Ответьте командой на сообщение, которое нужно закрепить."
-PIN_DONE = "📌 Сообщение закреплено без уведомления."
-NPIN_DONE = "📌 Сообщение закреплено, участники уведомлены."
-UNPIN_DONE = "Сообщение откреплено."
-UNPIN_LAST_DONE = "Последнее закреплённое сообщение откреплено."
-UNPINALL_DONE = "Все сообщения откреплены."
-PIN_BOT_NO_RIGHT = """У бота нет права закреплять сообщения.
-Выдай боту право «Закреплять сообщения» в настройках администраторов чата."""
-PIN_BOT_NOT_ADMIN = "Бот не администратор чата: закреплять сообщения он не может."
-PIN_FAILED = "⚠️ Не удалось выполнить действие\nПричина: {error}"
+PIN_NEED_REPLY = "Отправьте команду ответом на сообщение, которое хотите закрепить."
+PIN_DONE = "📌 <b>Сообщение закреплено</b> без уведомления участников."
+NPIN_DONE = "📌 <b>Сообщение закреплено</b>, участникам отправлено уведомление."
+UNPIN_DONE = "Сообщение больше не закреплено."
+UNPIN_LAST_DONE = "Снято последнее закрепление."
+UNPINALL_DONE = "Закреплённых сообщений больше нет."
+PIN_BOT_NO_RIGHT = "Включите для бота право «Закреплять сообщения» в настройках группы."
+PIN_BOT_NOT_ADMIN = "Чтобы бот мог управлять закреплениями, назначьте его администратором группы."
+PIN_FAILED = "Не удалось изменить закрепление. Проверьте права бота и повторите команду."
 
 WARNLIMIT_CURRENT = """<b>Лимит предупреждений</b>
-Сейчас: <code>{limit}</code>
-Действие на лимите: {action}
+Лимит: {limit}
+Если лимит достигнут: {action}
 
-💬 Изменить лимит: <code>/warnlimit 3</code> (от 1 до 20)"""
-WARNLIMIT_SET = """Лимит предупреждений: <code>{limit}</code>
-Действие на лимите: {action}"""
-WARNLIMIT_INVALID = "⚠️ Укажите целое число от 1 до 20. Пример: <code>/warnlimit 3</code>."
+Указать новый лимит от 1 до 20: например, <code>/warnlimit 3</code>."""
+WARNLIMIT_SET = "<b>Новый лимит предупреждений: {limit}</b>\nЕсли лимит достигнут: {action}"
+WARNLIMIT_INVALID = "Введите целое число от 1 до 20, например <code>/warnlimit 3</code>."
 
-WARNACTION_CURRENT = """<b>Действие при достижении лимита предупреждений</b>
+WARNACTION_CURRENT = """<b>Наказание за предупреждения</b>
 Сейчас: {action}
 
-💬 Изменить действие: <code>/warnaction mute 2h</code>, <code>/warnaction kick</code>,
-<code>/warnaction ban 7d</code>. Вернуть поведение по умолчанию: <code>/warnaction default</code>.
-Срок: <code>30m</code>, <code>2h</code>, <code>1d</code>, <code>1w</code>, <code>2d 3h</code>
-(от 1 минуты до 366 дней)."""
-WARNACTION_SET = """<b>Действие при достижении лимита предупреждений изменено</b>
-Теперь: {action}"""
+<code>/warnaction mute 2h</code> — запретить писать на два часа
+<code>/warnaction kick</code> — исключить из группы
+<code>/warnaction ban 7d</code> — заблокировать на неделю
+<code>/warnaction default</code> — вернуть настройку по умолчанию
+
+Срок: от 1 минуты до 366 дней. Например, <code>30m</code>, <code>2h</code>,
+<code>1d</code>, <code>1w</code> или <code>2d 3h</code>."""
+WARNACTION_SET = "<b>Наказание за достижение лимита настроено</b>\nТеперь: {action}"
 WARNACTION_USAGE = (
-    "💬 Укажите действие: <code>/warnaction mute|kick|ban [срок]</code> или "
-    "<code>/warnaction default</code>."
+    "Выберите действие: <code>mute</code> — запретить писать, <code>kick</code> — исключить, "
+    "<code>ban</code> — заблокировать. Например: <code>/warnaction mute 2h</code>.\n\n"
+    "Вернуть настройку по умолчанию: <code>/warnaction default</code>."
 )
 WARNACTION_BAD_DURATION = (
-    "⚠️ Срок не распознан. Примеры: <code>30m</code>, <code>2h</code>, <code>1d</code>, "
-    "<code>1w</code>, <code>2d 3h</code>; от 1 минуты до 366 дней."
+    "Укажите срок от 1 минуты до 366 дней. Примеры: <code>30m</code>, <code>2h</code>, "
+    "<code>1d</code>, <code>1w</code> или <code>2d 3h</code>."
 )
-WARNACTION_KICK_NO_DURATION = "У кика нет срока: <code>/warnaction kick</code>."
+WARNACTION_KICK_NO_DURATION = "Для исключения срок не нужен. Введите <code>/warnaction kick</code>."
 
-LIMIT_ACTION_DEFAULT = "мут на лимите, бан сверх лимита (по умолчанию)"
-LIMIT_ACTION_MUTE = "мут на {duration}, счётчик обнуляется"
-LIMIT_ACTION_KICK = "кик, счётчик обнуляется"
-LIMIT_ACTION_BAN = "бан ({duration}), счётчик сохраняется"
+LIMIT_ACTION_DEFAULT = "на лимите — запрет писать, сверх лимита — блокировка; без сброса счётчика"
+LIMIT_ACTION_MUTE = "запрет писать ({duration}), предупреждения отсчитываются заново"
+LIMIT_ACTION_KICK = "исключение из чата, предупреждения отсчитываются заново"
+LIMIT_ACTION_BAN = "блокировка ({duration}), предупреждения сохраняются"
 
 # --- Ручная проверка ---------------------------------------------------
 
 BTN_KEEP = "Оставить"
 BTN_DELETE = "Удалить"
 BTN_WARN = "Предупредить"
-BTN_MUTE = "Мут"
-BTN_KICK = "Кик"
-BTN_BAN = "Бан"
+BTN_MUTE = "Запретить писать"
+BTN_KICK = "Исключить"
+BTN_BAN = "Заблокировать"
 BTN_WHITELIST = "В белый список"
 
-REVIEW_DONE = """<b>Решение по событию №{event_id}</b>
+REVIEW_DONE = """<b>Проверка № {event_id} завершена</b>
 {decision}
-👮 Модератор: <code>{user_id}</code>"""
+Модератор: <code>{user_id}</code>"""
 
-REVIEW_KEEP_DONE = "Сообщение оставлено, санкций нет."
-REVIEW_DELETE_DONE = "Сообщение удалено."
-REVIEW_WARN_DONE = "Сообщение удалено, автору выдано предупреждение."
-REVIEW_MUTE_DONE = "Сообщение удалено, автор ограничен в правах."
-REVIEW_KICK_DONE = "Сообщение удалено, автор исключён из чата."
-REVIEW_BAN_DONE = "Сообщение удалено, автор забанен."
-REVIEW_WHITELIST_DONE = "Автор добавлен в белый список."
+REVIEW_KEEP_DONE = "Сообщение оставлено. Автор не наказан."
+REVIEW_DELETE_DONE = "Решение: удалить сообщение."
+REVIEW_WARN_DONE = "Решение: удалить сообщение и предупредить автора."
+REVIEW_MUTE_DONE = "Решение: удалить сообщение и запретить автору писать."
+REVIEW_KICK_DONE = "Решение: удалить сообщение и исключить автора из чата."
+REVIEW_BAN_DONE = "Решение: удалить сообщение и заблокировать автора."
+REVIEW_WHITELIST_DONE = "Автор теперь в белом списке."
 
-REVIEW_NO_TARGET = "Не хватает данных: у события нет автора или сообщения."
-REVIEW_STALE = "Событие уже обработано или срок проверки истёк."
-REVIEW_BAD_ACTION = "Неизвестное действие."
-REVIEW_FAILED = "Не удалось применить решение, попробуйте ещё раз."
+REVIEW_NO_TARGET = "Не удалось завершить действие: сообщение или его автор недоступны."
+REVIEW_STALE = "Сообщение уже проверили или время на проверку истекло."
+REVIEW_BAD_ACTION = "Действие недоступно. Откройте актуальное уведомление о проверке."
+REVIEW_FAILED = "Решение не удалось применить. Попробуйте ещё раз."
 
 # --- manual moderation ---
 # Ответы короткие и живут NOTICE_TTL секунд. {who} уже экранирован и оформлен ссылкой.
 
-MANUAL_NO_TARGET = (
-    "💬 Укажите @ник, числовой ID или ответьте командой на сообщение участника."
-)
+MANUAL_NO_TARGET = "Укажите @имя или Telegram ID либо ответьте командой на сообщение участника."
 MANUAL_UNKNOWN_USERNAME = (
-    "Бот ещё не видел {username}.\n\n"
-    "💬 Ответь командой на сообщение человека или укажи id (числом)."
+    "Не нашёл в чате участника {username}.\n\n"
+    "Ответьте командой на его сообщение или укажите Telegram ID числом."
 )
 MANUAL_BAD_DURATION = (
-    "Не понял срок «{value}».\n💬 Примеры: <code>30m</code>, <code>2h</code>, <code>1d</code>, "
-    "<code>1w</code>, <code>2d 3h</code> (по-русски: м, ч, д, н)."
+    "Не удалось прочитать срок «{value}».\n\n"
+    "Укажите число и единицу времени, например <code>30m</code>, <code>2h</code>, <code>1d</code>, "
+    "<code>1w</code> или <code>2d 3h</code>. Подойдут и русские буквы: м, ч, д, н."
 )
-MANUAL_DURATION_RANGE = "Срок должен быть от 1 минуты до 366 дней."
-MANUAL_DM_NEEDS_REPLY = "💬 Ответьте командой на сообщение, которое нужно удалить."
+MANUAL_DURATION_RANGE = "Выберите срок от 1 минуты до 366 дней."
+MANUAL_DM_NEEDS_REPLY = "Отправьте команду ответом на сообщение, которое хотите удалить."
 
-MANUAL_PROTECT_ADMIN = "⚠️ Администраторы и владелец чата защищены от наказаний."
-MANUAL_PROTECT_SELF = "Нельзя наказать самого себя."
-MANUAL_PROTECT_BOT = "Нельзя наказать этого бота."
-MANUAL_CANT_VERIFY = "⚠️ Не удалось проверить участника. Попробуйте позже."
+MANUAL_PROTECT_ADMIN = "Бот не наказывает владельца и администраторов этой группы."
+MANUAL_PROTECT_SELF = "Эту команду нельзя применить к себе."
+MANUAL_PROTECT_BOT = "Эту команду нельзя применить к боту."
+MANUAL_CANT_VERIFY = "Не удалось проверить права участника в группе. Попробуйте чуть позже."
 
 MANUAL_BOT_NOT_ADMIN = (
-    "⚠️ Бот не администратор чата.\n\n"
-    "💬 Выдайте боту права администратора ({rights}) и повторите команду."
+    "Бот пока не администратор группы.\n\n"
+    "Назначьте его администратором с правом «{rights}» и повторите команду."
 )
 MANUAL_BOT_NO_RIGHT = (
-    "⚠️ У бота нет права «{rights}».\n\n💬 Включите его и повторите команду."
+    "Для этой команды боту нужно право «{rights}». Включите его в настройках группы."
 )
 MANUAL_RIGHT_RESTRICT = "блокировка участников"
 MANUAL_RIGHT_DELETE = "удаление сообщений"
 
-MANUAL_TG_NO_RIGHTS = "Telegram отказал: у бота не хватает прав или цель защищена."
-MANUAL_TG_NOT_FOUND = "Telegram не нашёл такого участника в этом чате."
-MANUAL_TG_ERROR = "Telegram отклонил команду: {error}"
+MANUAL_TG_NO_RIGHTS = "Telegram не разрешил действие: проверьте права бота и участника."
+MANUAL_TG_NOT_FOUND = "Не удалось найти этого участника в чате. Проверьте @имя или Telegram ID."
+MANUAL_TG_ERROR = "Telegram не смог выполнить действие. Попробуйте снова чуть позже."
 
 MANUAL_REASON = "\n💬 Причина: {reason}"
-MANUAL_MUTED = "🔇 {who} получает мут\n⏱ Срок: {duration}{reason}"
-MANUAL_UNMUTED = "🔊 С {who} сняты ограничения."
-MANUAL_BANNED = "🔴 {who} получает бан\n⏱ Срок: {duration}{reason}"
-MANUAL_UNBANNED = "С {who} снят бан."
-MANUAL_KICKED = "{who} исключён из чата\nВернуться можно по ссылке.{reason}"
-MANUAL_KICK_PARTIAL = "⚠️ {who} исключён из чата\nСнять бан не удалось: участник остался забанен."
-MANUAL_WARNED = "❗ {who} получает предупреждение ({count}/{limit}){reason}"
+MANUAL_MUTED = "🔇 {who} <b>не может писать в чате</b>\n⏱ Срок: {duration}{reason}"
+MANUAL_UNMUTED = "🔊 {who} <b>снова может писать</b> по правилам чата."
+MANUAL_BANNED = "🔴 {who} <b>заблокирован в чате</b>\n⏱ Срок: {duration}{reason}"
+MANUAL_UNBANNED = "🟢 {who} <b>разблокирован</b>. Можно вернуться в чат."
+MANUAL_KICKED = "🚪 {who} <b>исключён из чата</b>. Можно вернуться.{reason}"
+MANUAL_KICK_PARTIAL = "⚠️ {who} исключён из чата, но снять блокировку не удалось."
+MANUAL_WARNED = "❗ {who} <b>получает предупреждение</b> ({count} из {limit}){reason}"
 MANUAL_WARNED_LIMIT = (
-    "❗ {who} получает предупреждение ({count}/{limit})\n"
-    "Лимит достигнут: {action}{reason}"
+    "❗ {who} <b>получает предупреждение</b> ({count} из {limit})\n"
+    "Наказание по лимиту: {action}{reason}"
 )
-MANUAL_LIMIT_MUTE = "Мут на {duration}"
-MANUAL_LIMIT_BAN = "Бан: {duration}"
+MANUAL_LIMIT_MUTE = "запрет писать ({duration})"
+MANUAL_LIMIT_BAN = "блокировка ({duration})"
 MANUAL_LIMIT_KICK = "исключение из чата"
-MANUAL_UNWARNED = "С {who} сняты предупреждения\nКоличество: {count}"
-MANUAL_UNWARN_NONE = "У {who} нет активных предупреждений."
+MANUAL_UNWARNED = "С {who} <b>сняты предупреждения</b>\nВсего снято: {count}"
+MANUAL_UNWARN_NONE = "У {who} нет действующих предупреждений."
 
 # --- stopwords, immunity, log channel ---
 
 STOPWORD_USAGE = """<b>Стоп-слова чата</b>
-<code>/stopword list</code> — список
+<code>/stopword list</code> — посмотреть список
 <code>/stopword add слово или фраза</code> — добавить
 <code>/stopword del слово или фраза</code> — убрать
-<code>/stopword weight 1-100</code> — вес срабатывания
+<code>/stopword weight 1-100</code> — настроить оценку риска
 
-Слово ищется целиком, регистр, leet и похожие буквы не важны.
-<code>казин*</code> — любое продолжение слова.
-Лимит: {limit} слов, до {max_length} символов каждое."""
+Бот ищет слово целиком, даже если изменили регистр или заменили буквы похожими знаками.
+Звёздочка означает любое продолжение: <code>казин*</code>.
+Можно добавить до {limit} записей, до {max_length} символов в каждой."""
 
 STOPWORD_EMPTY = """<b>Стоп-слова чата</b>
-В списке пока нет слов.
+Список пока пуст.
 
-💬 Добавить слово: <code>/stopword add слово</code>"""
+Чтобы добавить первое слово: <code>/stopword add слово</code>."""
 
 STOPWORD_LIST = """<b>Стоп-слова чата</b>
-Слов: <code>{count}</code> из {limit}, вес: <code>{score}</code>
+Записей: {count} из {limit} · Оценка риска при совпадении: {score}
 
 {words}"""
 
-STOPWORD_ADDED = "Стоп-слово <code>{word}</code> добавлено ({count} из {limit})."
-STOPWORD_EXISTS = "Стоп-слово <code>{word}</code> уже в списке."
-STOPWORD_LIMIT = "Список заполнен: не больше {limit} слов. Сначала убери ненужные."
-STOPWORD_REMOVED = "Стоп-слово <code>{word}</code> убрано."
-STOPWORD_NOT_FOUND = "Такого стоп-слова нет в списке."
-STOPWORD_NEED_WORD = "💬 Укажите слово или фразу: <code>/stopword {action} слово</code>."
-STOPWORD_TOO_LONG = "Слишком длинно: не больше {max_length} символов."
-STOPWORD_TOO_SHORT = "Слишком коротко: не меньше {min_length} символов."
-STOPWORD_BLANK = "В слове нет ни букв, ни цифр."
-STOPWORD_WEIGHT_CURRENT = "Вес стоп-слов: <code>{score}</code> (1-100)."
-STOPWORD_WEIGHT_SET = "Вес стоп-слов: <code>{score}</code>."
-STOPWORD_WEIGHT_BAD = "Вес — целое число от {min_score} до {max_score}."
+STOPWORD_ADDED = "<code>{word}</code> добавлено в стоп-слова. Записей: {count} из {limit}."
+STOPWORD_EXISTS = "<code>{word}</code> уже есть в списке стоп-слов."
+STOPWORD_LIMIT = "В списке уже {limit} записей. Удалите ненужную, чтобы добавить новую."
+STOPWORD_REMOVED = "<code>{word}</code> удалено из списка стоп-слов."
+STOPWORD_NOT_FOUND = "Такой записи нет в списке стоп-слов."
+STOPWORD_NEED_WORD = "Добавьте слово или фразу. Например: <code>/stopword {action} слово</code>."
+STOPWORD_TOO_LONG = "Сократите запись до {max_length} символов."
+STOPWORD_TOO_SHORT = "В записи должно быть не меньше {min_length} символов."
+STOPWORD_BLANK = "Добавьте хотя бы одну букву или цифру."
+STOPWORD_WEIGHT_CURRENT = "Оценка риска за стоп-слово: <b>{score} из 100</b>."
+STOPWORD_WEIGHT_SET = "Новая оценка риска за стоп-слово: <b>{score} из 100</b>."
+STOPWORD_WEIGHT_BAD = "Введите целую оценку от {min_score} до {max_score}."
 
-UN_USAGE = """<b>Иммунитет</b>
-⏱ Срок: {minutes} мин. В это время автоматическая модерация не трогает участника.
+UN_USAGE = """<b>Временная защита от автомодерации</b>
+Защита действует {minutes} мин. и не распространяется на запрещённые ссылки.
 
-💬 Ответьте на сообщение участника или укажите его:
+Ответьте командой на сообщение участника или укажите его @имя либо Telegram ID:
 <code>/un @ник</code> или <code>/un 123456789</code>."""
 
-UN_GRANTED = "У {who} действует иммунитет\n⏱ Срок: {minutes} мин. (до {until})"
-UN_LIFTED = "Ограничение с {who} снято."
-UN_LIFT_FAILED = "Ограничение снять не удалось: проверь права бота в настройках группы."
+UN_GRANTED = (
+    "{who} <b>под защитой от автомодерации</b>\n⏱ Срок: {minutes} мин., до {until}.\n"
+    "Защита не распространяется на запрещённые ссылки."
+)
+UN_LIFTED = "С {who} сняты ограничения в чате."
+UN_LIFT_FAILED = "Не удалось снять ограничения. Проверьте права бота в настройках группы."
 
-LOG_USAGE = """🗓 <b>Канал журнала</b>
+LOG_USAGE = """<b>Куда отправлять уведомления о модерации</b>
 
-<code>/setlog -1001234567890</code> или <code>/setlog @канал</code> — привязать
-<code>/testlog</code> — пробная запись
-<code>/dellog</code> — отвязать
+<code>/setlog -1001234567890</code> или <code>/setlog @канал</code> — выбрать канал
+<code>/testlog</code> — отправить пробное сообщение
+<code>/dellog</code> — вернуть уведомления в этот чат
 
-💬 Для привязки нужны права администратора канала. Боту также нужно право публикации."""
+Подключить канал может его администратор. У бота должно быть право отправлять туда сообщения."""
 
-LOG_BAD_TARGET = "Не понял канал. Укажи id (<code>-1001234567890</code>) или <code>@имя</code>."
-LOG_NOT_FOUND = "Канал не найден или бот его не видит. Добавь бота в канал админом."
-LOG_PRIVATE_CHAT = "Журнал можно вести только в канале или группе, не в личном чате."
-LOG_NOT_ADMIN = "Привязать журнал может только админ этого канала."
-LOG_CANT_WRITE = "Бот не может писать в этот канал: {reason}. Дай ему право публикации."
-LOG_LINKED_NOTE = "Журнал модерации чата «{title}» привязан к этому каналу."
-LOG_SET = "Журнал привязан\nКанал уведомлений: <code>{channel_id}</code>"
-LOG_REPLACED = "Журнал перепривязан: <code>{old}</code> -> <code>{channel_id}</code>."
-LOG_TEST_NOTE = "Тестовая запись журнала. Чат: «{title}» (<code>{chat_id}</code>)."
-LOG_TEST_OK = "🗓 Пробная запись отправлена в <code>{channel_id}</code>."
-LOG_TEST_FAILED = "Не удалось записать в журнал: {reason}. Проверь права бота в канале."
-LOG_NOT_SET = "Журнал не привязан: <code>/setlog</code>."
-LOG_DELETED = "Журнал отвязан, уведомления снова идут в этот чат."
+LOG_BAD_TARGET = "Укажите @имя канала или его номер, например <code>-1001234567890</code>."
+LOG_NOT_FOUND = "Бот не нашёл канал. Проверьте его имя или номер и добавьте бота администратором."
+LOG_PRIVATE_CHAT = "Для журнала выберите группу или канал. Личная переписка не подходит."
+LOG_NOT_ADMIN = "Подключить журнал может только администратор выбранного канала."
+LOG_CANT_WRITE = "Бот не смог отправить сообщение в этот канал. Проверьте его право публикации."
+LOG_LINKED_NOTE = "<b>Журнал модерации подключён</b>\nСюда пойдут уведомления из «{title}»."
+LOG_SET = "<b>Канал журнала подключён</b>\nУведомления пойдут в <code>{channel_id}</code>."
+LOG_REPLACED = (
+    "<b>Канал журнала изменён</b>\nТеперь: <code>{channel_id}</code>\nРаньше: <code>{old}</code>"
+)
+LOG_TEST_NOTE = "<b>Пробное уведомление</b>\nЧат «{title}» · ID <code>{chat_id}</code>"
+LOG_TEST_OK = "Пробное уведомление пришло в канал <code>{channel_id}</code>."
+LOG_TEST_FAILED = "Пробное уведомление не отправилось. Проверьте, может ли бот писать в этот канал."
+LOG_NOT_SET = "Канал журнала пока не выбран. Подключить его можно через <code>/setlog</code>."
+LOG_DELETED = "<b>Канал журнала отключён.</b> Уведомления снова приходят в этот чат."
 
 # --- staff, rules, report ---------------------------------------------
 
-TARGET_BAD = "💬 Укажите @ник, числовой ID или ответьте на сообщение участника."
+TARGET_BAD = "Укажите @имя или Telegram ID участника либо ответьте на его сообщение."
 TARGET_UNKNOWN_USERNAME = (
-    "Бот ещё не видел @{username}.\n\n"
-    "💬 Ответьте на сообщение участника или укажите его числовой ID."
+    "Не нашёл в чате участника @{username}.\n\n"
+    "Ответьте на его сообщение или укажите Telegram ID числом."
 )
 
 ROLE_MODERATOR = "модератор"
 ROLE_AUDITOR = "аудитор"
 
-STAFF_EMPTY = """<b>Сотрудники чата</b>
-Назначенных сотрудников пока нет. У администраторов Telegram всегда есть полный доступ.
+STAFF_EMPTY = """<b>Команда модерации</b>
+Администраторы Telegram уже имеют полный доступ. Других сотрудников пока нет.
 
-💬 Назначить сотрудника: <code>/staffadd moderator</code> ответом на его сообщение."""
-STAFF_LIST = """<b>Сотрудники чата</b>
+Чтобы добавить модератора, ответьте на его сообщение командой <code>/staffadd moderator</code>."""
+STAFF_LIST = """<b>Команда модерации</b>
 
 {members}
 
-У администраторов Telegram всегда есть полный доступ."""
-STAFF_ENTRY = "▫️ {who} — {role}"
+Администраторы Telegram имеют полный доступ независимо от списка."""
+STAFF_ENTRY = "• {who} — {role}"
 
-STAFF_ADD_USAGE = """Использование: <code>/staffadd moderator|auditor</code> ответом на сообщение,
-либо <code>/staffadd moderator @ник</code> или <code>/staffadd auditor 123456789</code>.
-<code>moderator</code> — ручные санкции и карточки жалоб, <code>auditor</code> — только чтение."""
+STAFF_ADD_USAGE = """<b>Кого добавить в команду модерации?</b>
+
+<code>moderator</code> — рассматривает жалобы и может наказывать участников.
+<code>auditor</code> — только просматривает сведения о модерации.
+
+Отправьте команду ответом на сообщение участника или добавьте его @имя либо Telegram ID.
+Примеры: <code>/staffadd moderator @ник</code>, <code>/staffadd auditor 123456789</code>."""
 STAFF_DEL_USAGE = (
-    "Использование: <code>/staffdel</code> ответом на сообщение, либо с @ником или id."
+    "Ответьте командой <code>/staffdel</code> на сообщение участника. "
+    "Или добавьте после команды его @имя или Telegram ID."
 )
-STAFF_ADDED = "{who} назначен сотрудником\nРоль: {role}"
-STAFF_CHANGED = "У {who} изменена роль\nТеперь: {role}"
-STAFF_SAME = "{who} уже {role}."
-STAFF_REMOVED = "{who} больше не сотрудник."
-STAFF_NOT_FOUND = "{who} не числится сотрудником."
-STAFF_IS_BOT = "Ботов в сотрудники не назначают."
+STAFF_ADDED = "{who} добавлен в команду модерации\nРоль: <b>{role}</b>"
+STAFF_CHANGED = "Новая роль участника {who}: <b>{role}</b>."
+STAFF_SAME = "У {who} уже есть роль «{role}»."
+STAFF_REMOVED = "{who} больше не входит в команду модерации."
+STAFF_NOT_FOUND = "{who} не входит в команду модерации."
+STAFF_IS_BOT = "В команду модерации можно добавить участника, но не бота."
 
-RULES_EMPTY = "Правила чата пока не заданы."
-RULES_SHOW = """<b>Правила чата</b>
+RULES_EMPTY = "В этом чате пока не опубликовали правила."
+RULES_SHOW = """<b>Правила этой группы</b>
 
 {text}"""
-SETRULES_USAGE = """<b>Правила чата</b>
-💬 Задать: <code>/setrules текст правил</code> (до {limit} символов, переносы строк сохраняются).
-HTML: <code>&lt;b&gt;жирный&lt;/b&gt;</code>, <code>&lt;i&gt;курсив&lt;/i&gt;</code>,
+SETRULES_USAGE = """<b>Как опубликовать правила чата</b>
+Введите <code>/setrules текст правил</code>. До {limit} символов, можно писать с новой строки.
+
+Оформление: <code>&lt;b&gt;жирный&lt;/b&gt;</code>, <code>&lt;i&gt;курсив&lt;/i&gt;</code>,
 <code>&lt;a href="https://example.com"&gt;ссылка&lt;/a&gt;</code>.
-Очистить: <code>/setrules off</code>.
-Сейчас: {current}"""
-SETRULES_CURRENT_NONE = "не заданы"
-SETRULES_CURRENT_SET = "заданы ({length} символов)"
-SETRULES_SET = "Правила сохранены ({length} символов)\n\n💬 Посмотреть: /rules"
-SETRULES_CLEARED = "Правила чата очищены."
-SETRULES_NOTHING = "Правила и так не заданы."
-SETRULES_TOO_LONG = "Слишком длинно: {length} символов, максимум {limit}."
+Чтобы убрать правила, отправьте <code>/setrules off</code>.
+
+Сейчас: {current}."""
+SETRULES_CURRENT_NONE = "правил нет"
+SETRULES_CURRENT_SET = "правила опубликованы ({length} символов)"
+SETRULES_SET = "<b>Правила опубликованы</b> ({length} символов).\n\nПосмотреть: /rules"
+SETRULES_CLEARED = "Правила больше не показываются по команде /rules."
+SETRULES_NOTHING = "Убирать нечего: в чате нет правил."
+SETRULES_TOO_LONG = "В правилах {length} символов. Сократите текст до {limit} символов."
 SETRULES_BAD_HTML = (
-    "Правила не изменены: проверь HTML. Закрывай теги в обратном порядке, "
-    "для ссылок используй http:// или https://. Чтобы показать тег как текст, "
-    "замени угловые скобки на <code>&amp;lt;</code> и <code>&amp;gt;</code>."
+    "Правила остались прежними: в новом тексте ошибка оформления. Проверьте, что выделения "
+    "закрыты в обратном порядке, а ссылки начинаются с http:// или https://. "
+    "Для угловых скобок в обычном тексте используйте <code>&amp;lt;</code> и <code>&amp;gt;</code>."
 )
 
-STATUS_SELF = "👤 <b>Ваш статус в чате</b>"
-STATUS_OTHER = "👤 <b>Статус участника:</b> {who}"
+STATUS_SELF = "<b>👤 Вы в этом чате</b>"
+STATUS_OTHER = "<b>👤 Участник:</b> {who}"
 STATUS = """{title}
 
-Вход в чат: {joined}
-Предупреждения: {warnings}/{limit}
-Наказания: {punishments}"""
-STATUS_UNKNOWN = "неизвестно"
+В чате с: {joined}
+Действующие предупреждения: {warnings}/{limit}
+Действующие ограничения: {punishments}
+
+Если дата вступления неизвестна, указана дата первого появления."""
+STATUS_UNKNOWN = "дата неизвестна"
+STATUS_PUNISHMENTS_UNKNOWN = "нет данных"
 STATUS_NO_PUNISHMENTS = "нет"
-STATUS_PUNISHMENT = "{kind} {until}"
-STATUS_FOREVER = "бессрочно"
+STATUS_PUNISHMENT = "{kind} ({until})"
+STATUS_FOREVER = "без срока"
 STATUS_UNTIL = "до {time}"
-STATUS_KINDS = {"mute": "мут", "ban": "бан"}
-STATUS_NO_TARGET = "💬 Укажите @ник, ID или ответьте на сообщение участника."
+STATUS_KINDS = {"mute": "запрет писать", "ban": "блокировка"}
+STATUS_NO_TARGET = "Укажите @имя или Telegram ID либо ответьте командой на сообщение участника."
 
-REPORT_LINK = '\nСсылка: <a href="{url}">перейти</a>'
-REPORT_CARD = """⚠️ <b>Жалоба участника</b> (событие №{event_id})
+REPORT_LINK = '\n<a href="{url}">Открыть сообщение</a>'
+REPORT_CARD = """⚠️ <b>Жалоба № {event_id}</b> на участника {target_id}
 
-Чат: <code>{chat_id}</code>
-Сообщение: <code>{message_id}</code>{link}
-Автор сообщения: <code>{target_id}</code>
-Отправитель жалобы: <code>{reporter_id}</code>
+Чат: № {chat_id} · Сообщение: № {message_id}{link}
+Кто пожаловался: {reporter_id}
 💬 Причина: {reason}
-Текст: {excerpt}
+Сообщение: {excerpt}
 
-Бот не выдавал наказание. Решение за вами."""
-REPORT_ACCEPTED = "Жалоба отправлена администраторам."
-REPORT_NEED_REPLY = "💬 Чтобы пожаловаться, ответьте командой /report на нужное сообщение."
-REPORT_NO_AUTHOR = "На это сообщение пожаловаться нельзя: у него нет автора-участника."
-REPORT_SELF = "Жаловаться на свои сообщения нельзя."
-REPORT_STAFF = "На администраторов и сотрудников жалобы не принимаются."
-REPORT_BOT = "На бота пожаловаться нельзя."
-REPORT_COOLDOWN = "Жалобы можно отправлять раз в минуту.\n⏱ До следующей жалобы: {seconds} с."
-REPORT_DUPLICATE = "На это сообщение уже пожаловались, администраторы в курсе."
+Бот не наказал автора по жалобе. Проверьте её и выберите действие."""
+REPORT_ACCEPTED = "<b>Жалоба отправлена.</b> Её рассмотрит команда модерации."
+REPORT_NEED_REPLY = "Чтобы пожаловаться, отправьте /report ответом на нужное сообщение."
+REPORT_NO_AUTHOR = "На это сообщение нельзя пожаловаться: автор не указан как участник чата."
+REPORT_SELF = "Нельзя отправить жалобу на собственное сообщение."
+REPORT_STAFF = "Бот не принимает жалобы на администраторов и команду модерации."
+REPORT_BOT = "Бот не принимает жалобы на свои сообщения."
+REPORT_COOLDOWN = (
+    "Следующую жалобу можно отправить через {seconds} с. Бот принимает по одной жалобе в минуту."
+)
+REPORT_DUPLICATE = "На это сообщение уже пожаловались. Повторно отправлять жалобу не нужно."

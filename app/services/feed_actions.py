@@ -70,10 +70,10 @@ DELETE_ACTIONS = frozenset({"delete"})
 PIN_ACTIONS = frozenset({"pin", "unpin"})
 
 _ACTION_NOTICES = {
-    "mute": "🔇 Участник (ID {user_id}) получает мут\n⏱ Срок: 1 час",
-    "ban": "🔴 Участник (ID {user_id}) заблокирован в чате.",
-    "unmute": "🔊 С участника (ID {user_id}) снят мут.",
-    "unban": "С участника (ID {user_id}) снят бан.",
+    "mute": "🔇 Участнику (ID {user_id}) запрещено писать в чате\n⏱ Срок: 1 час",
+    "ban": "🔴 Участник (ID {user_id}) заблокирован в чате\n⏱ Срок: бессрочно",
+    "unmute": "🔊 Для участника (ID {user_id}) восстановлены общие права чата.",
+    "unban": "🔓 Блокировка участника (ID {user_id}) снята.",
     "kick": "Участник (ID {user_id}) исключён из чата.",
     "pin": "📌 Сообщение №{message_id} закреплено.",
     "unpin": "Сообщение №{message_id} откреплено.",

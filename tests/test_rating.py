@@ -83,7 +83,7 @@ async def test_lookup_targets_and_admin_settings(db):
     await cmd_rating_settings(message, disable_lookup, bot, repos, db, Access.ADMIN)
     await cmd_rating_settings(message, CommandObject(args="join on"), bot, repos, db, Access.ADMIN)
     await cmd_rating(message, CommandObject(args="7"), bot, repos, db, Access.ALL)
-    assert "отключён" in message.answer.call_args.args[0]
+    assert "отключили просмотр рейтинга" in message.answer.call_args.args[0]
     assert await service.settings(-10) == RatingSettings(lookup=False, join=True)
     assert await service.settings(-20) == RatingSettings()
 

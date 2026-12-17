@@ -111,7 +111,7 @@ async def test_code_with_many_orgs_shows_chooser(db) -> None:
     await portal_flow.on_code(callback, SqlitePortalStore(db), SETTINGS)  # type: ignore[arg-type]
 
     text, kwargs = callback.message.answers[0]
-    assert "Выберите организацию" in text
+    assert "Для какой организации нужен код?" in text
     markup = kwargs["reply_markup"]
     callbacks = [row[0].callback_data for row in markup.inline_keyboard]
     assert callbacks == [

@@ -191,11 +191,18 @@ class Moderator:
         if self._records is not None:
             assert claim is not None
             first_observed = await self._records.first_observed(claim, chat)
-        mute = bool(
-            self._records is not None and settings.org_id and self._executor is not None
-            and self._executor.supports_mute(chat) and is_human(event.native_author_id)
-            and await self._records.has_emulated_mute(chat, settings.org_id, event.native_author_id)
-        )
+        mute = False
+        if (self._records is not None and settings.org_id is not None and self._executor is not None
+                and is_human(event.native_author_id)):
+            executor, org = self._executor, settings.org_id
+            explicit = executor.supports_mute(chat, org)
+            if explicit or (executor.panel_punishments and type(event.occurred_at) is int
+                            and event.occurred_at > 0):
+                mute = await self._records.has_emulated_mute(
+                    chat, org, event.native_author_id, eligible=None if explicit else
+                    lambda conn, now: executor.supports_panel_punishment(conn, now, chat, org, "mute"),
+                    occurred_at=None if explicit else event.occurred_at,
+                )
         ro = None
         if self._local_modes is not None and claim is not None and settings.org_id is not None:
             ro = await self._local_modes.read_only_activation(claim, chat, settings.org_id)
@@ -222,7 +229,12 @@ class Moderator:
     ) -> ModerationOutcome:
         user = UserRef("vk", event.native_author_id)
         human = is_human(user.user_id)
-        member = await self._directory.member(chat, user) if self._directory and human else None
+        member = None
+        if self._directory and human:
+            if mute and self._executor is not None and not self._executor.supports_mute(chat, settings.org_id):
+                member = await self._directory.panel_member(chat, user)
+            else:
+                member = await self._directory.member(chat, user)
         if member is not None and member.admin is True:
             return ModerationOutcome(skipped="chat_admin")
         now = int(self._clock())
@@ -294,13 +306,16 @@ class Moderator:
             # with a second journal entry that can delete the same message.
             if (plan.delete and not plan.review and message is not None
                     and settings.org_id and self._executor is not None
-                    and self._executor.supports_action(chat, deletes=True, automatic=True)):
+                    and (mute or self._executor.supports_action(
+                        chat, deletes=True, automatic=True, org_id=settings.org_id,
+                    ))):
                 intent = "mute_delete" if mute else "ro_delete" if ro is not None else "auto_delete"
 
             queued = None
             mute_authorized = bool(
                 warning_recorded and self._executor is not None
-                and self._executor.supports_mute(chat) and self._directory is not None
+                and self._executor.supports_mute(chat, settings.org_id)
+                and self._directory is not None
                 and await self._directory.guard_target(chat, user) is Guard.ALLOWED
             )
 

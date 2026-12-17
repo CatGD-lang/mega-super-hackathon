@@ -61,7 +61,10 @@ async def test_migration_upgrade_from_026_preserves_existing_data(tmp_path):
         assert (await init_db(conn, old_migrations))[-1] == "026_portal_avatars"
         await conn.execute("INSERT INTO settings VALUES ('fixture', 'old', 100)")
         await conn.commit()
-        assert await init_db(conn) == ["027_vk_scope", "028_vk_ingress", "029_vk_report_scope"]
+        assert await init_db(conn) == [
+            "027_vk_scope", "028_vk_ingress", "029_vk_report_scope", "030_portal_identity_links",
+            "031_vk_feed_names", "032_vk_feed_grants", "033_phylax_branding",
+        ]
         assert await init_db(conn) == []
         rows = await conn.execute_fetchall("SELECT value FROM settings WHERE key='fixture'")
         assert [row[0] for row in rows] == ["old"]
@@ -96,7 +99,10 @@ async def test_report_upgrade_preserves_tg_unique_and_uses_vk_event_snapshot(tmp
         )
         await conn.execute("DELETE FROM reports WHERE id=300")
         await conn.commit()
-        assert await init_db(conn) == ["029_vk_report_scope"]
+        assert await init_db(conn) == [
+            "029_vk_report_scope", "030_portal_identity_links", "031_vk_feed_names", "032_vk_feed_grants",
+            "033_phylax_branding",
+        ]
         assert await init_db(conn) == []
         rows = await conn.execute_fetchall("SELECT id, org_id, platform FROM reports ORDER BY id")
         assert list(map(tuple, rows)) == [(1, None, "telegram"), (2, 19, "vk"), (3, None, "vk")]

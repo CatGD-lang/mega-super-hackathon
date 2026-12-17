@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from xml.etree import ElementTree
 
 import aiosqlite
 import pytest
@@ -90,10 +91,10 @@ async def test_status_by_reply_shows_join_warns_and_punishments(db: aiosqlite.Co
 
     assert "@bob" in text and f"<code>{USER}</code>" in text
     assert format_date(JOINED) in text
-    assert "Активных предупреждений: 2" in text
-    assert f"мут (до {format_date(4_000_000_000)})" in text
-    assert f"бан ({texts.STATUS_FOREVER})" in text
-    assert text.count("мут") == 1
+    assert "Действующие предупреждения: 2" in text
+    assert f"запрет писать (до {format_date(4_000_000_000)})" in text
+    assert f"блокировка ({texts.STATUS_FOREVER})" in text
+    assert text.count("запрет писать") == 1
 
 
 async def test_status_by_username_and_id(db: aiosqlite.Connection) -> None:
@@ -103,9 +104,31 @@ async def test_status_by_username_and_id(db: aiosqlite.Connection) -> None:
     [by_nick] = await run(FakeMessage("/status @bob"), db)
     [by_id] = await run(FakeMessage("/status 123456789"), db)
 
-    assert format_date(JOINED) in by_nick and "Активных предупреждений: 0" in by_nick
-    assert f"Действующие наказания: {texts.STATUS_NO_PUNISHMENTS}" in by_nick
+    assert f"Дата вступления или первого появления: {format_date(JOINED)}" in by_nick
+    assert "Действующие предупреждения: 0" in by_nick
+    assert f"Действующие ограничения: {texts.STATUS_NO_PUNISHMENTS}" in by_nick
     assert "123456789" in by_id and texts.STATUS_UNKNOWN_DATE in by_id
+
+
+async def test_status_splits_long_punishment_list(db: aiosqlite.Connection) -> None:
+    repos = Repositories.from_connection(db)
+    untils = [4_000_000_000 + i * 60 for i in range(200)]
+    for until in untils:
+        await repos.punishments.add(CHAT_ID, USER, "mute", source="manual", until=until, now=JOINED)
+    target = user()
+    target.username = None
+    target.full_name = "Боб <&> " + "😀" * 32
+
+    answers = await run(FakeMessage("/status", reply_user=target), db)
+
+    assert len(answers) > 2
+    entries = []
+    for answer in answers:
+        plain = "".join(ElementTree.fromstring(f"<card>{answer}</card>").itertext())
+        assert len(plain.encode("utf-16-le")) // 2 <= 4096
+        assert target.full_name in plain
+        entries.extend(plain.partition("Действующие ограничения: ")[2].split(", "))
+    assert entries == [f"запрет писать (до {format_date(until)})" for until in reversed(untils)]
 
 
 async def test_status_data_is_per_chat(db: aiosqlite.Connection) -> None:
@@ -115,8 +138,8 @@ async def test_status_data_is_per_chat(db: aiosqlite.Connection) -> None:
 
     [text] = await run(FakeMessage("/status", reply_user=user()), db)
 
-    assert "Активных предупреждений: 0" in text
-    assert f"Действующие наказания: {texts.STATUS_NO_PUNISHMENTS}" in text
+    assert "Действующие предупреждения: 0" in text
+    assert f"Действующие ограничения: {texts.STATUS_NO_PUNISHMENTS}" in text
 
 
 async def test_status_bad_target(db: aiosqlite.Connection) -> None:

@@ -32,6 +32,7 @@ def test_inline_declares_only_existing_w01_to_w32_routes():
         ("GET", "/api/auth/me"),
         ("GET", "/api/auth/avatar"),
         ("POST", "/api/auth/redeem"),
+        ("POST", "/api/auth/link-identity"),
         ("GET", "/api/orgs"),
         ("POST", "/api/orgs"),
         ("PATCH", "/api/orgs/{org_id}"),

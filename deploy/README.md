@@ -1,4 +1,4 @@
-# Деплой «Щит-Контур» и runbook cutover SQLite → PostgreSQL
+# Деплой Phylax Chat Manager и runbook cutover SQLite → PostgreSQL
 
 Каталог `deploy/` — артефакты развёртывания. Ничего из `app/**`, `web/**`,
 `db/**` здесь не дублируется: только обвязка (compose, образ, nginx, systemd)
@@ -24,7 +24,7 @@ deploy/
 
 | Компонент | Проверка |
 | --- | --- |
-| Python 3.10+ (в проекте 3.12) | `python -V` |
+| Python 3.12+ (версия в продакшн-образе — 3.12) | `python -V` |
 | зависимости | `pip install -r requirements.txt -r web/requirements.txt asyncpg` |
 | PostgreSQL 16 | `psql "$DSN" -c "select version()"` |
 | Redis 7 (опционально) | `redis-cli -u "$SHIELD_REDIS_URL" ping` → `PONG` |

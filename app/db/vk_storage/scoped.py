@@ -217,6 +217,22 @@ class ScopedStore:
         async with self._lock:
             return await self._resolve("native_peer_id", native_peer_id)
 
+    async def resolve_feed_chat(
+        self, native_peer_id: int, *, include_disabled: bool = False,
+    ) -> ChatRef | None:
+        """Resolve an explicitly connected VK conversation for this community."""
+        if not _positive(native_peer_id):
+            raise ScopeError("invalid VK peer ID")
+        async with self._lock, self._conn.execute(
+            """SELECT c.chat_id FROM chats c JOIN message_feed_groups g USING (platform, chat_id)
+               JOIN portal_orgs o ON o.id = c.org_id
+               WHERE c.platform = 'vk' AND c.bot_id = ? AND c.native_peer_id = ?
+                 AND c.peer_kind = 'conversation' AND (c.enabled = 1 OR ?)""",
+            (self._bot_id, native_peer_id, include_disabled),
+        ) as cur:
+            row = await cur.fetchone()
+        return ChatRef("vk", row[0], self._bot_id, native_peer_id, "conversation") if row else None
+
     async def allocate_chat(
         self,
         native_peer_id: int,

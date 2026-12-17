@@ -30,6 +30,7 @@ import aiosqlite
 from app.analysis.base import Verdict, VerdictAction
 from app.db.contract.protocol import Store
 from app.db.repositories import Event, PunishmentRecord, Repositories, SeenUser, Warning
+from app.texts import labels
 from app.texts import queue as tx
 from app.utils.duration import DurationError, parse_duration
 
@@ -322,12 +323,20 @@ def queue_store_for(repos: Repositories | Store) -> QueueStore:
 
 
 def case_status(event: Event) -> str:
-    """Статус решения по событию для карточки и экспорта."""
+    """Статус решения в CSV (с прежними значениями)."""
     if event.action.startswith("manual:"):
         return tx.STATUS_MANUAL.format(action=event.action.removeprefix("manual:"))
     if event.verdict == "review":
         return tx.STATUS_OPEN
     return tx.STATUS_AUTO
+
+
+def _card_status(event: Event) -> str:
+    if event.action.startswith("manual:"):
+        return tx.CASE_STATUS_REVIEWED
+    if event.verdict == "review":
+        return tx.CASE_STATUS_OPEN
+    return tx.CASE_STATUS_AUTO
 
 
 def event_category(event: Event) -> str:
@@ -338,9 +347,15 @@ def event_category(event: Event) -> str:
     return str(top.get("category", ""))
 
 
-def event_rules(event: Event) -> str:
-    rules = [str(item.get("rule_id", "")) for item in event.findings if item.get("rule_id")]
-    return ", ".join(rules) or "нет"
+def event_reasons(event: Event) -> str:
+    reasons = dict.fromkeys(
+        labels.reason_label(
+            str(item["rule_id"]), str(item.get("title") or ""), str(item.get("category") or "")
+        )
+        for item in event.findings
+        if item.get("rule_id")
+    )
+    return ", ".join(reasons) or labels.reason_label(event.rule_id)
 
 
 def format_time(timestamp: int) -> str:
@@ -354,8 +369,8 @@ def author_label(user_id: int | None, seen: SeenUser | None = None) -> str:
     if seen is not None and seen.username:
         return html.escape(f"@{seen.username} ({user_id})")
     if seen is not None and seen.full_name:
-        return html.escape(f"{seen.full_name} ({user_id})")
-    return str(user_id)
+        return html.escape(f"{labels.clip(seen.full_name, 80)} ({user_id})")
+    return f"ID {user_id}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,7 +459,7 @@ class QueueService:
             text=text,
             punishments=punishments,
             warnings=warnings,
-            status=case_status(event),
+            status=_card_status(event),
         )
 
     async def export(self, chat_id: int, *, period: int) -> ExportResult:
@@ -471,7 +486,7 @@ def render_queue(page: QueuePage) -> str:
                 when=format_time(event.created_at),
                 author=author_label(event.user_id),
                 score=event.score,
-                rules=html.escape(event_rules(event)),
+                rules=html.escape(labels.clip(event_reasons(event), 140)),
             )
         )
     lines.append(tx.QUEUE_FOOTER)
@@ -494,67 +509,81 @@ def render_case(card: CaseCard, *, include_text: bool, read_only: bool, now: int
         tx.CASE_TITLE.format(id=event.id, when=format_time(event.created_at)),
         tx.CASE_AUTHOR.format(author=author_label(event.user_id, card.author)),
         tx.CASE_VERDICT.format(
-            verdict=tx.VERDICTS.get(event.verdict, event.verdict), score=event.score
+            verdict=labels.VERDICTS.get(event.verdict, "неизвестна"), score=event.score
         ),
-        tx.CASE_RULES.format(rules=html.escape(event_rules(event))),
-        tx.CASE_ACTION.format(action=html.escape(event.action)),
-        tx.CASE_STATUS.format(status=html.escape(card.status)),
+        tx.CASE_RULES.format(rules=html.escape(labels.clip(event_reasons(event), 160))),
+        tx.CASE_ACTION.format(action=labels.action_label(event.action)),
+        tx.CASE_STATUS.format(status=card.status or _card_status(event)),
     ]
-    excerpt_index = len(lines)
+    history = _render_history(card, now)
     if include_text:
         if card.text:
-            lines.append(tx.CASE_TEXT.format(text=""))
+            # Резервируем обязательный хвост даже при полном сокращении истории.
+            tail = [tx.CASE_HISTORY_EMPTY]
+            if history:
+                tail = [tx.CASE_HISTORY_TITLE, tx.CASE_HISTORY_MORE.format(count=len(history))]
+            if read_only:
+                tail.append(tx.CASE_READ_ONLY)
+            fixed_size = _html_length("\n".join([*lines, tx.CASE_TEXT.format(text=""), *tail]))
+            budget = min(3300, max(0, 4096 - fixed_size))
+            text = card.text.encode("utf-16-le")
+            excerpt = card.text
+            if len(text) > 2 * budget:
+                excerpt = text[: 2 * max(0, budget - 1)].decode("utf-16-le", "ignore")
+                if budget:
+                    excerpt += "…"
+            lines.append(tx.CASE_TEXT.format(text=html.escape(excerpt)))
         else:
             lines.append(tx.CASE_TEXT_GONE)
-    if card.punishments or card.warnings:
+    if history:
         lines.append(tx.CASE_HISTORY_TITLE)
-        for item in card.punishments:
-            until = ""
-            if item.kind in ("mute", "ban"):
-                until = (
-                    tx.UNTIL_FOREVER
-                    if item.until is None
-                    else tx.UNTIL_DATE.format(when=format_time(item.until))
-                )
-            lines.append(
-                tx.CASE_PUNISHMENT.format(
-                    when=format_time(item.created_at),
-                    kind=tx.KINDS.get(item.kind, item.kind),
-                    until=until,
-                    source=tx.SOURCES.get(item.source, item.source),
-                    reason=_reason(item.reason),
-                    revoked=tx.REVOKED if item.revoked_at is not None else "",
-                )
-            )
-        for warning in card.warnings:
-            active = warning.revoked_at is None and (
-                warning.expires_at is None or warning.expires_at > now
-            )
-            lines.append(
-                tx.CASE_WARNING.format(
-                    when=format_time(warning.created_at),
-                    reason=_reason(warning.reason),
-                    state=tx.WARNING_ACTIVE if active else tx.WARNING_INACTIVE,
-                )
-            )
+        # Оставляем место под пояснение о личных сообщениях и счётчик истории.
+        remaining = 3900 - _html_length("\n".join(lines))
+        for index, line in enumerate(history):
+            remaining -= 1 + _html_length(line)
+            if remaining < 0:
+                lines.append(tx.CASE_HISTORY_MORE.format(count=len(history) - index))
+                break
+            lines.append(line)
     else:
         lines.append(tx.CASE_HISTORY_EMPTY)
-    if include_text and card.text:
-        footer = [tx.CASE_READ_ONLY] if read_only else []
-        fixed_size = _html_length("\n".join([*lines[:excerpt_index + 2], *footer]))
-        budget = min(3300, max(0, 4096 - fixed_size))
-        text = card.text.encode("utf-16-le")
-        excerpt = card.text
-        if len(text) > 2 * budget:
-            excerpt = text[: 2 * max(0, budget - 1)].decode("utf-16-le", "ignore")
-            if budget:
-                excerpt += "…"
-        lines[excerpt_index] = tx.CASE_TEXT.format(text=html.escape(excerpt))
-        while len(lines) > excerpt_index + 2 and _html_length("\n".join([*lines, *footer])) > 4096:
-            lines.pop()
     if read_only:
         lines.append(tx.CASE_READ_ONLY)
     return "\n".join(lines)
+
+
+def _render_history(card: CaseCard, now: int) -> list[str]:
+    lines = []
+    for item in card.punishments:
+        until = ""
+        if item.kind in ("mute", "ban"):
+            until = (
+                tx.UNTIL_FOREVER
+                if item.until is None
+                else tx.UNTIL_DATE.format(when=format_time(item.until))
+            )
+        lines.append(
+            tx.CASE_PUNISHMENT.format(
+                when=format_time(item.created_at),
+                kind=tx.KINDS.get(item.kind, "неизвестное ограничение"),
+                until=until,
+                source=tx.SOURCES.get(item.source, "источник неизвестен"),
+                reason=_reason(labels.history_reason(item.reason)),
+                revoked=tx.REVOKED if item.revoked_at is not None else "",
+            )
+        )
+    for warning in card.warnings:
+        active = warning.revoked_at is None and (
+            warning.expires_at is None or warning.expires_at > now
+        )
+        lines.append(
+            tx.CASE_WARNING.format(
+                when=format_time(warning.created_at),
+                reason=_reason(labels.history_reason(warning.reason)),
+                state=tx.WARNING_ACTIVE if active else tx.WARNING_INACTIVE,
+            )
+        )
+    return lines
 
 
 # --- экспорт -------------------------------------------------------------------

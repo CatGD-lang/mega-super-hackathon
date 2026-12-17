@@ -1,4 +1,4 @@
-/* Портал «Щит-Контур»: вход, регистрация, организации, роли и коды.
+/* Портал Phylax Chat Manager: вход, регистрация, организации, роли и коды.
  *
  * Страница portal.html — единственная, которая меняет данные: остальные
  * разделы сайта работают с данными API. Сессия — cookie portal_sid, её
@@ -105,8 +105,9 @@
     state.roles = [];
     state.members = [];
     ["role-list", "member-list", "perm-checkboxes"].forEach(function (id) { $("#" + id).textContent = ""; });
+    $("#org-chat-list").textContent = "";
     ["org-rename-name", "role-key", "role-name", "redeem-code"].forEach(function (id) { $("#" + id).value = ""; });
-    ["members-panel", "role-create", "kpi-grid", "org-empty-state", "org-panel"].forEach(function (id) {
+    ["members-panel", "role-create", "kpi-grid", "org-empty-state", "org-panel", "org-chats"].forEach(function (id) {
       $("#" + id).hidden = true;
     });
   }
@@ -337,6 +338,7 @@
       photo.src = principal.avatar_url;
     }
     $("#account-email").textContent = state.me.email || "—";
+    renderIdentities();
     var list = $("#org-list");
     list.textContent = "";
     (state.me.orgs || []).forEach(function (org) {
@@ -366,6 +368,26 @@
     $("#org-actions").hidden = !state.me.authenticated;
   }
 
+  function renderIdentities() {
+    var linked = state.me.login_identities;
+    $("#login-identities").hidden = !linked;
+    var form = $("#link-identity");
+    form.hidden = true;
+    if (!linked) return;
+    ["telegram", "vk"].forEach(function (platform) {
+      var block = $("[data-identity=" + platform + "]");
+      var title = platform === "vk" ? "VK" : "Telegram";
+      $("[data-identity-status]", block).textContent = linked[platform] ?
+        "Подключён · вход: " + (platform === "vk" ? "vk:" : "") + linked[platform] : "Не подключён";
+      $("[data-identity-hint]", block).hidden = !!linked[platform];
+      if (!linked[platform]) {
+        form.dataset.platform = platform;
+        $("#link-id-label").textContent = title + " ID из сообщения бота";
+        form.hidden = false;
+      }
+    });
+  }
+
   function refreshOrg() {
     resetOrg();
     state.org = activeOrg();
@@ -384,11 +406,39 @@
       can("dashboard") ? request("GET", "/dashboard?days=14", undefined, signal).then(function (data) {
         if (!signal.aborted) renderSummary(data);
       }) : undefined,
+      can("chats") ? loadChats(state.org, signal) : undefined,
       loadRoles(signal).then(function () {
         return !signal.aborted && can("members") ? loadMembers(signal) : undefined;
       }),
     ]).catch(function (error) {
       if (!signal.aborted) throw error;
+    });
+  }
+
+  function renderChatConnection(org) {
+    var canConnect = org.is_owner && !!state.me.login_identities;
+    var hasVk = canConnect && !!state.me.login_identities.vk;
+    $("#org-vk-command").textContent = "/linkchat " + org.id;
+    $("#org-vk-connect").hidden = !hasVk;
+    $("#org-vk-missing").hidden = !canConnect || hasVk;
+  }
+
+  function loadChats(org, signal) {
+    var statusBox = $("#org-chats-status");
+    renderChatConnection(org);
+    $("#org-chats").hidden = false;
+    statusBox.textContent = "Загружаем чаты…";
+    return request("GET", "/orgs/" + org.id + "/chats", undefined, signal).then(function (data) {
+      if (signal.aborted) return;
+      var items = data.items || [];
+      statusBox.textContent = items.length ? "" : "Подключённых чатов пока нет.";
+      items.forEach(function (chat) {
+        var title = chat.title || ("Чат " + (chat.native_peer_id || chat.chat_id));
+        var label = title + " · " + platformName(chat) + (chat.enabled ? "" : " · неактивен");
+        $("#org-chat-list").appendChild(el("li", "", label));
+      });
+    }).catch(function () {
+      if (!signal.aborted) statusBox.textContent = "Не удалось загрузить список чатов.";
     });
   }
 
@@ -502,12 +552,40 @@
       busy(button, true);
       request("POST", "/auth/logout").then(function () {
         state.me = null;
+        $("#link-identity").reset();
         announceScope();
         showAuth("login");
         status("Вы вышли из кабинета.", "success");
       }).catch(function (error) {
         status(error.message, "error");
       }).finally(function () {
+        busy(button, false);
+      });
+    });
+
+    $("#link-identity").addEventListener("submit", function (event) {
+      event.preventDefault();
+      var form = event.target;
+      var button = form.querySelector("button[type=submit]");
+      var account = state.me;
+      busy(button, true);
+      status("");
+      request("POST", "/auth/link-identity", {
+        platform: form.dataset.platform,
+        user_id: $("#link-id").value.trim(),
+        code: $("#link-code").value.trim(),
+        password: $("#link-password").value,
+      }).then(function (data) {
+        if (state.me !== account) return;
+        form.reset();
+        account.login_identities = data.login_identities;
+        renderIdentities();
+        if (state.org) renderChatConnection(state.org);
+        status("Профиль привязан. Теперь можно войти по любому из двух ID.", "success");
+      }).catch(function (error) {
+        if (state.me === account) status(error.message, "error");
+      }).finally(function () {
+        $("#link-password").value = "";
         busy(button, false);
       });
     });

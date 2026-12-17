@@ -15,6 +15,7 @@ import re
 
 MIN_DURATION = 60
 MAX_DURATION = 366 * 86400
+_TELEGRAM_MIN_TEMPORARY_DURATION = 30
 
 _UNIT_SECONDS = {"m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
 _UNIT_ALIASES = {
@@ -53,6 +54,13 @@ class DurationError(ValueError):
 
 class DurationRangeError(DurationError):
     """Срок разобран, но короче минуты или длиннее 366 дней."""
+
+
+def normalize_punishment_duration(seconds: int) -> int:
+    """Короткий положительный срок округлить до минуты, а не до «навсегда»."""
+    if 0 < seconds < _TELEGRAM_MIN_TEMPORARY_DURATION:
+        return MIN_DURATION
+    return seconds
 
 
 def parse_duration(text: str) -> int:

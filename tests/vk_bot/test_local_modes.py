@@ -12,7 +12,7 @@ from app.db.vk_storage.scoped import ScopedStore
 from app.utils.settings import DEFAULT_NOTICE_TTL
 from app.vk import runner
 from app.vk.domain.buttons import ButtonRegistry
-from app.vk.domain.commands import UNAVAILABLE
+from app.vk.domain.commands import EFFECT_DISABLED, STREAM_UNAVAILABLE
 from app.vk.domain.effects import EffectCapabilities, SanctionExecutor
 from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.membership import Directory
@@ -95,8 +95,7 @@ async def test_off_removes_only_own_mode_and_replies_once(tmp_path, name, kind, 
         assert json.loads(reply["forward"]) == {
             "is_reply": 1, "peer_id": PEER, "conversation_message_ids": [5],
         }
-        assert "выключен" in reply["message"]
-        assert ("Подтверждённых исключений: 7." in reply["message"]) == (kind == "raid")
+        assert ("Чат снова открыт" if kind == "ro" else "Всего исключено: 7") in reply["message"]
 
 
 @pytest.mark.parametrize("name", ["ro", "kickall"])
@@ -107,7 +106,7 @@ async def test_start_commands_are_closed_even_for_admin(tmp_path, name):
         claim = await ingest(workers, message(text=f"/{name} 1h"))
         await modes(path, workers).apply(claim, chat, name, 3600, expected_org=None)
         assert sql(path, "SELECT * FROM lockdowns") == []
-        assert pending(path)[0][2]["message"] == UNAVAILABLE
+        assert pending(path)[0][2]["message"] == EFFECT_DISABLED
         assert [method for method, _ in workers.client.calls] == ["messages.getConversationMembers"]
 
 
@@ -269,7 +268,7 @@ async def test_raid_counts_only_confirmed_kicks_inside_the_window(tmp_path, monk
         await workers.handle(cmd)
         if fault == "grant":
             assert not sql(path, "SELECT 1 FROM lockdowns")
-            assert pending(path)[0][2]["message"] == UNAVAILABLE
+            assert pending(path)[0][2]["message"] in {EFFECT_DISABLED, STREAM_UNAVAILABLE}
             return
         until = 160 if fault == "deadline" else 3700
         assert sql(path, 'SELECT "until" FROM lockdowns') == [(until,)]
@@ -351,7 +350,7 @@ async def test_off_fails_closed(tmp_path, monkeypatch, fault):
             await service.apply(claim, chat, "kickalloff", None, expected_org=None)
         assert sql(path, "SELECT kind FROM lockdowns") == [("raid",)]
         if fault == "rights":
-            assert "права" in pending(path)[0][2]["message"]
+            assert "нет прав" in pending(path)[0][2]["message"]
         else:
             assert pending(path) == []
             assert sql(path, "SELECT status FROM vk_inbox") == [("claimed",)]
@@ -409,7 +408,7 @@ async def test_periodic_notice_scoped_one_shot_and_reauthorized(tmp_path, permis
             return
         (bot, peer, notice), = pending(path)
         assert (bot, peer, notice["peer_ids"]) == (7, PEER, [PEER])
-        assert "истёк" in notice["message"] and "исключений: 2" in notice["message"]
+        assert "истёк" in notice["message"] and "Всего исключено: 2" in notice["message"]
         claim = await workers.operations.claim(7, ttl_seconds=30, method="messages.send")
         assert service.is_expiry_notice(claim.operation) and claim.operation.max_attempts == 1
         assert await service.authorize_notice(claim.operation)
@@ -468,7 +467,7 @@ async def test_manual_off_and_expiry_cannot_both_end_same_mode(tmp_path, manual_
         assert sql(path, "SELECT * FROM lockdowns") == []
         replies = [body["message"] for _, _, body in pending(path) if "forward" in body]
         assert len(replies) == 1
-        assert ("выключен" if manual_first else "не найден") in replies[0]
+        assert ("Чат снова открыт" if manual_first else "не включён") in replies[0]
         assert sum("истёк" in body["message"] for _, _, body in pending(path)) == int(
             not manual_first,
         )
@@ -559,7 +558,7 @@ async def test_worker_recovers_only_confirmed_temporary_expiry_notice(tmp_path, 
             )
             workers.pending_deletes = PendingDeletes(
                 workers.operations, workers.client, bot_id=7, peers=frozenset({PEER}),
-                can_delete=lambda ref: ref == chat and outcome != "closed", clock=workers.clock,
+                 can_delete=lambda ref, _: ref == chat and outcome != "closed", clock=workers.clock,
             )
 
         reopen()

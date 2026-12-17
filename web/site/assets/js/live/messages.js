@@ -174,6 +174,9 @@
     if (!item.reply_to_user_id && !item.reply_to_username && !item.reply_to_full_name) {
       return "ответ на " + id;
     }
+    if (item.platform === "vk" && !item.reply_to_username && !item.reply_to_full_name) {
+      return "ответ на ID " + item.reply_to_user_id + " (" + id + ")";
+    }
     var author = live.personLabel(item.reply_to_full_name, item.reply_to_username, item.reply_to_user_id);
     return "ответ на " + author + " (" + id + ")";
   }
@@ -244,6 +247,9 @@
     var fullName = String(item.full_name || "").trim();
     var author = item.user_id || fullName || item.username
       ? live.personName(fullName, item.username) : "отправитель неизвестен";
+    if (item.platform === "vk" && item.user_id && !fullName && !item.username) {
+      author = "Пользователь VK";
+    }
     head.appendChild(el("span", "feed-author", author));
     if (fullName && item.username) head.appendChild(el("span", "feed-id", "@" + item.username));
     if (item.user_id) {
@@ -315,7 +321,8 @@
     }
 
     var messageLink = externalUrl(item.message_url);
-    if (item.platform !== "vk" && messageLink && new URL(messageLink).origin === "https://t.me") {
+    var tgLink = item.platform !== "vk" && messageLink && new URL(messageLink).origin === "https://t.me";
+    if (tgLink) {
       var foot = el("div", "feed-foot");
       var open = el("a", "feed-link", "Открыть в Telegram");
       open.href = messageLink;
@@ -630,8 +637,8 @@
       if (action === "unpin") return "Открепить сообщение " + messageId + "?";
       if (action === "delete") return "Удалить сообщение " + messageId + " из чата?";
       var who = live.personLabel(item.full_name, item.username, userId);
-      if (vk && action === "mute") return "Включить локальный мут для «" + who + "» на 1 час? Права VK не изменятся.";
-      if (vk && action === "ban") return "Исключить «" + who + "» и включить локальную политику бана? Это не запрет входа в VK.";
+      if (vk && action === "mute") return "Включить локальный мут для «" + who + "» на 1 час? Бот будет удалять полученные сообщения после публикации. Права VK не изменятся.";
+      if (vk && action === "ban") return "Исключить «" + who + "»? При подтверждённом повторном входе бот исключит участника снова. Это не запрет входа в VK.";
       if (vk && action === "unban") return "Снять локальный бан с «" + who + "»? Участник не будет добавлен в чат.";
       if (action === "mute") return "Заглушить " + who + " на 1 час?";
       if (action === "ban") return "Забанить " + who + "?";
@@ -804,9 +811,11 @@
     function actionPanel(item, chatId) {
       if (!actionsEnabled || !item || !positiveId(item.message_id)) return null;
       var chat = findChat(chatId);
-      if (!chat || (chat.platform === "vk" && (item.edited || item.edit_id))) return null;
+      if (!chat || (chat.platform === "vk" && (item.edited || item.edit_id || item.is_own_bot))) return null;
       var key = String(item.message_id);
       var userId = userIdOf(item);
+      if (chat.platform === "vk" && (!userId || compareIds(userId, "2000000000") >= 0 ||
+          (me.platform === "vk" && String(me.user_id || me.telegram_id) === userId))) return null;
       var signal = actionAbort ? actionAbort.signal : controller.signal;
       var state = actionStates[key];
 
@@ -924,8 +933,8 @@
         added += 1;
       });
       if (!added) return 0;
-      markEmpty();
       renderedCount += added;
+      markEmpty();
       return added;
     }
 
@@ -942,9 +951,9 @@
         added += 1;
       });
       if (!added) return 0;
-      markEmpty();
       listSlot.appendChild(fragment);
       renderedCount += added;
+      markEmpty();
       return added;
     }
 

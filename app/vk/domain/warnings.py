@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Callable
+from html import escape
 from pathlib import Path
 
 from app.db.contract.models import Chat
@@ -12,10 +13,12 @@ from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.moderation import _chat, _check_message, active_warning_count
 from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.services.strikes import DEFAULT_WARN_TTL, StrikePolicy
+from app.texts import ru
 from app.vk.domain.commands import NOT_FOUND, SanctionArgs, TargetArgs
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.effects import SanctionExecutor
 from app.vk.domain.membership import Directory, Guard, is_human
+from app.vk.domain.presentation import actor_name, reason_clause, template
 from app.vk.domain.strike_effects import apply_limit, limit_reply
 
 _ACTIVE = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
@@ -43,6 +46,8 @@ class Warnings(_SQLiteStore):
         issue = isinstance(args, SanctionArgs)
         actor = UserRef("vk", event.native_author_id)
         uid = target.user_id
+        if actor == target:
+            return (ru.MANUAL_PROTECT_SELF,)
         verdict = await self._directory.guard_target(chat, target, actor=actor)
         if verdict is not Guard.ALLOWED:
             return ("Не удалось подтвердить права или допустимость этой цели VK.",)
@@ -64,12 +69,18 @@ class Warnings(_SQLiteStore):
                 return
             scope = (chat.chat_id, row["org_id"], uid)
             count = active_warning_count(conn, now, chat, expected_org, uid)
+            who = escape(actor_name(conn, chat, uid))
             if issue:
                 policy = StrikePolicy.from_chat(Chat.from_row(row))
                 decision = policy.escalate(count)
-                text = f"Предупреждение выдано: {decision.warnings_after} из {policy.max_warnings}."
+                text = template(ru.MANUAL_WARNED.format(
+                    who=who, count=decision.warnings_after, limit=policy.max_warnings,
+                    reason=reason_clause(escape(args.reason)),
+                ))
             else:
-                text = f"Снято активных предупреждений: {count}."
+                text = template((ru.MANUAL_UNWARNED if count else ru.MANUAL_UNWARN_NONE).format(
+                    who=who, count=count,
+                ))
             if not issue:
                 if not ReplyQueue.complete_in_transaction(conn, now, claim, (text,)):
                     return

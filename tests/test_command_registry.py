@@ -736,7 +736,7 @@ async def test_on_off_switch_chat_mode(db: aiosqlite.Connection) -> None:
     assert answers[-1] == ru.MODE_OFF
 
     await command_handlers.cmd_off(Msg(), bot, repos)  # type: ignore[arg-type]
-    assert answers[-1] == ru.MODE_SAME.format(mode="off")
+    assert answers[-1] == ru.MODE_SAME.format(mode="выключена")
 
     await command_handlers.cmd_on(Msg(), bot, repos)  # type: ignore[arg-type]
     chat = await repos.chats.get(CHAT_ID)

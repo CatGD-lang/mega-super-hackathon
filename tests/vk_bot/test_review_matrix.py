@@ -345,7 +345,9 @@ async def test_portal_full_picker_issues_only_selected_org_code(tmp_path, monkey
             }])
             assert prompt["peer_ids"] == [peer]
             options = inline_options(prompt["keyboard"])
-            assert tuple(options) == ("Создать организацию", "Получить код подключения")
+            assert tuple(options) == (
+                "Создать организацию", "Получить код подключения", "Привязать к аккаунту сайта",
+            )
             code_click = press(options["Получить код подключения"], peer=peer, actor=peer,
                                cmid=start_cmid + 1, key=f"code-{org_count}")
             await workers.handle(await ingest(workers, code_click, f"code-{org_count}"))

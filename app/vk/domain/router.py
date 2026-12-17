@@ -12,6 +12,7 @@ from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.cases import CaseDelivery
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.commands import (
+    LINK_CHAT,
     ExportArgs,
     MessageArgs,
     ParsedCommand,
@@ -28,7 +29,7 @@ from app.vk.domain.history import History
 from app.vk.domain.local_modes import COMMANDS as MODE_COMMANDS
 from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.logs import NO_LOG_ROUTE, LogRoutes
-from app.vk.domain.membership import Directory
+from app.vk.domain.membership import ChatConnection, Directory
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.pin_state import ACTIONS as PIN_ACTIONS
 from app.vk.domain.pin_state import PinState
@@ -148,7 +149,7 @@ class Router:
                         ) or ()
             return ()
 
-        if (self._records is not None and chat.peer_kind == "conversation"
+        if (match.spec is not LINK_CHAT and self._records is not None and chat.peer_kind == "conversation"
                 and not await self._records.observe(claim, chat, complete=False)):
             return ()
 
@@ -177,6 +178,25 @@ class Router:
             parsed: ParsedCommand, message: IncomingMessage, source: ChatRef,
         ) -> tuple[str, ...] | None:
             nonlocal report_id, probe, private_case_id, export
+            if parsed.spec is LINK_CHAT:
+                assert isinstance(parsed.args, int)
+                status, title = await self._directory.connection_authority(message, source)
+                if status is ChatConnection.BOT_ABSENT:
+                    return ("VK API сообщает, что сообщество бота вышло из беседы или удалено. "
+                            "Проверьте список участников беседы.",)
+                if status is ChatConnection.VK_ACCESS_DENIED:
+                    return ("VK запретил боту читать список участников этой беседы (код 917). "
+                            "Проверьте, что сообщество бота добавлено как администратор беседы, "
+                            "и повторите команду. Привязка не выполнена.",)
+                if status is ChatConnection.VK_UNVERIFIED:
+                    return ("Команда получена, но VK API не вернул достаточно данных для "
+                            "проверки участников беседы. Привязка не выполнена.",)
+                if status is ChatConnection.ROLE_UNCONFIRMED:
+                    return ("VK не подтвердил, что вы владелец или администратор этой беседы. "
+                            "Проверьте свою роль в настройках беседы VK.",)
+                return await self._portal.connect_conversation(
+                    claim, source, parsed.args, title=title,
+                )
             if parsed.name == "case":
                 assert isinstance(parsed.args, int)
                 private_case_id = parsed.args
@@ -215,7 +235,9 @@ class Router:
                     assert parsed.args is None or isinstance(parsed.args, str)
                     if parsed.args == "":
                         return await self._rules.get(source, claim.group_id, status_only=True)
-                    await self._rules.change(claim, source, parsed.args)
+                    await self._rules.change(
+                        claim, source, parsed.args, expected_org=settings.org_id,
+                    )
                     return ()
             if self._rating is not None:
                 if parsed.name == "rating" and isinstance(parsed.args, TargetArgs):
@@ -224,7 +246,9 @@ class Router:
                         expected_org=settings.org_id,
                     )
                 if parsed.name == "ratingsettings" and isinstance(parsed.args, RatingSetting):
-                    return await self._rating.configure(claim, source, parsed.args)
+                    return await self._rating.configure(
+                        claim, source, parsed.args, expected_org=settings.org_id,
+                    )
             if self._warnings is not None and (
                 parsed.name == "warn" and isinstance(parsed.args, SanctionArgs)
                 or parsed.name == "unwarn" and isinstance(parsed.args, TargetArgs)

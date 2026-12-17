@@ -209,14 +209,14 @@ class MediaWorker(_SQLiteStore):
     """
 
     def __init__(
-        self, path: str | Path, client: VkClient, *, bot_id: int, peers: frozenset[int],
+        self, path: str | Path, client: VkClient, *, bot_id: int, peers: frozenset[int] | None,
         cdn_hosts: frozenset[str] = frozenset(), publisher: Publisher | None = None,
         concurrency: int = 2, max_pending: int = 16, max_bytes: int = MAX_MEDIA_BYTES,
         timeout: float = 10.0, clock: Callable[[], float] = time.time,
     ) -> None:
         super().__init__(path, clock=clock, busy_timeout_ms=1000)
         if (
-            not _positive_id(bot_id) or any(not _positive_id(p) or p <= CHAT_BASE for p in peers)
+            not _positive_id(bot_id) or any(not _positive_id(p) or p <= CHAT_BASE for p in (peers or ()))
             or type(concurrency) is not int or not 1 <= concurrency <= 4
             or type(max_pending) is not int or not concurrency <= max_pending <= 32
             or type(max_bytes) is not int or not 1 <= max_bytes <= MAX_MEDIA_BYTES
@@ -226,7 +226,7 @@ class MediaWorker(_SQLiteStore):
         if any(not valid_cdn_host(host) for host in cdn_hosts):
             raise ValueError("Invalid verified VK CDN hostname")
         self._bot_id = bot_id
-        self._peers = frozenset(peers)
+        self._peers = None if peers is None else frozenset(peers)
         self._hosts = frozenset(host.lower() for host in cdn_hosts)
         self._client = client
         self._publisher = publisher
@@ -244,7 +244,8 @@ class MediaWorker(_SQLiteStore):
             not self._hosts or self._closed or len(self._pending) >= self._limit
             or type(event) is not IncomingMessage or not matches_event(event, chat, self._bot_id)
             or not _exact(claim.group_id, self._bot_id) or chat.peer_kind != "conversation"
-            or not _exact(claim.peer_id, event.native_peer_id) or claim.peer_id not in self._peers
+            or not _exact(claim.peer_id, event.native_peer_id)
+            or self._peers is not None and claim.peer_id not in self._peers
             or not _positive_id(notice.org_id) or notice.chat_id != chat.chat_id
             or not _positive_id(event.cmid) or not _exact(notice.message_id, event.cmid)
             or not _positive_id(event.native_author_id) or not _positive_id(event.occurred_at)

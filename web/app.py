@@ -1,4 +1,4 @@
-"""Веб-дашборд «Щит-Контур»: статика сайта + API над ``data/bot.db``.
+"""Веб-дашборд Phylax Chat Manager: статика сайта + API над ``data/bot.db``.
 
 Запуск из корня репозитория (не из каталога web/, иначе пакет ``app``
 ядра бота не найдётся):
@@ -43,7 +43,7 @@ from starlette.datastructures import Headers
 from starlette.staticfiles import NotModifiedResponse
 
 from app.db.factory import create_store, resolve_backend
-from app.services import branding, portal
+from app.services import branding, portal, portal_identity
 from app.services.profile_avatar import AVATAR_URL, MAX_AGE_SECONDS, cached_avatar
 from web import db_api
 from web.feed_actions import feed_actions_router
@@ -51,7 +51,15 @@ from web.message_feed import VkFeedGrants, message_feed_router
 from web.moderation_view import events_view, graph_view, rules_view
 from web.runtime import LegacyProbe
 from web.runtime import install as install_runtime
-from web.security import PortalAttempts, clear_session_cookie, set_session_cookie
+from web.security import (
+    CSRF_COOKIE,
+    CSRF_HEADER,
+    PortalAttempts,
+    clear_session_cookie,
+    csrf_verify,
+    origin_allowed,
+    set_session_cookie,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +233,13 @@ class RedeemBody(BaseModel):
     code: str = Field(max_length=128, repr=False)
 
 
+class LinkIdentityBody(BaseModel):
+    platform: Literal["telegram", "vk"]
+    user_id: StrictInt | str
+    code: str = Field(max_length=32, repr=False)
+    password: str = Field(max_length=1024, repr=False)
+
+
 async def _avatar(conn: Any, platform: str, user_id: int, *, metadata_only=False):
     if platform == "telegram":
         return await cached_avatar(conn, user_id, metadata_only=metadata_only)
@@ -283,7 +298,7 @@ def create_app(
     contract_mode = bundle is not None or chosen == "pg"
     secure = _flag_from_env("SHIELD_COOKIE_SECURE") if secure_cookies is None else secure_cookies
     app = FastAPI(
-        title="Щит-Контур API",
+        title=f"{branding.DEFAULT_NAME} API",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -309,8 +324,12 @@ def create_app(
                 for sql in (
                     "SELECT platform, org_id FROM chats LIMIT 0",
                     "SELECT platform, active_org_id FROM portal_sessions LIMIT 0",
+                    "SELECT account_platform, account_id FROM portal_identity_links LIMIT 0",
+                    "SELECT digest, expires_at FROM portal_identity_codes LIMIT 0",
                     "SELECT platform, org_id FROM message_feed LIMIT 0",
                     "SELECT platform, bot_id FROM feed_actions LIMIT 0",
+                    "SELECT bot_id, chat_id, org_id, epoch, delete_for_all, pin FROM vk_feed_grants LIMIT 0",
+                    "SELECT last_live_poll_at FROM vk_poll_cursor LIMIT 0",
                 ):
                     async with conn.execute(sql):
                         pass
@@ -448,6 +467,7 @@ def create_app(
             # Почта показывается только в своём кабинете; у старых аккаунтов
             # её нет — клиент подставляет «—».
             "email": await portal.get_account_email(conn, user_id, platform=platform),
+            "login_identities": await portal_identity.identities(conn, platform, user_id),
             "display_name": (await portal.get_profile(conn, user_id, platform=platform) or {}).get(
                 "display_name"
             ),
@@ -559,6 +579,10 @@ def create_app(
                 if user_id >= 2**63:
                     raise portal.PortalError("bad_credentials", "неверный id или пароль")
                 _limit((12, f"login:{platform}:{user_id}"))
+                if linked := await portal_identity.account_for_alias(conn, platform, user_id):
+                    platform, user_id = linked
+                    # The alias and the primary ID share the same password and attempt budget.
+                    _limit((12, f"login:{platform}:{user_id}"))
                 await portal.authenticate(conn, user_id, body.password, platform=platform)
             except portal.PortalError as exc:
                 status = 400 if exc.code == "bad_login" else 401
@@ -612,6 +636,28 @@ def create_app(
         if not isinstance(photo, bytes):
             return Response(status_code=204, headers=headers)
         return Response(photo, media_type="image/jpeg", headers=headers)
+
+    @app.post("/api/auth/link-identity")
+    async def link_identity(
+        body: LinkIdentityBody, request: Request, response: Response,
+    ) -> dict[str, Any]:
+        if not origin_allowed(request.headers.get("origin"), None, allowed={str(request.base_url)}):
+            raise HTTPException(403, "недопустимый Origin")
+        if not csrf_verify(request.cookies.get(CSRF_COOKIE), request.headers.get(CSRF_HEADER)):
+            raise HTTPException(403, "нужен CSRF-токен")
+        async with db_api.open_db_rw(resolved) as conn:
+            session = await _require_session(conn, request)
+            _limit((20, f"link:ip:{_ip(request)}"),
+                   (8, f"link:{session['platform']}:{session['telegram_id']}"))
+            try:
+                linked = await portal_identity.link(
+                    conn, session["token"], body.platform, body.user_id, body.code, body.password,
+                )
+            except portal.PortalError as exc:
+                status = {"session_expired": 401, "identity_conflict": 409}.get(exc.code, 400)
+                raise HTTPException(status, str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        return {"login_identities": linked}
 
     @app.post("/api/auth/redeem")
     async def redeem(body: RedeemBody, request: Request, response: Response) -> dict[str, Any]:

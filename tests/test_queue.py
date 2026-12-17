@@ -316,7 +316,7 @@ async def test_queue_handler_and_rights(db: aiosqlite.Connection) -> None:
     bot = FakeBot()
     message = FakeMessage()
     await cmd_queue(message, bot, repos, command(), access=Access.AUDITOR)  # type: ignore[arg-type]
-    assert f"#{event_id}" in message.answers[-1]
+    assert f"№ {event_id}" in message.answers[-1]
 
     denied = FakeMessage()
     await cmd_queue(denied, bot, repos, command(), access=Access.ALL)  # type: ignore[arg-type]
@@ -332,7 +332,7 @@ async def test_queue_handler_with_sqlite_store_context(db: aiosqlite.Connection)
     event_id = await add_event(store)
     message = FakeMessage()
     await cmd_queue(message, FakeBot(), store, command(), access=Access.AUDITOR)
-    assert f"#{event_id}" in message.answers[-1]
+    assert f"№ {event_id}" in message.answers[-1]
 
 
 class FakePgConnection:
@@ -389,7 +389,7 @@ async def test_pg_queue_commands_use_same_backend_and_only_dm_sensitive_data() -
     await cmd_queue(message, bot, repos, command("2"), access=Access.AUDITOR)
     await cmd_case(message, bot, repos, command("#71"), access=Access.AUDITOR)
     await cmd_export(message, bot, repos, command(), access=Access.ADMIN)
-    assert "#71" in message.answers[0]
+    assert "№ 71" in message.answers[0]
     assert "<спам>" not in message.answers[1]
     assert tx.CASE_READ_ONLY in message.answers[1]
     assert tx.CASE_TEXT_IN_DM in message.answers[1]
@@ -430,7 +430,7 @@ async def test_dispatcher_routes_pg_queue_without_db(monkeypatch: pytest.MonkeyP
     async with Bot(settings.bot_token).context() as bot:
         await dispatcher.feed_update(bot, update)
     assert answer.await_count == 1
-    assert "#71" in answer.await_args.args[0]
+    assert "№ 71" in answer.await_args.args[0]
     assert [args for _, args in conn.calls] == [(CHAT_ID,), (CHAT_ID, 10, 0)]
 
 
@@ -447,9 +447,9 @@ async def test_case_card_history_and_dm_text(db: aiosqlite.Connection) -> None:
     message = FakeMessage()
     await cmd_case(message, bot, repos, command(str(event_id)), access=Access.AUDITOR)  # type: ignore[arg-type]
     public = message.answers[-1]
-    assert f"Случай #{event_id}" in public
+    assert f"Запись № {event_id}" in public
     assert "купи" not in public  # текст нарушения в группу не повторяется
-    assert "мут" in public and "предупреждение" in public
+    assert "запрет писать" in public and "предупреждение" in public
     assert tx.CASE_READ_ONLY in public and tx.CASE_TEXT_IN_DM in public
     assert bot.sent and bot.sent[0][0] == CALLER
     assert "&lt;b&gt;купи&lt;/b&gt;" in bot.sent[0][1]

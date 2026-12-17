@@ -1,8 +1,8 @@
 """Конфигурация VK-процесса.
 
-VK выключен по умолчанию (``SHIELD_VK_ENABLED=false``): импорт модуля не читает
-окружение и не требует секретов. При включении обязательны положительный
-``SHIELD_VK_GROUP_ID`` и ``SHIELD_VK_TOKEN``.
+Локальный запуск читает ``config.py`` с fallback на окружение и включает VK
+при наличии токена, если VK явно не отключён. При включении обязательны
+положительный ``SHIELD_VK_GROUP_ID`` и ``SHIELD_VK_TOKEN``.
 
 Отдельного пути к БД у VK нет: используется общий ``DATABASE_PATH`` (как у TG и
 панели), по умолчанию ``data/bot.db``. Секреты не попадают в ``repr``/``str`` и
@@ -15,15 +15,22 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 
 from app.db.database import DEFAULT_DB_PATH, PROJECT_ROOT
-from app.utils.settings import ConfigError
+from app.utils.settings import DEFAULT_SITE_URL, ConfigError, load_local_config, local_value
 
 ENV_ENABLED = "SHIELD_VK_ENABLED"
 ENV_GROUP_ID = "SHIELD_VK_GROUP_ID"
 ENV_TOKEN = "SHIELD_VK_TOKEN"
 ENV_FEED_WEBHOOK_SECRET = "SHIELD_VK_FEED_WEBHOOK_SECRET"
 ENV_DATABASE_PATH = "DATABASE_PATH"
+VK_POLICY_KEYS = (
+    "SHIELD_VK_CONVERSATION_PEERS", "SHIELD_VK_DIRECT_MESSAGES", "SHIELD_VK_COMMANDS",
+    "SHIELD_VK_SELF_SERVICE",
+    "SHIELD_VK_SHORTNAME", "SHIELD_VK_BRANDING_OWNER_ID", "SHIELD_VK_CSV_UPLOAD_HOST",
+    "SHIELD_VK_MEDIA_CDN_HOSTS", "SHIELD_VK_MODERATION_GRANTS",
+)
 
 DEFAULT_DATABASE_PATH = DEFAULT_DB_PATH
 REDACTED = "<redacted>"
@@ -89,6 +96,7 @@ class VKConfig:
     token: str = field(default="", repr=False)
     feed_webhook_secret: str = field(default="", repr=False)
     database_path: Path = DEFAULT_DATABASE_PATH
+    site_url: str = DEFAULT_SITE_URL
 
     def __post_init__(self) -> None:
         _validate_group_id(self.group_id)
@@ -126,9 +134,21 @@ class VKConfig:
             token=(source.get(ENV_TOKEN) or "").strip(),
             feed_webhook_secret=(source.get(ENV_FEED_WEBHOOK_SECRET) or "").strip(),
             database_path=_parse_database_path(source.get(ENV_DATABASE_PATH)),
+            site_url=(source.get("SITE_URL") or "").strip() or DEFAULT_SITE_URL,
         )
 
 
 def load_vk_config(env: Mapping[str, str] | None = None) -> VKConfig:
-    """Собрать :class:`VKConfig` из окружения (VK выключен по умолчанию)."""
+    """Явный env используется как есть; обычный запуск читает и config.py."""
+    if env is None:
+        env = local_vk_values(load_local_config(), os.environ)
     return VKConfig.from_env(env)
+
+
+def local_vk_values(module: ModuleType, env: Mapping[str, str]) -> dict[str, str]:
+    keys = (ENV_ENABLED, ENV_GROUP_ID, ENV_TOKEN, ENV_FEED_WEBHOOK_SECRET, ENV_DATABASE_PATH, "SITE_URL")
+    values = {key: value for key in (*keys, *VK_POLICY_KEYS)
+              if (value := local_value(module, env, key))}
+    if ENV_ENABLED not in values and ENV_TOKEN in values:
+        values[ENV_ENABLED] = "true"
+    return values

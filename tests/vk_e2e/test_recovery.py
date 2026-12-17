@@ -19,7 +19,6 @@ from app.db.vk_storage.scoped import ScopedStore
 from app.vk import runner
 from app.vk.config import VKConfig
 from app.vk.domain.delivery import ReplyQueue
-from app.vk.domain.effects import EffectCapabilities
 from app.vk.domain.feed import FeedCapture
 from app.vk.transport.capabilities import REQUIRED_EVENTS
 from app.vk.transport.client import API_VERSION, VkClient
@@ -126,11 +125,16 @@ class FakeVkHttp:
                 {"member_id": ACTOR, "is_admin": True},
                 {"member_id": TARGET, "is_admin": False, "is_owner": False, "can_kick": True},
             ]}
+        elif method == "users.get":
+            assert data["from_group_id"] == str(group)
+            value = []
         elif method in {KICK, "messages.send"}:
             self.mutations.append((group, method, dict(data)))
             if method == KICK and self.on_kick is not None:
                 await self.on_kick()
-            value = 1
+            value = ([{"peer_id": int(data["peer_ids"]), "message_id": 0,
+                       "conversation_message_id": 99}]
+                     if method == "messages.send" and "peer_ids" in data else 1)
         else:
             pytest.fail(f"unexpected fake VK method: {method}")
         async with self._reply({"response": value}) as reply:
@@ -218,12 +222,13 @@ def runtime_clock(monkeypatch):
 @asynccontextmanager
 async def running_vk(path, chat, *, expect_crash=False):
     stop = asyncio.Event()
+    policy = runner.RuntimePolicy.from_env({
+        "SHIELD_VK_CONVERSATION_PEERS": str(chat.native_peer_id),
+        "SHIELD_VK_COMMANDS": "true",
+        "SHIELD_VK_MODERATION_GRANTS": f"{chat.native_peer_id}:{ORG}:kick+join_stream",
+    })
     task = asyncio.create_task(runner.run_vk(
-        config(path, chat.bot_id),
-        runner.RuntimePolicy(peers=frozenset({chat.native_peer_id}), commands=True), stop,
-        approved_capabilities={chat: EffectCapabilities(
-            kick=True, full_message_stream=True, verified_join_stream=True,
-        )},
+        config(path, chat.bot_id), policy, stop,
     ))
     try:
         yield task
@@ -386,12 +391,18 @@ async def test_vk_runner_crash_recovers_only_unstarted_intent(
         await wait_for_rows(task, recovery_path, "SELECT group_id, peer_id, status, attempts "
                             "FROM vk_operations WHERE method='messages.send'",
                             [(GROUP, PEER, "succeeded", 1)])
+        await wait_for_rows(task, recovery_path,
+                            "SELECT message_id, user_id FROM message_feed ORDER BY message_id",
+                            [(5, ACTOR), (99, -GROUP)])
     assert (GROUP, "11") in vk_http.checks  # Resume durable ts, not discovery's initial ts=10.
     assert vk_http.kicks == [exact_kick()]
     (send_group, body), = [(group, body) for group, method, body in vk_http.mutations
                            if method == "messages.send"]
-    assert send_group == GROUP and body["peer_id"] == str(PEER)
-    assert body["message"] == "Исключение поставлено в очередь. Локальный бан ещё не подтверждён."
+    assert send_group == GROUP and body["peer_ids"] == str(PEER)
+    if before:
+        assert "заблокирован" in body["message"] and "Блокировка локальная" in body["message"]
+    else:
+        assert "не подтвердил результат" in body["message"]
     assert await rows(recovery_path, "SELECT random_id FROM vk_operations WHERE method=?",
                       ("messages.send",)) == [(int(body["random_id"]),)]
     assert await rows(recovery_path, AUDIT) == [
@@ -403,8 +414,9 @@ async def test_vk_runner_crash_recovers_only_unstarted_intent(
     assert await rows(recovery_path, "SELECT group_id, peer_id, status FROM vk_inbox") == [
         (GROUP, PEER, "done"),
     ]
-    assert await rows(recovery_path, "SELECT org_id, chat_id, message_id FROM message_feed") == [
-        (ORG, chat.chat_id, 5),
+    assert await rows(recovery_path, "SELECT org_id, chat_id, message_id FROM message_feed "
+                      "ORDER BY message_id") == [
+        (ORG, chat.chat_id, 5), (ORG, chat.chat_id, 99),
     ]
     if before:
         assert await rows(path, KICK_STATE) == [(GROUP, PEER, "claimed", 0),

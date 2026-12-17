@@ -66,7 +66,7 @@ async def test_un_grants_immunity_to_current_member_and_ends_only_local_mute(
             assert len(await conn.execute_fetchall("SELECT id FROM events")) == int(ok)
             if ok:
                 row, = await conn.execute_fetchall("SELECT params_json FROM vk_operations")
-                assert "Иммунитет" in json.loads(row[0])["message"]
+                assert "под защитой от автомодерации" in json.loads(row[0])["message"]
         finally:
             await conn.close()
 

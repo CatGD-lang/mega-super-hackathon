@@ -11,8 +11,6 @@
 
 from __future__ import annotations
 
-import html
-
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandObject
@@ -45,16 +43,12 @@ async def _allowed(message: Message, bot: Bot, name: str, access: Access | None)
     return await ensure_allowed(message, bot, get_spec(name), access)
 
 
-def _error_text(exc: TelegramAPIError) -> str:
-    return html.escape(getattr(exc, "message", None) or str(exc))
-
-
 async def _bot_can_pin(message: Message, bot: Bot) -> bool:
     """Проверить право бота закреплять; при отказе сам отвечает в чат."""
     try:
         member = await bot.get_chat_member(message.chat.id, bot.id)
-    except TelegramAPIError as exc:
-        await message.answer(ru.PIN_FAILED.format(error=_error_text(exc)))
+    except TelegramAPIError:
+        await message.answer(ru.PIN_FAILED)
         return False
 
     raw_status = getattr(member, "status", "unknown")
@@ -91,8 +85,8 @@ async def _pin(
             reply.message_id,
             disable_notification=not notify,
         )
-    except TelegramAPIError as exc:
-        await message.answer(ru.PIN_FAILED.format(error=_error_text(exc)))
+    except TelegramAPIError:
+        await message.answer(ru.PIN_FAILED)
         return
     await message.answer(ru.NPIN_DONE if notify else ru.PIN_DONE)
 
@@ -122,8 +116,8 @@ async def cmd_unpin(message: Message, bot: Bot, access: Access | None = None) ->
             await bot.unpin_chat_message(message.chat.id, message_id=reply.message_id)
         else:
             await bot.unpin_chat_message(message.chat.id)
-    except TelegramAPIError as exc:
-        await message.answer(ru.PIN_FAILED.format(error=_error_text(exc)))
+    except TelegramAPIError:
+        await message.answer(ru.PIN_FAILED)
         return
     await message.answer(ru.UNPIN_DONE if reply is not None else ru.UNPIN_LAST_DONE)
 
@@ -137,8 +131,8 @@ async def cmd_unpinall(message: Message, bot: Bot, access: Access | None = None)
         return
     try:
         await bot.unpin_all_chat_messages(message.chat.id)
-    except TelegramAPIError as exc:
-        await message.answer(ru.PIN_FAILED.format(error=_error_text(exc)))
+    except TelegramAPIError:
+        await message.answer(ru.PIN_FAILED)
         return
     await message.answer(ru.UNPINALL_DONE)
 

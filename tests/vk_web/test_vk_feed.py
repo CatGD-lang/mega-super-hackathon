@@ -12,10 +12,17 @@ import pytest
 from fastapi import FastAPI
 
 from app.db.database import connect, init_db
+from app.db.vk_storage.ingress import SQLiteInbox
+from app.db.vk_storage.scoped import ScopedStore
 from app.services import portal
 from app.services.feed_delivery import TOKEN_ENV, TOKEN_HEADER, WEBHOOK_PATH
 from app.services.feed_policy import RETENTION_SECONDS
 from app.vk.domain.feed_actions import ActionResult, FeedActionConsumer
+from app.vk.domain.feed_effects import FeedEffects
+from app.vk.domain.feed_grants import FeedGrantObserver
+from app.vk.domain.feed_names import FeedNames
+from app.vk.domain.membership import Directory
+from app.vk.transport.errors import VkTransientError
 from web import message_feed
 from web.feed_actions import RATE_MAX_ACTIONS, feed_actions_router
 from web.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
@@ -30,7 +37,8 @@ HEADERS = {"origin": ORIGIN, CSRF_HEADER: "pair"}
 
 
 @pytest.fixture
-async def store(tmp_path):
+async def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(message_feed, "load_local_config", lambda: None)
     path = tmp_path / "feed.sqlite3"
     db = await connect(path)
     try:
@@ -145,6 +153,10 @@ async def test_vk_feed_list_cursor_bucket_and_scoped_media(store):
         })).raise_for_status().json()
         original, = next_page["items"]
         assert original["text"] == "vk original" and original["message_url"] is None
+        assert original["feed_url"] == (
+            f"/messages.html?org_id={org}&chat_id={CHAT}&message_id=5&created_at={now}"
+        )
+        assert "feed_url" not in first
         assert original["full_name"] == "VK name" and original["user_id"] == str(AUTHOR)
         assert next_page["next_before"] is None
         media = await client.get(original["media_url"], headers={"range": "bytes=1-3"})
@@ -163,6 +175,96 @@ async def test_vk_feed_list_cursor_bucket_and_scoped_media(store):
         assert (await client.get(MESSAGES)).status_code == 404
     async with browser(app, foreign) as client:
         assert (await client.get(f"{MESSAGES}/5/media")).status_code == 404
+
+
+async def test_own_vk_messages_are_hidden_before_pagination_and_can_be_shown(store, monkeypatch):
+    path, db, org, _, owner, _, _, now = store
+    await db.execute(
+        "INSERT INTO message_feed(platform,chat_id,message_id,org_id,created_at,user_id,"
+        "text,media,media_type) VALUES ('vk',?,99,?,?,?,'Bot reply',X'00','image/png')",
+        (CHAT, org, now, -BOT),
+    )
+    await db.commit()
+    async with browser(app_for(path), owner) as client:
+        page = (await client.get(MESSAGES, params={"limit": 1})).raise_for_status().json()
+        assert page["items"][0]["message_id"] != 99 and page["next_before"] != 99
+        exact = {"original_id": 99, "original_at": now, "original_org": org}
+        assert (await client.get(MESSAGES, params=exact)).status_code == 404
+        assert (await client.get(f"{MESSAGES}/99/media")).status_code == 404
+
+        monkeypatch.setattr(message_feed, "_SHOW_VK_BOT_MESSAGES", True)
+        entry, = (await client.get(MESSAGES, params=exact)).raise_for_status().json()["items"]
+        assert entry["text"] == "Bot reply" and entry["is_own_bot"] is True
+        assert entry["full_name"] == "Бот VK"
+
+
+async def test_vk_names_backfill_is_bounded_to_retained_feed_scope(store):
+    path, db, org, elsewhere, owner, _, _, now = store
+    await db.execute(
+        "UPDATE message_feed SET reply_to_user_id=16, reply_to_message_id=4 "
+        "WHERE platform='vk' AND chat_id=? AND message_id=5", (CHAT,),
+    )
+    await db.executemany(
+        "UPDATE message_feed SET user_id=? WHERE platform='vk' AND chat_id=? AND message_id=?",
+        [(71, CHAT, 1), (72, CHAT, 2), (73, OTHER, 5), (74, DM, 5), (75, FOREIGN, 5)],
+    )
+    await db.commit()
+    clock = [now]
+    calls = []
+
+    class Client:
+        async def call(self, method, params):
+            calls.append((method, params))
+            if len(calls) == 1:
+                raise VkTransientError("temporary failure")
+            return [
+                {"id": AUTHOR, "first_name": "  Автор ", "last_name": "VK"},
+                {"id": 16, "first_name": " Собеседник", "last_name": ""},
+            ]
+
+    names = FeedNames(path, bot_id=BOT, peers=frozenset({PEER}), client=Client(),
+                      clock=lambda: clock[0])
+    await names.refresh()
+    assert not await db.execute_fetchall("SELECT * FROM vk_feed_names")
+    await names.refresh()
+    await names.refresh()
+    assert calls == [("users.get", {"user_ids": [AUTHOR, 16], "from_group_id": BOT})] * 2
+    rows = await db.execute_fetchall(
+        "SELECT bot_id, org_id, user_id, full_name FROM vk_feed_names ORDER BY user_id",
+    )
+    assert list(map(tuple, rows)) == [(BOT, org, AUTHOR, "Автор VK"), (BOT, org, 16, "Собеседник")]
+    await db.execute(
+        "INSERT INTO vk_feed_names VALUES (?, ?, ?, 'wrong scope', ?)",
+        (BOT, elsewhere, AUTHOR, now),
+    )
+    await db.commit()
+    async with browser(app_for(path), owner) as client:
+        data = (await client.get(MESSAGES, params={
+            "original_id": 5, "original_at": now, "original_org": org,
+        })).raise_for_status().json()
+        assert data["items"][0]["full_name"] == "Автор VK"
+        assert data["items"][0]["reply_to_full_name"] == "Собеседник"
+        tg = (await client.get(f"{BASE}/-100/messages")).raise_for_status().json()["items"][0]
+        assert tg["full_name"] == "TG name" and "feed_url" not in tg
+
+    clock[0] += RETENTION_SECONDS
+    await names.prune()
+    assert not await db.execute_fetchall("SELECT * FROM vk_feed_names")
+
+
+async def test_vk_name_refresh_rechecks_chat_scope_after_api_call(store):
+    path, db, _, elsewhere, _, _, _, now = store
+
+    class Client:
+        async def call(self, method, params):
+            assert method == "users.get" and params["user_ids"] == [AUTHOR]
+            await db.execute("UPDATE chats SET org_id=? WHERE chat_id=?", (elsewhere, CHAT))
+            await db.commit()
+            return [{"id": AUTHOR, "first_name": "Author", "last_name": "VK"}]
+
+    names = FeedNames(path, bot_id=BOT, peers=frozenset({PEER}), client=Client(), clock=lambda: now)
+    await names.refresh()
+    assert not await db.execute_fetchall("SELECT * FROM vk_feed_names")
 
 
 async def test_quarantine_exact_original_in_existing_feed_route(store):
@@ -409,6 +511,110 @@ async def test_vk_queue_default_closed_and_exact_authorized_worker(store, monkey
         assert (await client.get(url)).status_code == 404
     async with browser(app, foreign) as client:
         assert (await client.get(url)).status_code == 404
+
+
+async def test_vk_discovered_actions_execute_and_revoke_without_configured_peers(store):
+    path, db, org, _, owner, _, _, now = store
+    clock = SimpleNamespace(now=now)
+    inbox = SQLiteInbox(path, clock=lambda: clock.now)
+    lease = await inbox.acquire(BOT, ttl_seconds=100)
+    scoped = await ScopedStore.open(path, bot_id=BOT)
+
+    class VK:
+        admin = True
+        can_pin = True
+        can_kick = True
+        mutations = []
+
+        async def call(self, method, params):
+            if method == "messages.getConversationMembers":
+                if params["peer_id"] != PEER:
+                    return {"count": 0, "items": []}
+                return {"count": 2, "items": [
+                    {"member_id": -BOT, "is_admin": self.admin},
+                    {"member_id": AUTHOR, "is_admin": False, "is_owner": False,
+                     "can_kick": self.can_kick},
+                ]}
+            if method == "messages.getConversationsById":
+                assert params == {"peer_ids": [PEER], "group_id": BOT}
+                return {"count": 1, "items": [{
+                    "peer": {"type": "chat", "id": PEER},
+                    "chat_settings": {"state": "in", "acl": {
+                        "can_moderate": True, "can_change_pin": self.can_pin,
+                    }},
+                }]}
+            if method == "messages.getByConversationMessageId":
+                return {"count": 1, "items": [{
+                    "peer_id": PEER, "conversation_message_id": 5, "from_id": AUTHOR,
+                }]}
+            assert self.admin
+            self.mutations.append(method)
+            if method == "messages.delete":
+                return [{"conversation_message_id": 5, "response": 1}]
+            if method == "messages.removeChatUser" and self.can_kick:
+                assert params == {"chat_id": PEER - 2_000_000_000, "member_id": AUTHOR}
+                return 1
+            raise AssertionError(f"Unexpected mutation: {method}")
+
+    vk = VK()
+    directory = Directory(vk, scoped, clock=lambda: clock.now)
+    observer = FeedGrantObserver(path, directory, lease, clock=lambda: clock.now)
+    effects = FeedEffects(vk, directory, bot_id=BOT, live_grants=observer)
+    worker = FeedActionConsumer(path, bot_id=BOT, peers=None, prepare=effects.prepare,
+                                enabled=lambda: True, clock=lambda: clock.now)
+
+    def actions(items, chat_id):
+        return next(x for x in items if x["chat_id"] == str(chat_id))["capabilities"]["actions"]
+
+    try:
+        await observer.refresh()
+        await observer.refresh()
+        async with browser(app_for(path), owner) as client:
+            items = (await client.get(BASE)).raise_for_status().json()["items"]
+            assert actions(items, CHAT) == ["delete", "kick", "pin", "unban", "unmute"]
+            assert actions(items, OTHER) == []
+            for unavailable in ("unpin", "mute", "ban"):
+                assert (await client.post(ACTION, json={"action": unavailable}, headers=HEADERS)).status_code == 403
+
+            async def submit(action):
+                reply = await client.post(ACTION, json={"action": action}, headers=HEADERS)
+                assert reply.status_code == 202 and await worker.run_once()
+                action_id = reply.json()["id"]
+                return (await client.get(f"/api/message-feed/actions/{action_id}")).raise_for_status().json()
+
+            assert (await submit("delete"))["effect"] == "deleted"
+            assert (await submit("kick"))["effect"] == "native"
+            vk.can_kick = vk.can_pin = False
+            for action in ("kick", "pin"):
+                assert (await submit(action))["error_code"] == "no_rights"
+            reply = await client.post(ACTION, json={"action": "delete"}, headers=HEADERS)
+            assert reply.status_code == 202
+            vk.admin = False
+            assert await worker.run_once()  # immediate provider recheck, even during the TTL
+            url = f"/api/message-feed/actions/{reply.json()['id']}"
+            assert (await client.get(url)).json()["error_code"] == "no_rights"
+            assert vk.mutations == ["messages.delete", "messages.removeChatUser"]
+            clock.now += 31
+            await observer.refresh()
+            await observer.refresh()
+            items = (await client.get(BASE)).raise_for_status().json()["items"]
+            assert actions(items, CHAT) == []
+            vk.admin = True
+            clock.now += 31
+            await observer.refresh()
+            await observer.refresh()
+            items = (await client.get(BASE)).raise_for_status().json()["items"]
+            assert actions(items, CHAT) == ["delete", "kick", "unban", "unmute"]
+            await inbox.release(lease)
+            assert (await client.post(ACTION, json={"action": "delete"}, headers=HEADERS)).status_code == 403
+            successor = await inbox.acquire(BOT, ttl_seconds=100)
+            await FeedGrantObserver(path, directory, successor, clock=lambda: clock.now).refresh()
+            chat = await scoped.resolve_feed_chat(PEER)
+            assert not await observer.allows(chat, org, "delete")
+            assert (await client.post(ACTION, json={"action": "delete"}, headers=HEADERS)).status_code == 202
+            await inbox.release(successor)
+    finally:
+        await scoped.close()
 
 
 async def test_vk_release_and_quota_are_scoped_by_org_and_actor_platform(store):

@@ -60,7 +60,7 @@ async def test_rating_requires_verified_join(tmp_path, monkeypatch, mode):
 
         def reopen():
             return ChatRating(path, bot_id=7, directory=directory, clock=workers.clock,
-                              join_stream=lambda ref: ref == chat and mode != "no-grant")
+                              join_stream=lambda ref, _org: ref == chat and mode != "no-grant")
 
         workers.rating = reopen()
         workers.handler = Router(

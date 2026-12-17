@@ -5,15 +5,18 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Callable
+from html import escape
 from pathlib import Path
 
 from app.commands import Access
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.moderation import _chat, _check_message
 from app.db.vk_storage.scoped import ChatRef, UserRef
+from app.texts import ru
 from app.vk.domain.commands import MAX_USER, NOT_FOUND, ROLE_LABELS, NickTarget, TargetArgs
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.membership import Directory, is_human
+from app.vk.domain.presentation import actor_name, template
 
 
 class Roster(_SQLiteStore):
@@ -58,7 +61,8 @@ class Roster(_SQLiteStore):
             scope = (chat.chat_id, target.user_id)
             stamp = int(now)
             if is_staff:
-                text, action = _staff(conn, scope, name, args.operation, actor, stamp)
+                who = escape(actor_name(conn, chat, target.user_id))
+                text, action = _staff(conn, scope, name, args.operation, actor, stamp, who=who)
                 if action is not None:
                     conn.execute(
                         """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id,
@@ -80,22 +84,22 @@ class Roster(_SQLiteStore):
 
 def _staff(
     conn: sqlite3.Connection, scope: tuple[int, int], name: str, role: str | None,
-    actor: int, stamp: int,
+    actor: int, stamp: int, *, who: str,
 ) -> tuple[str, str | None]:
     if name == "staffdel":
         removed = conn.execute(
             "DELETE FROM staff WHERE platform = 'vk' AND chat_id = ? AND user_id = ?", scope,
         ).rowcount
         if not removed:
-            return "У участника нет роли в штате.", None
-        return f"Роль VK ID {scope[1]} в штате снята. Права VK не изменены.", "remove"
+            return template(ru.STAFF_NOT_FOUND.format(who=who)), None
+        return template(ru.STAFF_REMOVED.format(who=who)) + " Права VK не изменены.", "remove"
 
     assert role in ROLE_LABELS
     before = conn.execute(
         "SELECT role FROM staff WHERE platform = 'vk' AND chat_id = ? AND user_id = ?", scope,
     ).fetchone()
     if before is not None and before[0] == role:
-        return "У участника уже есть эта роль.", None
+        return template(ru.STAFF_SAME.format(who=who, role=ROLE_LABELS[role])), None
     conn.execute(
         """INSERT INTO staff(platform, chat_id, user_id, role, added_by, created_at)
            VALUES ('vk', ?, ?, ?, ?, ?)
@@ -103,7 +107,8 @@ def _staff(
            SET role = excluded.role, added_by = excluded.added_by""",
         (*scope, role, actor, stamp),
     )
-    return f"VK ID {scope[1]}: {ROLE_LABELS[role]}.", "added" if before is None else "changed"
+    text, action = (ru.STAFF_ADDED, "added") if before is None else (ru.STAFF_CHANGED, "changed")
+    return template(text.format(who=who, role=ROLE_LABELS[role])), action
 
 
 def _whitelist(
@@ -115,8 +120,10 @@ def _whitelist(
                VALUES ('vk', ?, ?, ?, ?) ON CONFLICT(platform, chat_id, user_id) DO NOTHING""",
             (*scope, actor, stamp),
         ).rowcount
-        return "Автор добавлен в белый список." if added else "Автор уже в белом списке."
+        text = ru.WL_ADDED if added else ru.WL_EXISTS
+        return template(text.format(user_id=scope[1]))
     removed = conn.execute(
         "DELETE FROM whitelist WHERE platform = 'vk' AND chat_id = ? AND user_id = ?", scope,
     ).rowcount
-    return "Автор удалён из белого списка." if removed else "Автора нет в белом списке."
+    text = ru.WL_REMOVED if removed else ru.WL_NOT_FOUND
+    return template(text.format(user_id=scope[1]))

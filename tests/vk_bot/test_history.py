@@ -76,9 +76,10 @@ async def test_lastlog_filters_before_limit_and_sorts_ties_by_exact_id(tmp_path,
         claim, parsed, history = await _invoke(path, workers, chat, "/lastlog" + raw)
         assert await history.apply(claim, chat, parsed, expected_org=2, access=Access.ADMIN) == ()
         [answer] = await _texts(path)
-        assert answer.startswith("Журнал беседы:\n")
-        assert [int(line.split()[0][1:]) for line in answer.splitlines()[1:]] == ids[-count:][::-1]
-        assert all(f"#{event_id} ·" not in answer for event_id in (unbound, old_org, foreign))
+        assert answer.startswith("Последние записи модерации\n")
+        numbers = [int(line.split()[1]) for line in answer.splitlines() if line.startswith("№ ")]
+        assert numbers == ids[-count:][::-1]
+        assert all(event_id not in numbers for event_id in (unbound, old_org, foreign))
         assert "PRIVATE" not in answer
 
 
@@ -113,13 +114,16 @@ async def test_status_uses_exact_user_org_and_active_deadlines(
                      (chat.chat_id, user_id))
         await _invoke(path, workers, chat, command, access=access)
         [answer] = await _texts(path)
-        assert "Активные предупреждения: 1 из " in answer
+        assert "Действующие предупреждения: 1" in answer
         assert "PRIVATE_REASON" not in answer
-        assert f"［id20|Alias] · VK ID: {user_id}" in answer
-        assert "Вступление: нет данных" in answer
-        assert "Впервые замечен: 01.01.1970 00:01 UTC" in answer
-        assert "Активные локальные меры: 1" in answer
-        assert "локальный бан" not in answer
+        if command == "/me":
+            assert "Вы в этом чате" in answer
+        else:
+            assert "［id20|Alias]" in answer
+        if command.startswith("/status"):
+            assert f"VK ID: {user_id}" in answer
+        assert "01.01.1970" in answer and answer.count("запрет писать") == 1
+        assert "блокировка" not in answer
 
 
 @pytest.mark.parametrize("mode", ["org", "peer", "expired", "reply_ttl", "staff", "nickname"])
@@ -149,7 +153,7 @@ async def test_history_denies_stale_scope_and_never_uses_an_unverified_nickname(
         assert await history.apply(claim, chat, parsed, expected_org=2, access=access) == ()
         answers = await _texts(path)
         if mode == "staff":
-            assert answers == ["У вас нет прав на это действие в чате."]
+            assert len(answers) == 1 and "нет прав" in answers[0]
         elif mode == "nickname":
             assert answers == ["Не удалось определить участника в этой беседе."]
         else:
@@ -164,13 +168,18 @@ async def test_status_pages_use_the_vk_utf16_budget(tmp_path):
                            SELECT i + 1 FROM n WHERE i < 501)
                            INSERT INTO warnings(platform, chat_id, org_id, user_id, created_at)
                            SELECT 'vk', ?, 2, 15, 80 FROM n""", (chat.chat_id,))
+        await _write(path, """WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL
+                           SELECT i + 1 FROM n WHERE i < 250)
+                           INSERT INTO punishments(platform, chat_id, org_id, user_id, created_at,
+                                                   kind, source, effect)
+                           SELECT 'vk', ?, 2, 15, 80, 'mute', 'manual', 'emulated' FROM n""",
+                     (chat.chat_id,))
         await _invoke(path, workers, chat, "/me", access=Access.ALL)
         pages = await _texts(path)
         assert len(pages) > 1
         assert all(len(page.encode("utf-16-le")) <= 8192 for page in pages)
-        assert "Активные предупреждения: 501 из" in pages[0]
-        assert sum(page.count("•") for page in pages) == 500
-        assert "В списке показано 500 последних предупреждений." in pages[-1]
+        assert all("Действующие предупреждения: 501/" in page for page in pages)
+        assert sum(page.count("запрет писать") for page in pages) == 250
 
 
 @pytest.mark.parametrize("org", [None, 2])
@@ -202,8 +211,8 @@ async def test_lastlog_dm_does_not_read_conversation_history(tmp_path, actor):
             assert answers == []
         else:
             [answer] = answers
-            assert f"#{event_id} ·" in answer
-            assert len(answer.splitlines()) == 2
+            assert f"№ {event_id} ·" in answer
+            assert answer.count("№ ") == 1
 
 
 @pytest.mark.parametrize("rebound", [False, True])
@@ -244,4 +253,5 @@ async def test_history_route_and_sender_enforce_org_on_migrated_database(tmp_pat
         else:
             assert op.status is OperationStatus.SUCCEEDED
             [(method, payload)] = workers.client.calls
-            assert method == "messages.send" and "Активные предупреждения: 1" in payload["message"]
+            assert method == "messages.send"
+            assert "Действующие предупреждения: 1" in payload["message"]

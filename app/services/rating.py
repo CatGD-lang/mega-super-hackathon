@@ -13,6 +13,7 @@ from aiogram import Bot
 from aiogram.types import User
 
 from app.services.manual import Target
+from app.texts import rating as texts
 
 logger = logging.getLogger(__name__)
 BASE_POINTS = {"warn": 3, "kick": 3, "mute": 10, "ban": 24}
@@ -117,11 +118,8 @@ class RatingService:
 
 
 def render(target: Target, rating: Rating) -> str:
-    return (
-        f"📊 <b>Рейтинг нарушений:</b> {target.mention}\n\n"
-        f"В этом чате: <b>{rating.local:g}/100</b>\n"
-        f"Общий: <b>{rating.overall:g}/100</b>\n\n"
-        "Чем выше балл, тем больше вес выданных наказаний."
+    return texts.CARD.format(
+        who=target.mention, local=rating.local, overall=rating.overall, platform="",
     )
 
 

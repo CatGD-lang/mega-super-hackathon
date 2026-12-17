@@ -1,12 +1,13 @@
 """Личные сообщения бота: организации и коды подключения к панели.
 
-В группе бот занимается модерацией, а в ЛС — порталом «Щит-Контур»:
-по ``/start`` показывает Telegram ID (идентичность на сайте) и две кнопки.
+В группе бот занимается модерацией, а в ЛС — порталом Phylax Chat Manager:
+по ``/start`` показывает Telegram ID (идентичность на сайте) и кнопки.
 Кнопки — inline-callback с префиксом ``portal:``:
 
 * ``portal:create`` — создать организацию (до 10 на владельца);
 * ``portal:code`` — код подключения: сразу, если организация одна,
   или через выбор ``portal:code:<org_id>``.
+* ``portal:link-identity`` — код подтверждения Telegram для существующего кабинета SQLite.
 
 Код одноразовый, живёт 5 минут, генерируется только владельцу организации.
 Погашается на сайте при регистрации или после входа.
@@ -31,7 +32,7 @@ from aiogram.types import (
 
 from app.db.contract.protocol import PortalStore
 from app.db.sqlite_store import SqlitePortalStore
-from app.services import portal
+from app.services import portal, portal_identity
 from app.texts import ru
 from app.utils.settings import Settings
 
@@ -45,6 +46,7 @@ def build_router() -> Router:
     router.callback_query.register(on_create, F.data == f"{CALLBACK_PREFIX}:create")
     router.callback_query.register(on_code, F.data == f"{CALLBACK_PREFIX}:code")
     router.callback_query.register(on_code_org, F.data.startswith(f"{CALLBACK_PREFIX}:code:"))
+    router.callback_query.register(on_link_identity, F.data == portal_identity.CALLBACK)
     return router
 
 
@@ -89,8 +91,32 @@ def start_keyboard() -> InlineKeyboardMarkup:
                     callback_data=f"{CALLBACK_PREFIX}:code",
                 )
             ],
+            [InlineKeyboardButton(text=portal_identity.BUTTON_TEXT,
+                                  callback_data=portal_identity.CALLBACK)],
         ]
     )
+
+
+async def on_link_identity(
+    callback: CallbackQuery, app_settings: Settings, db: Any = None,
+) -> None:
+    message = _private_message(callback)
+    if message is None:
+        await callback.answer()
+        return
+    if db is None:
+        await callback.answer("Привязка доступна только в кабинете SQLite.", show_alert=True)
+        return
+    code = await portal_identity.issue_telegram(app_settings.database_path, callback.from_user.id)
+    if code is None:
+        await callback.answer("Подождите несколько секунд и попробуйте снова.", show_alert=True)
+        return
+    await callback.answer()
+    try:
+        await message.answer(portal_identity.dm_text(code, callback.from_user.id))
+    except TelegramAPIError:
+        # There is no known-safe retry for a private message with an ambiguous outcome.
+        pass
 
 
 async def on_create(
@@ -110,14 +136,17 @@ async def on_create(
             )
         else:
             await callback.answer(
-                ru.PORTAL_CALLBACK_FAILED.format(reason=str(exc)), show_alert=True
+                ru.PORTAL_CALLBACK_FAILED.format(
+                    reason=ru.PORTAL_ERRORS.get(exc.code, ru.PORTAL_TRY_AGAIN)
+                ),
+                show_alert=True,
             )
         return
     await callback.answer()
     try:
         await message.answer(
             ru.PORTAL_ORG_CREATED.format(
-                name=escape(org["name"]), org_id=org["id"], site_url=app_settings.site_url
+                name=escape(org["name"]), org_id=org["id"], site_url=escape(app_settings.site_url)
             )
         )
     except TelegramAPIError:
@@ -188,7 +217,12 @@ async def _send_code(
         code = await portal_store.create_connect_code(org_id, callback.from_user.id)
         org = await portal_store.get_org(org_id)
     except portal.PortalError as exc:
-        await callback.answer(ru.PORTAL_CALLBACK_FAILED.format(reason=str(exc)), show_alert=True)
+        await callback.answer(
+            ru.PORTAL_CALLBACK_FAILED.format(
+                reason=ru.PORTAL_ERRORS.get(exc.code, ru.PORTAL_TRY_AGAIN)
+            ),
+            show_alert=True,
+        )
         return
     await callback.answer()
     name = escape(org["name"]) if org else f"#{org_id}"
@@ -198,7 +232,7 @@ async def _send_code(
                 name=name,
                 code=code["code"],
                 minutes=portal.CONNECT_CODE_TTL // 60,
-                site_url=app_settings.site_url,
+                site_url=escape(app_settings.site_url),
             )
         )
     except TelegramAPIError:

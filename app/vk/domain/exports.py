@@ -49,6 +49,7 @@ class ExportDelivery:
 class ExportDocument:
     body: bytes = field(repr=False)
     truncated: bool = False
+    rows: int = 0
 
 
 class Exports(_SQLiteStore):
@@ -116,7 +117,7 @@ class Exports(_SQLiteStore):
             body = build_csv(data)
             if len(body) > MAX_CSV_BYTES:
                 return None
-            return ExportDocument(body, len(rows) > args.row_limit)
+            return ExportDocument(body, len(rows) > args.row_limit, len(data))
 
         return await self._run(read, write=False)
 

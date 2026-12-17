@@ -36,7 +36,17 @@ async def test_C01_start_separates_public_greeting_and_private_portal(tmp_path, 
         await workers.handle(await ingest(workers, message(text="/start", capabilities=caps)))
         method, public = await send_one(workers, 991)
         assert method == "messages.send" and public["peer_id"] == PEER
-        assert public["message"] == "Щит-Контур — бот модерации."
+        assert public["message"].splitlines() == [
+            "Phylax Chat Manager — бот модерации",
+            "",
+            "Проверяю сообщения, ссылки и пересылки в группе.",
+            "",
+            "Добавьте меня в группу, назначьте администратором и выберите режим:",
+            "• /mode review — сообщать о подозрительных сообщениях",
+            "• /mode auto — удалять нарушения и наказывать по настройкам",
+            "",
+            "💬 Все доступные команды: /help",
+        ]
         assert "keyboard" not in public
 
         workers.clock.now += 3
@@ -48,10 +58,12 @@ async def test_C01_start_separates_public_greeting_and_private_portal(tmp_path, 
         }])
         assert method == "messages.send" and private["peer_ids"] == [15]
         assert private["message"].splitlines() == [
-            "Щит-Контур — панель модерации", "", "Ваш VK ID: 15", "Панель: http://127.0.0.1:8090/",
+            "Phylax Chat Manager — панель модерации", "", "Ваш VK ID: 15", "Панель: http://127.0.0.1:8090/",
         ]
-        buttons = json.loads(private["keyboard"])["buttons"][0]
-        assert [button["action"]["type"] for button in buttons] == ["callback", "callback"]
+        buttons = [button["action"] for row in json.loads(private["keyboard"])["buttons"]
+                   for button in row]
+        assert [button["type"] for button in buttons] == ["callback"] * 3
+        assert buttons[-1]["label"] == "Привязать к аккаунту сайта"
 
 
 @pytest.mark.parametrize("text", ["/unknown", "/mode@other off"])
@@ -107,8 +119,10 @@ async def test_gate_and_detection_follow_original_capture(tmp_path, monkeypatch,
             assert not await workers.inbox.owns_claim(claim)
 
         await receive(5, "/mode off")  # Known and denied, not analyzed.
-        _, response = await send_one(workers, 991)
-        assert "нет прав" in response["message"] and response["peer_id"] == PEER
+        _, response = await send_one(workers, [{
+            "peer_id": PEER, "message_id": 0, "conversation_message_id": 10,
+        }])
+        assert "нет прав" in response["message"] and response["peer_ids"] == [PEER]
         await receive(6, "/ping")  # Same actor/peer inside command throttle.
         await receive(7, "/unknown", PEER + 1)  # Outside the conversation allowlist.
         assert not analyzer.calls and await workers.operations.claim(7, ttl_seconds=1) is None
@@ -123,7 +137,7 @@ async def test_gate_and_detection_follow_original_capture(tmp_path, monkeypatch,
         assert context.urls == (url,) and context.forwarded == {"vk_author_ids": [16]}
         assert await rows(path, "SELECT org_id,user_id,action FROM events") == [(9, 15, "review")]
         assert await rows(path, "SELECT message_id FROM message_feed ORDER BY message_id") == [
-            (5,), (6,), (8,),
+            (5,), (6,), (8,), (10,),
         ]
         assert await rows(path, "SELECT 1 FROM warnings") == []
         assert await workers.operations.claim(7, ttl_seconds=1) is None

@@ -11,6 +11,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.methods import SendMessage, SetMyName
 from aiogram.types import Update
 
+from app.db.database import MIGRATIONS_DIR, init_db
 from app.handlers.commands import BRANDING_OWNER_ID, build_router
 from app.services.branding import DEFAULT_NAME, project_name
 from app.texts import ru
@@ -18,6 +19,22 @@ from web.app import SITE_DIR, create_app
 
 TOKEN = "123456789:" + "A" * 35
 NAME = 'Новый <Проект> & "Друзья" 🛡'
+
+
+async def test_branding_upgrade_replaces_legacy_name_but_preserves_custom_name(tmp_path: Path) -> None:
+    prior = tmp_path / "prior"
+    prior.mkdir()
+    for migration in MIGRATIONS_DIR.glob("*.sql"):
+        if migration.name[:3] < "033":
+            (prior / migration.name).write_bytes(migration.read_bytes())
+
+    for i, (saved, expected) in enumerate((("Щит-Контур", "Phylax Chat Manager"), (NAME, NAME))):
+        async with aiosqlite.connect(tmp_path / f"branding-{i}.db") as conn:
+            await init_db(conn, prior)
+            await conn.execute("INSERT INTO project_branding(id, name) VALUES (1, ?)", (saved,))
+            await conn.commit()
+            assert await init_db(conn) == ["033_phylax_branding"]
+            assert await project_name(conn) == expected
 
 
 def update(text: str, *, user_id: int = BRANDING_OWNER_ID, chat_type: str = "private") -> Update:

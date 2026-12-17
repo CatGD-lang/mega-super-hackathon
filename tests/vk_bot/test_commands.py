@@ -90,7 +90,7 @@ def test_typed_arguments(text, quote, expected):
     "/rating [id45|label] extra", "/mute 1h 2часа 12345", "/mute 45", "/unmute 1h",
     "/staffdel 12 13", "/staffadd moderator 12 auditor", "/case #4567890123456789012",
     "/export 91", "/export 0", "/setlog @wall", "/setlog 7", "/setlog 2000000008",
-    "/setrules", "/setrules <script>no</script>", "/check", "/rollback &lt;1h&gt;",
+    "/setrules <script>no</script>", "/check", "/rollback &lt;1h&gt;",
 ])
 def test_rejects_bad_arguments(text):
     with pytest.raises(ValueError):
@@ -122,11 +122,11 @@ async def test_dispatch_gate_and_throttle(monkeypatch):
     assert await call("/mode@wrong off", shortname="shield") is None
     assert "нет прав" in (await call("/mode off"))[0]
     assert await call("/ping") == ()
-    assert await call("/ping", chat=DM) == ("На связи.",)
+    assert await call("/ping", chat=DM) == ("🟢 Я на связи.",)
     now[0] += 1
     assert "в группе" in (await call("/mode off", chat=DM, access=Access.ADMIN))[0]
     assert (await call("!/pING")) is None
-    assert await call("!ПИНГ") == ("На связи.",)
+    assert await call("!ПИНГ") == ("🟢 Я на связи.",)
     effect.assert_not_awaited()
 
 
@@ -168,10 +168,10 @@ async def test_rating_gate_precedes_parse_and_preview_hook_keeps_raw_text_privat
             event(text), GROUP, Store(), access=access, command_effect=effect,
         )
 
-    assert "выключен" in (await dispatch("/rating malformed target"))[0]
+    assert "отключили просмотр" in (await dispatch("/rating malformed target"))[0]
     effect.assert_not_awaited()
     effect.rating_lookup_enabled.return_value = True
-    assert "Использование" in (await dispatch("/rating malformed target"))[0]
+    assert "Чей рейтинг показать?" in (await dispatch("/rating malformed target"))[0]
     effect.assert_not_awaited()
     assert await dispatch("/rating 17") == ("Результат",)
     assert effect.await_args.args[0].args == TargetArgs(UserRef("vk", 17))

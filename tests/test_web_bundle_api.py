@@ -58,7 +58,7 @@ VOLATILE_KEYS = frozenset({"database", "backend", "generated_at", "next_cursor",
 
 def app_with_bundle(bundle: Any) -> FastAPI:
     """Собрать приложение из роутера контракта (так его подключит ``web/app.py``)."""
-    app = FastAPI(title="Щит-Контур API", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="Phylax Chat Manager API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.bundle = bundle
     app.include_router(bundle_router())
     return app

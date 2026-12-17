@@ -5,7 +5,7 @@ import sqlite3
 
 import aiosqlite
 
-DEFAULT_NAME = "Щит-Контур"
+DEFAULT_NAME = "Phylax Chat Manager"
 MAX_NAME_LENGTH = 64  # Telegram Bot API setMyName limit.
 logger = logging.getLogger(__name__)
 

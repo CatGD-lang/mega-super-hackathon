@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -12,8 +13,9 @@ from pathlib import Path
 from typing import Protocol
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
-from app.db.vk_storage.operations import SQLiteOperations, operation_key
+from app.db.vk_storage.operations import Operation, OperationStatus, SQLiteOperations, operation_key
 from app.db.vk_storage.review import REVIEW_REPLY_TTL
+from app.db.vk_storage.scoped import ChatRef
 from app.vk.transport.client import VkParam
 from app.vk.transport.errors import VkAuthError, VkError
 from app.vk.transport.events import (
@@ -28,6 +30,8 @@ from app.vk.transport.events import (
 _MAX_MESSAGE_UNITS = 4096
 _MAX_PARTS = 16
 REPLY_TTL = REVIEW_REPLY_TTL
+SCOPED_REPLY_PREFIX = "vk-scoped-reply:"
+LINK_REPLY_PREFIX = "vk-link-reply:"
 _ACK_WINDOW = 60
 _ACK_BUDGET = 2
 
@@ -61,6 +65,8 @@ class LogProbe:
     key: str = field(repr=False)
     menu: MenuReply = field(repr=False)
     commit: Callable[[], Awaitable[bool]] = field(repr=False)
+    authorize_scope: Callable[[sqlite3.Connection, float], bool] = field(repr=False)
+    complete: Callable[[OperationStatus], Awaitable[None]] = field(repr=False)
 
 
 def reply_key(claim: InboxClaim, index: int) -> str:
@@ -74,7 +80,8 @@ def delivered_cmid(result: object, peer_id: int) -> int | None:
     message_id = row.get("message_id")
     if (
         type(row.get("peer_id")) is int and row["peer_id"] == peer_id and "error" not in row
-        and type(message_id) is int and message_id > 0 and type(cmid) is int and cmid > 0
+        and type(message_id) is int and 0 <= message_id < 2**63
+        and type(cmid) is int and 0 < cmid < 2**63
     ):
         return cmid
     return None
@@ -111,6 +118,43 @@ class ReplyQueue(_SQLiteStore):
             conn, now, claim, replies,
         ))
 
+    async def complete_link(self, claim: InboxClaim, replies: Sequence[str]) -> bool:
+        """Allow a plain setup response even if the conversation has not been connected."""
+        return await self._run(lambda conn, now: self.complete_in_transaction(
+            conn, now, claim, replies, link_reply=True,
+        ))
+
+    async def follow_up(
+        self, claim: InboxClaim, chat: ChatRef, org_id: int, replies: Sequence[str],
+    ) -> None:
+        """Queue only non-sensitive output after an already consumed command."""
+        if (chat.platform != "vk" or chat.bot_id != claim.group_id
+                or chat.peer_kind != "conversation" or chat.native_peer_id != claim.peer_id
+                or not isinstance(claim.event, IncomingMessage)):
+            return
+
+        def write(conn: sqlite3.Connection, now: float) -> None:
+            deadline = claim.received_at + REPLY_TTL
+            if now >= deadline or not _matches_scope(conn, claim.group_id, claim.peer_id,
+                                                     chat.chat_id, org_id):
+                return
+            parts = (part for reply in replies for part in split_text(reply))
+            for index, part in enumerate(parts):
+                if index >= _MAX_PARTS:
+                    break
+                key = f"{SCOPED_REPLY_PREFIX}{chat.chat_id}:{org_id}:{reply_key(claim, index)}"
+                body = dict(peer_id=claim.peer_id, message=part,
+                            dont_parse_links=1, disable_mentions=1)
+                if claim.event.cmid is not None:
+                    body["forward"] = json.dumps({"peer_id": claim.peer_id, "is_reply": 1,
+                                                  "conversation_message_ids": [claim.event.cmid]})
+                SQLiteOperations.put_in_transaction(
+                    conn, now, claim.group_id, key, peer_id=claim.peer_id, method="messages.send",
+                    params=body, deadline=deadline, max_attempts=1,
+                )
+
+        await self._run(write)
+
     async def observe_dm_permission(self, claim: InboxClaim) -> bool:
         """Consume a permission hint; denial invalidates unsent replies, not running sends."""
         event = claim.event
@@ -140,6 +184,7 @@ class ReplyQueue(_SQLiteStore):
     @staticmethod
     def complete_in_transaction(
         conn: sqlite3.Connection, now: float, claim: InboxClaim, replies: Sequence[str | MenuReply],
+        *, link_reply: bool = False,
     ) -> bool:
         event = claim.event
         if (
@@ -147,6 +192,9 @@ class ReplyQueue(_SQLiteStore):
             or event.native_peer_id != claim.peer_id or event.native_author_id <= 0
         ):
             raise ValueError("Invalid VK reply scope")
+        if link_reply and (not isinstance(event, IncomingMessage) or claim.peer_id <= CHAT_BASE
+                           or any(not isinstance(reply, str) for reply in replies)):
+            raise ValueError("Invalid VK link reply")
         parts: list[tuple[str, MenuReply | None]] = []
         for reply in replies[:_MAX_PARTS]:
             if isinstance(reply, MenuReply):
@@ -172,11 +220,31 @@ class ReplyQueue(_SQLiteStore):
             if menu is None and isinstance(event, IncomingMessage) and event.cmid is not None:
                 body["forward"] = json.dumps({"peer_id": claim.peer_id, "is_reply": 1,
                                               "conversation_message_ids": [event.cmid]})
+            key = (LINK_REPLY_PREFIX if link_reply else "") + reply_key(claim, index)
             SQLiteOperations.put_in_transaction(
-                conn, now, claim.group_id, reply_key(claim, index), peer_id=claim.peer_id,
+                conn, now, claim.group_id, key, peer_id=claim.peer_id,
                 method="messages.send", params=body, deadline=deadline, max_attempts=1,
             )
         return True
+
+
+def _matches_scope(conn, group_id: int, peer_id: int, chat_id: int, org_id: int) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM chats WHERE platform = 'vk' AND bot_id = ? AND native_peer_id = ? "
+        "AND chat_id = ? AND org_id = ? AND peer_kind = 'conversation' AND enabled = 1",
+        (group_id, peer_id, chat_id, org_id),
+    ).fetchone() is not None
+
+
+def follow_up_in_scope(conn: sqlite3.Connection, now: float, op: Operation) -> bool:
+    key = op.operation_key
+    if (op.method != "messages.send" or not key.startswith(SCOPED_REPLY_PREFIX)
+            or now >= op.deadline):
+        return False
+    scope = re.fullmatch(r"(-[0-9]{16}):([1-9][0-9]{0,18}):[a-f0-9]{64}",
+                         key[len(SCOPED_REPLY_PREFIX):])
+    return (scope is not None and (org_id := int(scope[2])) < 2**63
+            and _matches_scope(conn, op.group_id, op.peer_id, int(scope[1]), org_id))
 
 
 async def observe_outgoing(operations: SQLiteOperations, claim: InboxClaim) -> None:

@@ -14,11 +14,9 @@ from app.db.repositories import Repositories
 from app.filters.roles import ensure_allowed
 from app.services.manual import ManualError, TargetRef, message_args, resolve_target
 from app.services.rating import RatingService, render
+from app.texts import rating as texts
 
-USAGE = (
-    "💬 Укажите участника: <code>/rating @username</code> или <code>/rating ID</code>.\n"
-    "Можно отправить команду ответом на сообщение участника."
-)
+USAGE = texts.USAGE.format(platform="Telegram")
 GROUP_TYPES = {"group", "supergroup"}
 
 
@@ -36,12 +34,12 @@ async def cmd_rating(
     if message.chat.type not in GROUP_TYPES:
         return
     if db is None:
-        await message.answer("⚠️ Рейтинг недоступен.")
+        await message.answer("Не удалось открыть рейтинг. Попробуйте позже.")
         return
     service = RatingService(db)
     chat_id = message.chat.id
     if not (await service.settings(chat_id)).lookup:
-        await message.answer("В этом чате просмотр рейтинга по команде отключён.")
+        await message.answer(texts.DISABLED)
         return
     args, ref = message_args(message, command.args)
     if args:
@@ -74,7 +72,7 @@ async def cmd_rating_settings(
     if message.chat.type not in GROUP_TYPES:
         return
     if db is None:
-        await message.answer("⚠️ Рейтинг недоступен.")
+        await message.answer("Не удалось открыть настройки рейтинга. Попробуйте позже.")
         return
     service = RatingService(db)
     chat_id = message.chat.id
@@ -86,11 +84,10 @@ async def cmd_rating_settings(
         case ["join", "on" | "off" as state]:
             await service.configure(chat_id, "join", state == "on")
         case _:
-            await message.answer("💬 Формат: <code>/ratingsettings lookup|join on|off</code>")
+            await message.answer(texts.SETTINGS_USAGE)
             return
     settings = await service.settings(chat_id)
-    await message.answer(
-        "<b>Настройки рейтинга чата</b>\n\n"
-        f"▫️ Просмотр по команде (lookup): {'вкл' if settings.lookup else 'выкл'}\n"
-        f"▫️ Показ при первом вступлении (join): {'вкл' if settings.join else 'выкл'}"
-    )
+    await message.answer(texts.SETTINGS.format(
+        lookup="включён" if settings.lookup else "выключен",
+        join="включён" if settings.join else "выключен",
+    ))

@@ -1,3 +1,4 @@
+# Полный набор с классификатором требует Python 3.12+ (NumPy и SciPy).
 -r requirements.txt
 # Подпроекты: их тесты лежат в tests/ и без этих пакетов пропускались бы (importorskip)
 -r classifier_service/requirements.txt
@@ -12,3 +13,5 @@ ruff==0.17.6
 fakeredis==2.41.0
 # fastapi.testclient.TestClient и httpx.MockTransport в тестах сервисов
 httpx==0.29.0
+# Браузерные тесты; Chromium устанавливается отдельно.
+playwright==1.66.0

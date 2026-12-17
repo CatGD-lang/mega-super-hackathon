@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
-import os
 import random
 import re
 import secrets
@@ -26,21 +26,26 @@ from app.db.vk_storage.operations import Operation, OperationStatus, SQLiteOpera
 from app.db.vk_storage.review import ReviewRecords
 from app.db.vk_storage.scoped import ChatRef, PeerKind, ScopedStore
 from app.services.feed_delivery import FeedPublisher
-from app.utils.settings import DEFAULT_NOTICE_TTL, DEFAULT_SITE_URL, ConfigError
+from app.texts import queue as queue_text
+from app.utils.settings import DEFAULT_NOTICE_TTL, ConfigError
 from app.vk.config import VKConfig
 from app.vk.domain.avatars import POLL_SECONDS as AVATAR_INTERVAL
 from app.vk.domain.avatars import AvatarRefresh
 from app.vk.domain.branding import Branding
 from app.vk.domain.cases import CaseDelivery, PrivateCases
 from app.vk.domain.chat_rules import ChatRules
+from app.vk.domain.commands import LINK_CHAT, match_command
 from app.vk.domain.delivery import (
+    LINK_REPLY_PREFIX,
     REPLY_TTL,
+    SCOPED_REPLY_PREFIX,
     Client,
     LogProbe,
     MenuReply,
     ReplyQueue,
     ReviewNotice,
     delivered_cmid,
+    follow_up_in_scope,
     neutral_ack,
     observe_outgoing,
     observe_own_edit,
@@ -48,6 +53,7 @@ from app.vk.domain.delivery import (
 )
 from app.vk.domain.effects import (
     DM_RESULT_PREFIX,
+    MANUAL_RESULT_PREFIX,
     SANCTION_METHODS,
     EffectCapabilities,
     EffectStatus,
@@ -65,18 +71,23 @@ from app.vk.domain.exports import (
     upload_file_key,
     valid_upload_host,
 )
-from app.vk.domain.feed import FeedCapture
+from app.vk.domain.feed import FeedCapture, sent_message_ids
 from app.vk.domain.feed_actions import FeedActionConsumer
 from app.vk.domain.feed_effects import FeedEffects
+from app.vk.domain.feed_grants import REFRESH_INTERVAL as FEED_GRANT_INTERVAL
+from app.vk.domain.feed_grants import FeedGrantObserver
+from app.vk.domain.feed_names import POLL_SECONDS as FEED_NAME_INTERVAL
+from app.vk.domain.feed_names import FeedNames
 from app.vk.domain.history import HISTORY_REPLY_PREFIX, History
 from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.logs import LogRoutes
 from app.vk.domain.media import MediaWorker, valid_cdn_host
-from app.vk.domain.membership import Directory
+from app.vk.domain.membership import Directory, is_human
 from app.vk.domain.moderation import Moderator
 from app.vk.domain.pending_deletes import PendingDeletes, update_pending_delete
 from app.vk.domain.pin_state import PinState
 from app.vk.domain.portal import PortalReply, PortalStore
+from app.vk.domain.presentation import template
 from app.vk.domain.rating import JOIN_RATING_PREFIX, ChatRating
 from app.vk.domain.relief import Relief
 from app.vk.domain.reports import Reports
@@ -109,7 +120,15 @@ _HANDLER_TIMEOUT = 15
 _SHUTDOWN_GRACE = 8
 _IDLE_INTERVAL = 0.25
 _RECENT_DM_DENIALS = 4096
-_SCHEMA = frozenset({"027_vk_scope", "028_vk_ingress", "029_vk_report_scope"})
+_MODERATION_FLAGS = {
+    "delete": "delete_for_all", "kick": "kick", "pin": "pin", "unpin": "unpin",
+    "message_stream": "full_message_stream", "join_stream": "verified_join_stream",
+    "raid": "raid_kick",
+}
+_SCHEMA = frozenset({
+    "027_vk_scope", "028_vk_ingress", "029_vk_report_scope", "030_portal_identity_links",
+    "031_vk_feed_names", "032_vk_feed_grants",
+})
 
 
 def _update_operation_audit(conn: sqlite3.Connection, op: Operation) -> None:
@@ -126,6 +145,8 @@ class RuntimePolicy:
     branding_owner: int | None = None
     csv_upload_host: str | None = None
     media_cdn_hosts: frozenset[str] = frozenset()
+    moderation_grants: tuple[tuple[int, EffectCapabilities], ...] = ()
+    self_service: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> RuntimePolicy:
@@ -137,8 +158,8 @@ class RuntimePolicy:
         ):
             raise ConfigError("SHIELD_VK_CONVERSATION_PEERS: ожидаются VK peer ID бесед")
 
-        def flag(key: str) -> bool:
-            value = env.get(key, "false").strip().lower()
+        def flag(key: str, *, default: bool = False) -> bool:
+            value = env.get(key, str(default)).strip().lower()
             if value not in {"true", "false"}:
                 raise ConfigError(f"{key}: ожидается true/false")
             return value == "true"
@@ -156,9 +177,35 @@ class RuntimePolicy:
         hosts = [host.strip().lower() for host in raw_hosts.split(",")] if raw_hosts else []
         if len(hosts) > 32 or any(not valid_cdn_host(host) for host in hosts):
             raise ConfigError("SHIELD_VK_MEDIA_CDN_HOSTS: ожидаются точные имена VK CDN")
-        return cls(frozenset(map(int, parts)), flag("SHIELD_VK_DIRECT_MESSAGES"),
-                   flag("SHIELD_VK_COMMANDS"), shortname or None, int(owner) if owner else None,
-                   upload_host or None, frozenset(hosts))
+        peers = frozenset(map(int, parts))
+        self_service = flag("SHIELD_VK_SELF_SERVICE")
+        commands = flag("SHIELD_VK_COMMANDS", default=self_service)
+        grants = {}
+        key = "SHIELD_VK_MODERATION_GRANTS"
+        raw_grants = env.get(key, "").strip()
+        entries = raw_grants.split(",") if raw_grants else []
+        if len(entries) > len(peers) or entries and not commands:
+            raise ConfigError(f"{key}: нужны разрешённые беседы и SHIELD_VK_COMMANDS=true")
+        for entry in entries:
+            match = re.fullmatch(
+                r"([0-9]{1,16}):([1-9][0-9]{0,18}):([a-z_+]{1,100})", entry.strip(),
+            )
+            if match is None:
+                raise ConfigError(f"{key}: ожидается peer_id:org_id:действие+действие")
+            peer, org = int(match[1]), int(match[2])
+            flags = match[3].split("+")
+            if (peer not in peers or peer in grants or org >= 2**63
+                    or len(set(flags)) != len(flags) or set(flags) - _MODERATION_FLAGS.keys()):
+                raise ConfigError(f"{key}: неверная область или список действий")
+            if "raid" in flags and not {"kick", "message_stream", "join_stream"} <= set(flags):
+                raise ConfigError(f"{key}: raid требует kick+message_stream+join_stream")
+            grants[peer] = EffectCapabilities(
+                **{_MODERATION_FLAGS[action]: True for action in flags}, org_id=org,
+                pin_org_id=org if {"pin", "unpin"} & set(flags) else None,
+            )
+        return cls(peers, flag("SHIELD_VK_DIRECT_MESSAGES", default=self_service), commands,
+                   shortname or None, int(owner) if owner else None, upload_host or None,
+                   frozenset(hosts), tuple(grants.items()), self_service)
 
 
 class Poller(Protocol):
@@ -166,6 +213,20 @@ class Poller(Protocol):
 
 
 Handler = Callable[[InboxClaim, ChatRef], Awaitable[Response]]
+
+
+def _send_reply_cmid(params: Mapping, peer_id: int) -> int | None:
+    raw = params.get("forward")
+    try:
+        reply = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(reply, dict) or reply.get("peer_id") != peer_id or reply.get("is_reply") != 1:
+        return None
+    ids = reply.get("conversation_message_ids")
+    if isinstance(ids, list) and len(ids) == 1 and type(ids[0]) is int and 0 < ids[0] < 2**63:
+        return ids[0]
+    return None
 
 
 async def check_schema(path: Path) -> None:
@@ -176,10 +237,13 @@ async def check_schema(path: Path) -> None:
         async with conn.execute("SELECT version FROM schema_migrations") as cur:
             versions = {row[0] for row in await cur.fetchall()}
         if not _SCHEMA <= versions:
-            raise ConfigError("Не применены миграции SQLite VK 027–029")
+            raise ConfigError("Не применены миграции SQLite VK 027–032")
         async with conn.execute("SELECT org_id FROM reports LIMIT 0"):
             pass
-        for table in ("vk_poll_cursor", "vk_inbox", "vk_operations"):
+        async with conn.execute("SELECT last_live_poll_at FROM vk_poll_cursor LIMIT 0"):
+            pass
+        for table in ("vk_poll_cursor", "vk_inbox", "vk_operations", "portal_identity_codes",
+                      "vk_feed_names", "vk_feed_grants"):
             async with conn.execute(f"SELECT 1 FROM {table} LIMIT 0"):
                 pass
     except sqlite3.Error:
@@ -230,8 +294,11 @@ class Workers:
         self.pending_deletes = pending_deletes
         self.media = media
         self.avatars: AvatarRefresh | None = None
+        self.feed_names: FeedNames | None = None
+        self.feed_grants: FeedGrantObserver | None = None
         self.clock = clock
         self._menus: dict[str, tuple[float, MenuReply]] = {}
+        self._log_probes: dict[str, tuple[float, LogProbe]] = {}
         self._dm_denials: OrderedDict[int, float] = OrderedDict()
 
     @property
@@ -275,6 +342,22 @@ class Workers:
             return "dm"
         return None
 
+    async def _connect_new_chat(self, claim: InboxClaim) -> None:
+        event = claim.event
+        if (self.policy.commands and self.handler is not None
+                and type(event) is IncomingMessage and is_human(event.native_author_id)
+                and event.bot_id == self.group_id and event.native_peer_id == claim.peer_id
+                and self.clock() < claim.received_at + REPLY_TTL):
+            match = match_command(event.text, self.policy.shortname)
+            if match is not None and match.spec is LINK_CHAT:
+                chat = await self.store.allocate_chat(claim.peer_id, "conversation")
+                response = await self.handler(claim, chat)
+                if isinstance(response, tuple) and all(isinstance(part, str) for part in response):
+                    # The portal commits the successful reply itself with the binding.
+                    await self.replies.complete_link(claim, response)
+                    return
+        await self.inbox.finish(claim)
+
     async def handle(self, claim: InboxClaim) -> None:
         event = claim.event
         if claim.group_id != self.group_id or self.client.auth_code is not None:
@@ -282,7 +365,20 @@ class Workers:
         if not await self.inbox.owns_claim(claim):
             return
         kind = self._peer_kind(claim)
+        chat = None
+        if kind is None and self.policy.self_service and CHAT_BASE < claim.peer_id < 2**52:
+            chat = await self.store.resolve_feed_chat(
+                claim.peer_id, include_disabled=isinstance(event, ServiceAction),
+            )
+            if chat is None:
+                await self._connect_new_chat(claim)
+                return
+            kind = "conversation"
         if isinstance(event, (OutgoingMessage, IncomingEdit)):
+            if isinstance(event, OutgoingMessage) and kind == "conversation":
+                chat = chat or await self.store.resolve_chat(claim.peer_id)
+                if chat is not None:
+                    await self.feed.capture(chat, claim)
             own_dm = self.policy.direct_messages and 0 < claim.peer_id < CHAT_BASE
             if self.policy.commands and (kind == "conversation" or own_dm):
                 observe = (
@@ -310,7 +406,7 @@ class Workers:
         if isinstance(event, ServiceAction):
             if (kind == "conversation" and self.policy.commands and self.handler is not None
                     and claim.received_at + REPLY_TTL > self.clock()):
-                chat = await self.store.resolve_chat(claim.peer_id)
+                chat = chat or await self.store.resolve_chat(claim.peer_id)
                 if chat is not None:
                     await self.handler(claim, chat)
             await self.inbox.finish(claim)
@@ -320,11 +416,9 @@ class Workers:
                 await self.inbox.finish(claim)
                 return
             await neutral_ack(self.client, claim, clock=self.clock)
-            chat = await self.store.resolve_chat(claim.peer_id)
-        elif kind == "conversation" or self.policy.commands and self.handler is not None:
+            chat = chat or await self.store.resolve_chat(claim.peer_id)
+        elif chat is None and (kind == "conversation" or self.policy.commands and self.handler is not None):
             chat = await self.store.allocate_chat(claim.peer_id, kind)
-        else:
-            chat = None
         if chat is None:
             await self.inbox.finish(claim)
             return
@@ -348,12 +442,14 @@ class Workers:
             elif isinstance(response, LogProbe):
                 deadline = claim.received_at + REPLY_TTL
                 self._menus[response.key] = (deadline, response.menu)
+                self._log_probes[response.key] = (deadline, response)
                 committed = False
                 try:
                     committed = await response.commit()
                 finally:
                     if not committed:
                         self._menus.pop(response.key, None)
+                        self._log_probes.pop(response.key, None)
                 if not committed:
                     await self.inbox.finish(claim)
             elif event.native_author_id > 0:
@@ -376,7 +472,9 @@ class Workers:
     async def _queue_review_notice(self, claim: InboxClaim, notice: ReviewNotice) -> None:
         # A committed review is authoritative; this short-lived notification is best effort.
         deadline = claim.received_at + REPLY_TTL
-        if notice.peer_id not in self.policy.peers or deadline <= self.clock():
+        if deadline <= self.clock() or (notice.peer_id not in self.policy.peers and not (
+            self.policy.self_service and await self.store.resolve_feed_chat(notice.peer_id)
+        )):
             return
         source = str(notice.event_id)
         if notice.recovery:
@@ -458,38 +556,56 @@ class Workers:
             raise
         except VkError:
             allowed = False
-        text = await self.private_cases.consume(claim, response, private_allowed=allowed)
-        await self.inbox.finish(claim)  # no-op after consume's committed public response
+        delivery = await self.private_cases.consume(claim, response, private_allowed=allowed)
+        if delivery is None:
+            await self.inbox.finish(claim)
+            return
+        has_text, parts = delivery
+        note = ""
         try:
-            for part in text:
-                if claim.received_at + REPLY_TTL <= self.clock() or not self._dm_possible(peer):
+            for part in parts:
+                if not await self.private_cases.authorize(claim, response):
                     return
+                if not self._dm_possible(peer):
+                    break
                 result = await self._send_private_text(peer, part)
                 if type(result) is not int or result <= 0:
-                    logger.warning("VK: private case delivery not confirmed")
-                    return
+                    raise VkError("VK case send not confirmed")
+            else:
+                if parts:
+                    note = queue_text.CASE_TEXT_IN_DM
+            if has_text and not note:
+                note = queue_text.CASE_TEXT_NO_DM
         except VkAuthError:
             raise
         except VkError:
             logger.warning("VK: private case delivery not confirmed")
+            note = "Не удалось подтвердить доставку текста в личку."
+        public = response.public
+        if note and public:
+            public = (*public[:-1], public[-1] + "\n" + note)
+        await self.replies.follow_up(claim, response.source, response.org_id, public)
 
     async def _deliver_export(self, claim: InboxClaim, response: ExportDelivery) -> None:
         exports, upload = self.exports, self.upload_csv
         peer = claim.event.native_author_id
+        consumed = False
         if exports is None or upload is None:
             await self.replies.complete(claim, (EXPORT_UNAVAILABLE,))
             return
         try:
             if not await self._dm_allowed(peer):
-                await self.replies.complete(claim, (EXPORT_UNAVAILABLE,))
+                await self.replies.complete(claim, (queue_text.EXPORT_NO_DM.replace(
+                    "в группе", "в беседе VK",
+                ),))
                 return
             data = await exports.consume(claim, response)
+            consumed = data is not None
             if data is None or not await exports.authorize(claim, response):
                 return
             if not data.body:
-                if (await self._dm_allowed(peer) and await exports.authorize(claim, response)
-                        and self._dm_possible(peer)):
-                    await self._send_private_text(peer, "В журнале за этот период нет событий.")
+                await self.replies.follow_up(claim, response.source, response.org_id,
+                                             (queue_text.EXPORT_EMPTY,))
                 return
 
             server = await self.client.call("docs.getMessagesUploadServer", {
@@ -511,18 +627,29 @@ class Workers:
             if (not await self._dm_allowed(peer) or not await exports.authorize(claim, response)
                     or not self._dm_possible(peer)):
                 return
-            suffix = " · показаны только последние записи" if data.truncated else ""
+            truncated = (queue_text.EXPORT_TRUNCATED.format(limit=response.args.row_limit)
+                         if data.truncated else "")
+            caption = template(queue_text.EXPORT_CAPTION.format(
+                chat_id=response.source.native_peer_id, days=max(1, response.args.seconds // 86400),
+                rows=data.rows, truncated=truncated,
+            ))
             result = await self.client.call("messages.send", {
-                "peer_id": peer, "message": "Журнал модерации" + suffix, "attachment": doc,
+                "peer_id": peer, "message": caption, "attachment": doc,
                 "dont_parse_links": 1, "disable_mentions": 1,
                 "random_id": secrets.randbelow(2**31 - 1) + 1,
             })
             if type(result) is not int or result <= 0:
                 raise VkError("VK CSV send not confirmed")
+            await self.replies.follow_up(claim, response.source, response.org_id,
+                                         (template(queue_text.EXPORT_SENT),))
         except VkAuthError:
             raise
         except VkError:
             logger.warning("VK: private export delivery not confirmed")
+            if consumed and await exports.authorize(claim, response):
+                await self.replies.follow_up(claim, response.source, response.org_id, (
+                    "Не удалось подтвердить доставку журнала в личку.",
+                ))
         finally:
             await self.inbox.finish(claim)
 
@@ -564,8 +691,14 @@ class Workers:
             chat = await self.store.resolve_chat(op.peer_id) if op.peer_id > 0 else None
             settings = await self.store.get_chat(chat) if chat is not None else None
             dm = chat is not None and chat.peer_kind == "dm"
+            dynamic = (self.policy.self_service and chat is not None and chat.peer_kind == "conversation"
+                       and op.peer_id not in self.policy.peers)
+            org_id = await self.feed.active_org(chat) if dynamic and settings and settings.enabled else None
+            setup_reply = dynamic and op.operation_key.startswith(LINK_REPLY_PREFIX)
             allowed = self.policy.commands and settings is not None and settings.enabled and (
-                chat.peer_kind == "conversation" and op.peer_id in self.policy.peers
+                chat.peer_kind == "conversation" and (
+                    op.peer_id in self.policy.peers or org_id is not None or setup_reply
+                )
                 or dm and self._dm_possible(op.peer_id)
             )
             if stop.is_set():
@@ -586,12 +719,19 @@ class Workers:
                 allowed = self.history is not None and await self.history.allows_delivery(op)
             expiry_notice = LocalModes.is_expiry_notice(op)
             join_notice = op.operation_key.startswith(JOIN_RATING_PREFIX)
-            dm_result = op.operation_key.startswith(DM_RESULT_PREFIX)
+            dm_result = op.operation_key.startswith((DM_RESULT_PREFIX, MANUAL_RESULT_PREFIX))
+            scoped_reply = op.operation_key.startswith(SCOPED_REPLY_PREFIX)
+            log_entry = self._log_probes.get(op.operation_key)
+            log_probe = log_entry[1] if log_entry and log_entry[0] > self.clock() else None
             modes = self.local_modes
             notice = modes.notice_context(op) if expiry_notice and modes is not None else None
             if expiry_notice:
                 allowed = (allowed and modes is not None and notice is not None
                            and await modes.authorize_notice(op))
+            if allowed and chat is not None and not dm and not dynamic:
+                org_id = await self.feed.active_org(chat)
+            if not allowed:
+                org_id = None
             if stop.is_set():
                 await self.operations.release_claim(claim)
                 return
@@ -600,18 +740,39 @@ class Workers:
                 conn: sqlite3.Connection, now: float, *,
                 allowed: bool = allowed, modes: LocalModes | None = modes, op: Operation = op,
                 join_notice: bool = join_notice, dm_result: bool = dm_result,
+                scoped_reply: bool = scoped_reply, log_probe: LogProbe | None = log_probe,
             ) -> bool:
+                if dynamic and not setup_reply and (not allowed or conn.execute(
+                    """SELECT 1 FROM chats c JOIN message_feed_groups g USING (platform, chat_id)
+                       JOIN portal_orgs o ON o.id = c.org_id
+                       WHERE c.platform = 'vk' AND c.bot_id = ? AND c.native_peer_id = ?
+                         AND c.peer_kind = 'conversation' AND c.enabled = 1 AND c.org_id = ?""",
+                    (op.group_id, op.peer_id, org_id),
+                ).fetchone() is None):
+                    return False
+                if scoped_reply:
+                    return allowed and follow_up_in_scope(conn, now, op)
+                if log_probe is not None:
+                    return allowed and log_probe.authorize_scope(conn, now)
                 if dm_result:
                     return allowed and dm_result_in_scope(conn, now, op)
                 if join_notice:
                     return (allowed and self.rating is not None
                             and self.rating.join_notice_in_scope(conn, now, op))
-                return allowed and modes is not None and modes.notice_in_scope(conn, now, op)
+                if expiry_notice:
+                    return allowed and modes is not None and modes.notice_in_scope(conn, now, op)
+                return allowed
 
+            fenced = (dynamic or expiry_notice or join_notice or dm_result or scoped_reply
+                      or log_probe is not None)
             dispatch = await self.operations.begin_dispatch(
-                claim, authorize=authorize if expiry_notice or join_notice or dm_result else None,
+                claim, authorize=authorize if fenced else None,
             )
+            self._log_probes.pop(op.operation_key, None)
             if dispatch is None:
+                if log_probe is not None:
+                    self._menus.pop(op.operation_key, None)
+                    await log_probe.complete(OperationStatus.FAILED)
                 continue
             outcome = OperationStatus.FAILED
             params = dispatch.params
@@ -629,13 +790,22 @@ class Workers:
                 peer = params.get("peer_id")
                 notice_wire_ok = type(peer) is int and peer == op.peer_id
             cmid = None
+            captured_result = None
+            sent_at = int(self.clock())
+            text = params.get("message")
+            capture = org_id is not None and isinstance(text, str) and bool(text)
+            request = params
+            if capture and type(params.get("peer_id")) is int and params["peer_id"] == op.peer_id:
+                # Singleton peer_ids returns a chat-local CMID even when the global ID is zero.
+                request = {key: value for key, value in params.items() if key != "peer_id"}
+                request["peer_ids"] = [op.peer_id]
             if (
                 allowed and (not dm or self._dm_possible(op.peer_id))
                 and notice_wire_ok
                 and (not is_menu or menu_entry is not None and menu_entry[0] > self.clock())
             ):
                 try:
-                    result = await self.client.call(op.method, params)
+                    result = await self.client.call(op.method, request)
                 except VkFatalError as error:
                     if isinstance(error, VkAuthError):
                         await self.operations.finish(dispatch.claim, outcome=outcome)
@@ -644,23 +814,43 @@ class Workers:
                     outcome = OperationStatus.UNKNOWN
                 else:
                     if temporary and notice is not None and self.pending_deletes is not None:
-                        if not await self.pending_deletes.finish_sent(
+                        if await self.pending_deletes.finish_sent(
                             dispatch, result, chat=notice[0], org_id=notice[1],
                             ttl_seconds=DEFAULT_NOTICE_TTL,
                         ):
+                            if capture:
+                                await self.feed.capture_sent(
+                                    chat, org_id=org_id, result=result, text=text,
+                                    occurred_at=sent_at,
+                                )
+                        else:
                             logger.warning("VK: temporary notice completion was fenced")
                         continue
+                    if capture:
+                        captured_result = result
                     if temporary or (is_menu and menu_entry is not None):
                         cmid = delivered_cmid(result, op.peer_id)
                         outcome = (OperationStatus.SUCCEEDED if cmid is not None
                                    else OperationStatus.UNKNOWN)
-                    else:
+                    elif request is params:
                         outcome = (OperationStatus.SUCCEEDED if type(result) is int and result > 0
+                                   else OperationStatus.UNKNOWN)
+                    else:
+                        outcome = (OperationStatus.SUCCEEDED
+                                   if sent_message_ids(result, op.peer_id) is not None
                                    else OperationStatus.UNKNOWN)
             if not await self.operations.finish(dispatch.claim, outcome=outcome):
                 logger.warning("VK: operation completion was fenced")
-            elif cmid is not None and menu_entry is not None and menu_entry[0] > self.clock():
-                menu_entry[1].bind(cmid)
+            else:
+                if log_probe is not None:
+                    await log_probe.complete(outcome)
+                if cmid is not None and menu_entry is not None and menu_entry[0] > self.clock():
+                    menu_entry[1].bind(cmid)
+                if capture and captured_result is not None:
+                    await self.feed.capture_sent(
+                        chat, org_id=org_id, result=captured_result, text=text, occurred_at=sent_at,
+                        reply_cmid=_send_reply_cmid(params, op.peer_id),
+                    )
 
     async def maintain(self, stop: asyncio.Event) -> None:
         started_at = self.clock()
@@ -668,8 +858,13 @@ class Workers:
         while not stop.is_set():
             now = self.clock()
             self._menus = {key: value for key, value in self._menus.items() if value[0] > now}
+            self._log_probes = {
+                key: item for key, item in self._log_probes.items() if item[0] > now
+            }
             await self.inbox.prune(self.group_id)
             await self.feed.prune()
+            if self.feed_names is not None:
+                await self.feed_names.prune()
             await self.operations.reap(self.group_id)
             await self.operations.prune(self.group_id)
             if self.local_modes is not None:
@@ -703,7 +898,7 @@ class Workers:
                 if self.sanctions is None:
                     await self.operations.reject_claim(claim)
                     continue
-                if claim.operation.peer_id in self.policy.peers:
+                if claim.operation.peer_id in self.policy.peers or self.policy.self_service:
                     result = await self.sanctions.dispatch_claim(claim, stopping=stop.is_set)
                     if result.status is EffectStatus.DENIED and result.intent is None:
                         await self.sanctions.reject_claim(claim)
@@ -731,6 +926,24 @@ class Workers:
                 logger.warning("VK: avatar cache not updated")
             await _pause(stop, AVATAR_INTERVAL)
 
+    async def refresh_feed_names(self, stop: asyncio.Event) -> None:
+        if self.feed_names is None:
+            return
+        while not stop.is_set():
+            try:
+                await self.feed_names.refresh()
+            except sqlite3.OperationalError:
+                logger.warning("VK: feed names not updated")
+            await _pause(stop, FEED_NAME_INTERVAL)
+
+    async def refresh_feed_grants(self, stop: asyncio.Event) -> None:
+        while self.feed_grants is not None and not stop.is_set():
+            try:
+                await self.feed_grants.refresh()
+            except sqlite3.OperationalError:
+                logger.warning("VK: panel action eligibility not refreshed")
+            await _pause(stop, FEED_GRANT_INTERVAL)
+
 
 async def _supervise(
     workers: Workers, poller: Poller, lease: PollLease, stop: asyncio.Event,
@@ -746,6 +959,10 @@ async def _supervise(
         jobs.add(asyncio.create_task(workers.consume_feed_actions(stop)))
     if workers.avatars is not None:
         jobs.add(asyncio.create_task(workers.refresh_avatars(stop)))
+    if workers.feed_names is not None:
+        jobs.add(asyncio.create_task(workers.refresh_feed_names(stop)))
+    if workers.feed_grants is not None:
+        jobs.add(asyncio.create_task(workers.refresh_feed_grants(stop)))
     signal = asyncio.create_task(stop.wait())
     tasks = {poll, leader, signal, *jobs}
     try:
@@ -800,8 +1017,13 @@ async def run_vk(
         and chat.native_peer_id in policy.peers
     }
 
+    configured = dict(policy.moderation_grants)
+
     def capabilities(chat: ChatRef) -> EffectCapabilities:
-        return approved.get(chat, EffectCapabilities())
+        if (chat.platform != "vk" or chat.bot_id != group_id or chat.peer_kind != "conversation"
+                or chat.native_peer_id not in policy.peers):
+            return EffectCapabilities()
+        return approved.get(chat) or configured.get(chat.native_peer_id, EffectCapabilities())
 
     await check_schema(config.database_path)
     store = await ScopedStore.open(config.database_path, bot_id=group_id)
@@ -833,9 +1055,10 @@ async def run_vk(
                 operations = SQLiteOperations(
                     config.database_path, on_terminal=_update_operation_audit,
                 )
-                if policy.media_cdn_hosts and (policy.peers or policy.direct_messages):
+                if policy.media_cdn_hosts and (policy.peers or policy.direct_messages or policy.self_service):
                     media = MediaWorker(
-                        config.database_path, client, bot_id=group_id, peers=policy.peers,
+                        config.database_path, client, bot_id=group_id,
+                        peers=None if policy.self_service else policy.peers,
                         cdn_hosts=policy.media_cdn_hosts, publisher=publisher,
                     )
                 handler = None
@@ -847,12 +1070,14 @@ async def run_vk(
                 sanctions = None
                 pending_deletes = None
                 directory = Directory(client, store)
-                # The CLI does not supply approvals. Probes and env flags grant no effects.
+                grants = (FeedGrantObserver(config.database_path, directory, lease)
+                          if policy.commands and policy.self_service else None)
+                # Automatic and in-chat sanctions still require explicit chat/org grants.
                 if policy.commands:
                     sanctions = SanctionExecutor(client, store, operations, directory=directory,
-                                                 capabilities=capabilities)
+                                                  capabilities=capabilities, panel_grants=grants)
                 feed_effects = FeedEffects(
-                    client, directory, bot_id=group_id, capabilities=capabilities,
+                    client, directory, bot_id=group_id, capabilities=capabilities, live_grants=grants,
                 )
                 local_modes = LocalModes(config.database_path, directory, bot_id=group_id,
                                          peers=policy.peers, executor=sanctions)
@@ -864,7 +1089,9 @@ async def run_vk(
                     )
                     pending_deletes = PendingDeletes(
                         operations, client, bot_id=group_id, peers=policy.peers,
-                        can_delete=lambda chat: sanctions.supports_action(chat, deletes=True),
+                        can_delete=lambda chat, org: sanctions.supports_action(
+                            chat, deletes=True, org_id=org,
+                        ),
                     )
                     private_cases = PrivateCases(config.database_path, directory)
                     if policy.direct_messages and policy.csv_upload_host:
@@ -872,14 +1099,15 @@ async def run_vk(
                         upload_csv = CsvUpload(http, policy.csv_upload_host)
                     records = ModerationRecords(config.database_path)
                     reviews = Reviews(store, directory, ReviewRecords(config.database_path),
-                                      peers=policy.peers, executor=sanctions)
+                                      peers=policy.peers, linked_peers=policy.self_service,
+                                      executor=sanctions)
                     handler = Router(
                         store, directory, Moderator(
                             store, directory=directory, records=records, executor=sanctions,
                             local_modes=local_modes,
                         ),
                         PortalStore(config.database_path, bot_id=group_id,
-                                    site_url=os.getenv("SITE_URL") or DEFAULT_SITE_URL),
+                                     site_url=config.site_url),
                         reviews.buttons, shortname=policy.shortname, records=records,
                         reviews=reviews, rules=ChatRules(config.database_path),
                         rating=rating,
@@ -901,13 +1129,15 @@ async def run_vk(
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,
                     replies=ReplyQueue(config.database_path), client=client, policy=policy,
-                    feed=FeedCapture(config.database_path, bot_id=group_id, peers=policy.peers,
+                    feed=FeedCapture(config.database_path, bot_id=group_id,
+                                      peers=None if policy.self_service else policy.peers,
                                       publisher=publisher),
                     handler=handler, feed_actions=FeedActionConsumer(
-                        config.database_path, bot_id=group_id, peers=policy.peers,
+                        config.database_path, bot_id=group_id,
+                        peers=None if policy.self_service else policy.peers,
                         prepare=feed_effects.prepare,
-                        enabled=lambda: not stop.is_set() and policy.commands and any(
-                            caps.feed_actions for caps in approved.values()
+                        enabled=lambda: not stop.is_set() and policy.commands and (
+                            grants is not None or any(caps.feed_actions for caps in approved.values())
                         ),
                     ),
                     private_cases=private_cases,
@@ -919,10 +1149,16 @@ async def run_vk(
                     pending_deletes=pending_deletes,
                     media=media,
                 )
+                workers.feed_grants = grants
                 if media is not None and policy.direct_messages:
                     workers.avatars = AvatarRefresh(
                         config.database_path, bot_id=group_id, client=client,
                         dm_allowed=workers._dm_allowed, download=media.download_avatar,
+                    )
+                if policy.peers or policy.self_service:
+                    workers.feed_names = FeedNames(
+                        config.database_path, bot_id=group_id,
+                        peers=None if policy.self_service else policy.peers, client=client,
                     )
                 async with LongPoll(client, inbox, lease) as poller:
                     await _supervise(workers, poller, lease, stop)

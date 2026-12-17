@@ -163,10 +163,10 @@ def test_vk_actions_hide_what_the_server_does_not_grant() -> None:
 def test_no_telegram_links_for_vk() -> None:
     """Ссылки t.me не строятся для VK-сообщений."""
     text = live("messages.js")
-    assert (
-        'if (item.platform !== "vk" && messageLink && new URL(messageLink).origin === "https://t.me")'
-        in text
-    )
+    assert ('var tgLink = item.platform !== "vk" && messageLink && '
+            'new URL(messageLink).origin === "https://t.me";') in text
+    assert 'open.href = messageLink;' in text
+    assert 'Открыть сообщение в панели' not in text
     quarantine = live("quarantine.js")
     assert 'if (item.platform === "vk") return null;' in quarantine
 

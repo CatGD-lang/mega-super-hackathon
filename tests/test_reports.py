@@ -280,7 +280,7 @@ async def test_cooldown_per_reporter(db: aiosqlite.Connection) -> None:
 
     assert mod.executor.cards == []
     text = notice_text(mod)
-    assert text.startswith("Жалобы можно отправлять раз в минуту")
+    assert text.startswith("Следующую жалобу можно отправить через ")
     assert "5 с" not in text and "с." in text
     assert await reports.ReportRepository(db).count(CHAT_ID) == 1
 

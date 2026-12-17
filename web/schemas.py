@@ -1,4 +1,4 @@
-"""Pydantic v2-модели ответов веб-API «Щит-Контур».
+"""Pydantic v2-модели ответов веб-API Phylax Chat Manager.
 
 Модели только *описывают* текущие JSON-формы ``web/db_api.py`` и
 ``web/app.py``; они не меняют выдачу. У всех ``extra="allow"``: если бэкенд

@@ -118,9 +118,16 @@ class ModerationRecords(_SQLiteStore):
             and _first(conn, chat, claim.event.native_author_id), write=False,
         )
 
-    async def has_emulated_mute(self, chat: ChatRef, org_id: int, user_id: int) -> bool:
-        return await self._run(lambda conn, now: active_mute(conn, now, chat, org_id, user_id),
-                               write=False)
+    async def has_emulated_mute(
+        self, chat: ChatRef, org_id: int, user_id: int, *,
+        eligible: Callable[[sqlite3.Connection, float], bool] | None = None,
+        occurred_at: int | None = None,
+    ) -> bool:
+        return await self._run(
+            lambda conn, now: (eligible is None or eligible(conn, now))
+            and active_mute(conn, now, chat, org_id, user_id, panel_only=eligible is not None,
+                            occurred_at=occurred_at), write=False,
+        )
 
     async def observe(self, claim: InboxClaim, chat: ChatRef, *, complete: bool) -> bool:
         """Remember an original author before a command or finish a non-incident atomically."""
@@ -193,12 +200,19 @@ class ModerationRecords(_SQLiteStore):
 
 
 def active_mute(
-    conn: sqlite3.Connection, now: float, chat: ChatRef, org_id: int, target: int,
+    conn: sqlite3.Connection, now: float, chat: ChatRef, org_id: int, target: int, *,
+    panel_only: bool = False, occurred_at: int | None = None,
 ) -> bool:
     return conn.execute(
         """SELECT 1 FROM punishments WHERE platform = 'vk' AND chat_id = ? AND org_id = ?
            AND user_id = ? AND kind = 'mute' AND effect = 'emulated' AND revoked_at IS NULL
-           AND ("until" IS NULL OR "until" > ?)""", (chat.chat_id, org_id, target, int(now)),
+           AND ("until" IS NULL OR "until" > ?)
+           AND (? IS NULL OR created_at < ?)
+           AND (NOT ? OR EXISTS (SELECT 1 FROM events e WHERE e.id=punishments.event_id
+               AND e.platform='vk' AND e.bot_id=? AND e.chat_id=punishments.chat_id
+               AND e.org_id=punishments.org_id AND e.user_id=punishments.user_id
+               AND e.action='feed:mute'))""",
+        (chat.chat_id, org_id, target, int(now), occurred_at, occurred_at, panel_only, chat.bot_id),
     ).fetchone() is not None
 
 

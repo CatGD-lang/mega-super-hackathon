@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="description" content="Кабинет «Щит-Контур»: Telegram, VK, организации, роли и коды подключения.">
-  <title>Кабинет — Щит-Контур</title>
+  <meta name="description" content="Кабинет Phylax Chat Manager: Telegram, VK, организации, роли и коды подключения.">
+  <title>Кабинет — Phylax Chat Manager</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563c9'/%3E%3Cpath d='M16 5l9 3.4v5.9c0 5.4-3.6 9.4-9 11.7-5.4-2.3-9-6.3-9-11.7V8.4L16 5z' fill='white'/%3E%3Cpath d='m12 16 2.7 2.7L21 12' fill='none' stroke='%232563c9' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="assets/css/app.css?v=sky-1">
   <style>
@@ -83,7 +83,7 @@
         <path d="M20 2.5 36 8.5v11.8c0 10.2-6.6 17.7-16 21.2C10.6 38 4 30.5 4 20.3V8.5L20 2.5Z" fill="currentColor"/>
         <path d="m14.5 21.5 3.6 3.6 7.4-7.4" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
-      <span>Щит-Контур<small>Кабинет организации</small></span>
+      <span>Phylax Chat Manager<small>Кабинет организации</small></span>
     </a>
     <nav class="portal-nav">
       <a class="btn btn-ghost btn-sm" href="dashboard.html">Обзор</a>
@@ -180,7 +180,7 @@
               <input id="new-org-name" type="text" maxlength="120" placeholder="Например, «Щит · Университет»">
             </label>
             <button class="btn btn-ghost" type="submit">Создать организацию</button>
-            <p class="portal-hint">Для автоматической привязки VK нужно подтвердить, кто добавил бота в беседу.</p>
+            <p class="portal-hint">Для подключения беседы VK выберите нужную организацию и откройте раздел «Чаты организации».</p>
           </form>
           <form class="portal-form" id="redeem">
             <label>Код подключения или приглашения
@@ -190,6 +190,36 @@
             <p class="portal-hint">Код подключения выдаёт бот в ЛС. Код приглашения создаёт владелец в ролях ниже.</p>
           </form>
         </div>
+      </div>
+
+      <div class="portal-card portal-card-stack" id="login-identities" hidden>
+        <h2>Способы входа</h2>
+        <p class="portal-hint">Привяжите второй ID, чтобы входить в этот же кабинет с тем же паролем.
+          Организации и роли не меняются; два существующих кабинета не объединяются.</p>
+        <div class="portal-grid">
+          <div class="portal-form" data-identity="telegram">
+            <h3>Telegram</h3>
+            <p data-identity-status></p>
+            <p class="portal-hint" data-identity-hint>В ЛС Telegram-боту отправьте <code>/start</code> и нажмите «Привязать к аккаунту сайта».</p>
+          </div>
+          <div class="portal-form" data-identity="vk">
+            <h3>VK</h3>
+            <p data-identity-status></p>
+            <p class="portal-hint" data-identity-hint>В ЛС VK-боту отправьте <code>/start</code> и нажмите «Привязать к аккаунту сайта».</p>
+          </div>
+        </div>
+        <form class="portal-form" id="link-identity" hidden>
+          <label><span id="link-id-label">ID второй платформы</span>
+            <input id="link-id" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="19" required>
+          </label>
+          <label>Одноразовый код привязки
+            <input id="link-code" type="text" autocomplete="one-time-code" maxlength="16" required>
+          </label>
+          <label>Текущий пароль кабинета
+            <input id="link-password" type="password" autocomplete="current-password" maxlength="1024" required>
+          </label>
+          <button class="btn btn-primary" type="submit">Привязать профиль</button>
+        </form>
       </div>
 
       <div class="portal-card portal-card-stack" id="org-panel" hidden>
@@ -219,6 +249,21 @@
           <p>После привязки чата здесь появятся события, карантин и участники.</p>
         </div>
 
+        <section id="org-chats" hidden>
+          <h3>Чаты организации</h3>
+          <p class="portal-hint" id="org-chats-status" role="status"></p>
+          <ul id="org-chat-list"></ul>
+          <p class="portal-hint" id="org-vk-connect" hidden>
+            Добавьте сообщество бота в VK-беседу и дайте ему права администратора беседы.
+            Отправьте там <code id="org-vk-command"></code> с вашего VK-профиля из «Способов входа».
+            Вы тоже должны быть администратором беседы. ID беседы указывать не нужно.
+            После подтверждения обновите страницу: беседа появится здесь, а новые сообщения — в ленте.
+          </p>
+          <p class="portal-hint" id="org-vk-missing" hidden>
+            Чтобы подключить VK-беседу, сначала добавьте VK-профиль в разделе «Способы входа».
+          </p>
+        </section>
+
         <div class="portal-grid">
           <div>
             <h3 style="margin: 0 0 6px; font-size: 15px; color: var(--navy)">Роли и коды входа</h3>
@@ -247,9 +292,9 @@
   </main>
 
   <footer class="portal-foot">
-    «Щит-Контур» · Панель модерации
+    Phylax Chat Manager · Панель модерации
   </footer>
 
-  <script src="assets/js/portal.js?v=vk-2" defer></script>
+  <script src="assets/js/portal.js?v=org-chats-1" defer></script>
 </body>
 </html>

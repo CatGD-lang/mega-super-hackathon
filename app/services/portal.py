@@ -1,4 +1,4 @@
-"""Организации, веб-аккаунты и коды подключения «Щит-Контур».
+"""Организации, веб-аккаунты и коды подключения Phylax Chat Manager.
 
 Один модуль на двоих: его используют и бот (создание организации, выдача
 кода в ЛС), и read-write API сайта (регистрация, вход, ввод кода, роли).
@@ -288,8 +288,9 @@ async def register_account(
     email = normalize_email(email)
     check_password_strength(password)
     async with conn.execute(
-        "SELECT 1 FROM portal_accounts WHERE platform = 'telegram' AND telegram_id = ?",
-        (telegram_id,),
+        "SELECT 1 FROM portal_accounts WHERE platform = 'telegram' AND telegram_id = ? "
+        "UNION ALL SELECT 1 FROM portal_identity_links WHERE platform = 'telegram' AND user_id = ?",
+        (telegram_id, telegram_id),
     ) as cur:
         if await cur.fetchone() is not None:
             raise PortalError("account_exists", "аккаунт уже зарегистрирован")
@@ -315,6 +316,8 @@ async def register_account(
         )
     except sqlite3.IntegrityError as exc:
         await conn.rollback()
+        if str(exc) == "portal identity already linked":
+            raise PortalError("account_exists", "аккаунт уже зарегистрирован") from exc
         raise PortalError("email_exists", "этот email уже зарегистрирован") from exc
     await conn.commit()
 
@@ -1008,7 +1011,9 @@ async def _redeem_vk(
     await conn.execute("BEGIN IMMEDIATE")
     try:
         async with conn.execute(
-            "SELECT 1 FROM portal_accounts WHERE platform='vk' AND telegram_id=?", (user_id,),
+            "SELECT 1 FROM portal_accounts WHERE platform='vk' AND telegram_id=? "
+            "UNION ALL SELECT 1 FROM portal_identity_links WHERE platform='vk' AND user_id=?",
+            (user_id, user_id),
         ) as cur:
             if await cur.fetchone() is None:
                 raise PortalError("forbidden", "нет VK-аккаунта")
@@ -1049,7 +1054,9 @@ async def register_vk_account(
     try:
         timestamp = _now(now)
         async with conn.execute(
-            "SELECT 1 FROM portal_accounts WHERE platform='vk' AND telegram_id=?", (user_id,),
+            "SELECT 1 FROM portal_accounts WHERE platform='vk' AND telegram_id=? "
+            "UNION ALL SELECT 1 FROM portal_identity_links WHERE platform='vk' AND user_id=?",
+            (user_id, user_id),
         ) as cur:
             if await cur.fetchone() is not None:
                 raise PortalError("account_exists", "аккаунт уже зарегистрирован")

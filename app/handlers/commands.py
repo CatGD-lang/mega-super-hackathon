@@ -17,7 +17,6 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 import app.handlers as _handlers_pkg
-from app import __version__
 from app.commands import Access, bind_commands, get_spec, handler, render_help
 from app.db.contract.protocol import PortalStore
 from app.db.repositories import Repositories
@@ -32,7 +31,7 @@ from app.services.manual import ManualError, TargetRef, resolve_target
 from app.services.moderation import ModerationService
 from app.services.strikes import format_duration
 from app.services.warn_settings import describe_chat_limit
-from app.texts import ru
+from app.texts import labels, ru
 from app.utils.duration import DurationError, parse_duration
 from app.utils.settings import DEFAULT_SITE_URL, Settings
 
@@ -61,6 +60,7 @@ MODES = frozenset({"off", "review", "auto"})
 BRANDING_OWNER_ID = 7715905271
 LASTLOG_DEFAULT = 5
 LASTLOG_MAX = 20
+TELEGRAM_MESSAGE_LIMIT = 4096
 # «Нет срока»: 0 секунд в колонке mute_duration/ban_duration значит бессрочно.
 OFF_DURATIONS = frozenset({"0", "off", "нет", "бессрочно", "навсегда"})
 # Синонимы политики правок: латиница как в БД плюс привычные русские слова.
@@ -119,12 +119,12 @@ async def cmd_start(
         site_url = app_settings.site_url if app_settings is not None else DEFAULT_SITE_URL
         await message.answer(
             ru.PORTAL_START.format(
-                project_name=project_name, version=__version__, user_id=user_id, site_url=site_url
+                project_name=project_name, user_id=user_id, site_url=escape(site_url)
             ),
             reply_markup=portal_flow.start_keyboard(),
         )
         return
-    await message.answer(ru.START.format(project_name=project_name, version=__version__))
+    await message.answer(ru.START.format(project_name=project_name))
 
 
 async def cmd_change_name(
@@ -194,7 +194,7 @@ async def cmd_id(message: Message) -> None:
     await message.answer(
         ru.ID.format(
             chat_id=message.chat.id,
-            chat_type=message.chat.type,
+            chat_type=labels.CHAT_TYPES.get(message.chat.type, "не распознан"),
             user_id=user_id,
         )
     )
@@ -217,19 +217,23 @@ async def cmd_mode(
     if not requested:
         await message.answer(
             ru.MODE_CURRENT.format(
-                mode=chat.mode,
+                mode=labels.MODES.get(chat.mode, "не распознан"),
                 review=chat.review_threshold,
                 block=chat.block_threshold,
             )
         )
         return
     if requested not in MODES:
-        await message.answer(ru.MODE_INVALID.format(mode=requested))
+        await message.answer(ru.MODE_INVALID.format(mode=escape(requested[:80])))
         return
 
     if requested != chat.mode:
         await repos.chats.update(chat.chat_id, mode=requested)
-    await message.answer(ru.MODE_SET.format(old=chat.mode, new=requested))
+    await message.answer(
+        ru.MODE_SET.format(
+            old=labels.MODES.get(chat.mode, "не распознан"), new=labels.MODES[requested]
+        )
+    )
 
 
 async def _switch_mode(
@@ -247,7 +251,7 @@ async def _switch_mode(
         return
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
     if chat.mode == target:
-        await message.answer(ru.MODE_SAME.format(mode=target))
+        await message.answer(ru.MODE_SAME.format(mode=labels.MODES[target]))
         return
     await repos.chats.update(chat.chat_id, mode=target)
     await message.answer(done)
@@ -295,17 +299,24 @@ async def cmd_check(
 
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
     verdict = await moderation.preview(text, chat=chat)
-    categories = ", ".join(category.value for category in verdict.categories) or "—"
-    rules = "\n".join(
-        ru.CHECK_RULE.format(rule_id=finding.rule_id, title=finding.title, score=finding.score)
-        for finding in verdict.findings
-    )
+    categories = ", ".join(labels.category_label(category.value) for category in verdict.categories)
+    rule_lines = [
+        ru.CHECK_RULE.format(
+            title=escape(labels.clip(
+                labels.reason_label(finding.rule_id, finding.title, finding.category.value), 120
+            )),
+            score=finding.score,
+        )
+        for finding in verdict.findings[:12]
+    ]
+    if len(verdict.findings) > len(rule_lines):
+        rule_lines.append(ru.CHECK_MORE_RULES.format(count=len(verdict.findings) - len(rule_lines)))
     await message.answer(
         ru.CHECK_RESULT.format(
-            action=verdict.action.value,
+            action=labels.VERDICTS[verdict.action.value],
             score=verdict.score,
-            categories=categories,
-            rules=rules or ru.CHECK_EMPTY_RULES,
+            categories=escape(categories) or "не выявлены",
+            rules="\n".join(rule_lines) or ru.CHECK_EMPTY_RULES,
         )
     )
 
@@ -354,17 +365,18 @@ async def cmd_stats(
     counts = {row["verdict"]: int(row["n"]) for row in verdict_rows}
     total = sum(counts.values())
     rules = "\n".join(
-        ru.STATS_RULE.format(rule_id=row["rule_id"], count=row["n"]) for row in rule_rows
+        ru.STATS_RULE.format(reason=escape(labels.reason_label(row["rule_id"])), count=row["n"])
+        for row in rule_rows
     )
     await message.answer(
         ru.STATS.format(
-            mode=chat.mode,
+            mode=labels.MODES.get(chat.mode, "не распознан"),
             total=total,
             allow=counts.get("allow", 0),
             review=counts.get("review", 0),
             block=counts.get("block", 0),
             warnings=int(warnings_row["n"]) if warnings_row else 0,
-            rules=rules or "—",
+            rules=rules or "Нет записей с указанной причиной.",
         )
     )
 
@@ -395,8 +407,20 @@ async def cmd_wl(
         if not entries:
             await message.answer(ru.WL_EMPTY)
             return
-        users = "\n".join(ru.WL_ENTRY.format(user_id=entry.user_id) for entry in entries)
-        await message.answer(ru.WL_LIST.format(count=len(entries), users=users))
+        count = len(entries)
+        # Считаем вместе с тегами: после разбора HTML сообщение только сократится.
+        header_length = len(ru.WL_LIST.format(count=count, users=""))
+        length = header_length
+        lines: list[str] = []
+        for entry in entries:
+            line = ru.WL_ENTRY.format(user_id=entry.user_id)
+            if lines and length + 1 + len(line) > TELEGRAM_MESSAGE_LIMIT:
+                await message.answer(ru.WL_LIST.format(count=count, users="\n".join(lines)))
+                lines.clear()
+                length = header_length
+            length += len(line) + (1 if lines else 0)
+            lines.append(line)
+        await message.answer(ru.WL_LIST.format(count=count, users="\n".join(lines)))
         return
 
     if action not in {"add", "remove"}:
@@ -448,15 +472,15 @@ async def cmd_settings(
     whitelisted = await repos.whitelist.list(chat.chat_id)
     await message.answer(
         ru.SETTINGS.format(
-            mode=chat.mode,
+            mode=labels.MODES.get(chat.mode, "не распознан"),
             review=chat.review_threshold,
             block=chat.block_threshold,
             max_warnings=chat.max_warnings,
             limit_action=describe_chat_limit(chat),
             mute=format_duration(chat.mute_duration),
             ban=format_duration(chat.ban_duration),
-            first=chat.first_message_action,
-            edit=chat.edit_policy,
+            first=labels.FIRST_MESSAGE.get(chat.first_message_action, "не распознано"),
+            edit=labels.EDITS.get(chat.edit_policy, "не распознано"),
             log=chat.log_channel_id if chat.log_channel_id is not None else "—",
             whitelisted=len(whitelisted),
         )
@@ -607,16 +631,20 @@ async def cmd_editpolicy(
     chat = await repos.chats.get_or_create(message.chat.id, title=message.chat.title)
     raw = (command.args or "").strip().lower()
     if not raw:
-        await message.answer(ru.EDITPOLICY_CURRENT.format(policy=chat.edit_policy))
+        await message.answer(
+            ru.EDITPOLICY_CURRENT.format(policy=labels.EDITS.get(chat.edit_policy, "не распознано"))
+        )
         return
 
     policy = EDIT_POLICIES.get(raw)
     if policy is None:
-        await message.answer(ru.EDITPOLICY_INVALID.format(value=escape(raw)))
+        await message.answer(ru.EDITPOLICY_INVALID.format(value=escape(raw[:80])))
         return
 
     changed = await repos.chats.update(chat.chat_id, edit_policy=policy) or chat
-    await message.answer(ru.EDITPOLICY_SET.format(policy=changed.edit_policy))
+    await message.answer(
+        ru.EDITPOLICY_SET.format(policy=labels.EDITS.get(changed.edit_policy, "не распознано"))
+    )
 
 
 @handler("lastlog")
@@ -647,10 +675,10 @@ async def cmd_lastlog(
         ru.LASTLOG_ENTRY.format(
             event_id=event.id,
             time=time.strftime("%d.%m %H:%M", time.localtime(event.created_at)),
-            verdict=event.verdict,
+            verdict=labels.VERDICTS.get(event.verdict, "неизвестно"),
             score=event.score,
-            rule_id=event.rule_id or "—",
-            action=event.action,
+            reason=escape(labels.reason_label(event.rule_id)),
+            action=labels.action_label(event.action),
         )
         for event in events
     )

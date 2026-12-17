@@ -14,12 +14,14 @@ from app.db.vk_storage.operations import SQLiteOperations, operation_key
 from app.db.vk_storage.scoped import ChatRef
 from app.services.review import DEFAULT_REVIEW_TTL
 from app.services.strikes import DEFAULT_WARN_TTL
+from app.texts import ru
+from app.vk.domain.presentation import template
 from app.vk.transport.events import CHAT_BASE, ButtonPress, IncomingMessage
 
 LOCAL_CHOICES = {
-    "keep": "Проверка закрыта. Сообщение оставлено.",
+    "keep": ru.REVIEW_KEEP_DONE,
     "warn": "Предупреждение записано. Сообщение не удалено.",
-    "whitelist": "Участник добавлен в белый список исходной беседы.",
+    "whitelist": ru.REVIEW_WHITELIST_DONE,
 }
 NATIVE_CHOICES = {
     "delete": "Удаление поставлено в очередь. Результат ещё не подтверждён.",
@@ -35,6 +37,13 @@ class ReviewSubject:
     author: int
     cmid: int | None
     ban_duration: int = 0
+    score: int = 0
+    rule_id: str | None = None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> ReviewSubject:
+        return cls(row["user_id"], row["message_id"], row["ban_duration"], row["score"],
+                   row["rule_id"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,9 +95,7 @@ class ReviewRecords(_SQLiteStore):
     ) -> ReviewSubject | None:
         def read(conn, now):
             row = self._open(conn, now, source, destination, org_id, event_id)
-            return None if row is None else ReviewSubject(
-                row["user_id"], row["message_id"], row["ban_duration"],
-            )
+            return None if row is None else ReviewSubject.from_row(row)
 
         return await self._run(read, write=False)
 
@@ -123,7 +130,7 @@ class ReviewRecords(_SQLiteStore):
                 return False
             if decision != "keep" and not 0 < target < CHAT_BASE:
                 return False
-            subject = ReviewSubject(target, row["message_id"], row["ban_duration"])
+            subject = ReviewSubject.from_row(row)
             if effect is not None and effect.subject != subject:
                 return False
             if (decision in {"warn", "mute"} or effect is not None) and conn.execute(
@@ -173,6 +180,9 @@ class ReviewRecords(_SQLiteStore):
                     (source.chat_id, target, actor, timestamp),
                 )
             # Confirmation contains no incident data and is enqueued only with the transition.
+            if effect is None:
+                reply = template(ru.REVIEW_DONE.format(event_id=event_id, decision=reply,
+                                                       user_id=actor))
             SQLiteOperations.put_in_transaction(
                 conn, now, claim.group_id,
                 operation_key("vk-review-reply", claim.delivery_key, decision, claim.peer_id),

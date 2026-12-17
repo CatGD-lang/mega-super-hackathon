@@ -7,8 +7,8 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
 from functools import lru_cache
+from html import escape
 from time import monotonic, time
 from weakref import WeakKeyDictionary
 
@@ -22,16 +22,21 @@ from app.commands import (
     implemented_commands,
     visible_commands,
 )
-from app.db.contract.models import Event
 from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, ScopeError, UserRef
 from app.middlewares.throttle import DEFAULT_INTERVAL, DEFAULT_MAX_KEYS
 from app.services.branding import DEFAULT_NAME, normalize_name
-from app.services.chat_rules import CLEAR_WORDS, normalize_text, render_rules_html
+from app.services.chat_rules import CLEAR_WORDS, RULES_MAX_LENGTH, normalize_text, render_rules_html
 from app.services.reports import normalize_report_reason
 from app.services.review import DEFAULT_REVIEW_TTL
 from app.services.staff import AUDITOR, MODERATOR, parse_role
-from app.texts import ru
-from app.utils.duration import parse_duration
+from app.services.warn_settings import WarnActionError
+from app.texts import labels, lockdown, rollback, ru
+from app.texts import queue as queue_text
+from app.texts import rating as rating_text
+from app.utils.duration import DurationError, DurationRangeError, parse_duration
+from app.vk.domain.presentation import date as _date
+from app.vk.domain.presentation import member_card, template
+from app.vk.domain.presentation import plain as _plain
 from app.vk.domain.settings import (
     SETTINGS_COMMANDS,
     SettingsChange,
@@ -40,14 +45,20 @@ from app.vk.domain.settings import (
     apply_stopword,
     parse_setting,
     parse_stopword,
+    stopword_usage,
 )
 from app.vk.transport.events import CHAT_BASE, IncomingMessage, Quote
 
-UNAVAILABLE = "Эта операция пока недоступна в VK."
+UNAVAILABLE = "Команда не подключена в этом режиме работы бота."
+EFFECT_DISABLED = (
+    "Действие не включено для этой беседы VK. Проверьте привязку к организации "
+    "и допуски SHIELD_VK_MODERATION_GRANTS в настройках запуска бота."
+)
+STREAM_UNAVAILABLE = "VK не подтвердил непрерывность событий беседы. Действие не применено."
 NOT_FOUND = "Не удалось определить участника в этой беседе."
-ACCESS_DENIED = "У вас нет прав на это действие в чате."
-GROUP_ONLY = "Эта команда работает в группе. Отправьте её там."
-PRIVATE_ONLY = "Эта команда работает только в личной переписке с ботом."
+ACCESS_DENIED = ru.ADMIN_ONLY
+GROUP_ONLY = ru.GROUP_ONLY
+PRIVATE_ONLY = ru.PRIVATE_ONLY
 MAX_OUTPUT = 4096
 MAX_USER = 2**52 - 1
 PAGE_SIZE = 10
@@ -55,14 +66,20 @@ EXPORT_ROW_LIMIT = 5000
 REASON_MAX = 200
 _VERDICTS = {"allow": "разрешено", "review": "нужна проверка", "block": "блокировка"}
 HIDDEN = CommandSpec("change_name", access=Access.ADMIN, scope=Scope.PRIVATE, args="<имя>")
+LINK_CHAT = CommandSpec(
+    # Router verifies native VK chat authority specifically for this command.
+    "linkchat", scope=Scope.GROUP, args="<номер организации>",
+    summary="Подключить беседу к организации на сайте и начать запись в ленту",
+    example="/linkchat 3",
+)
 _WORDS = {
-    word.casefold(): spec for spec in (*implemented_commands(), HIDDEN) for word in spec.words
+    word.casefold(): spec
+    for spec in (*implemented_commands(), HIDDEN, LINK_CHAT) for word in spec.words
 }
 ROLE_LABELS = {MODERATOR: ru.ROLE_MODERATOR, AUDITOR: ru.ROLE_AUDITOR}
 _NICK = re.compile(r"@[a-zA-Z0-9_]{1,32}")
 _MENTION = re.compile(r"\[id([0-9]{1,16})\|[^\[\]\r\n]+\]", re.IGNORECASE | re.ASCII)
 _DURATION_TOKEN = re.compile(r"(?:[0-9]+[a-zа-яё]+)+", re.IGNORECASE)
-_VK_MARKUP = re.compile(r"\[(?=[^\[\]\n|]{1,255}\|[^\[\]\n]+\])")
 _THROTTLES: WeakKeyDictionary[ScopedStore, OrderedDict[tuple[int, int], float]] = (
     WeakKeyDictionary()
 )
@@ -71,15 +88,17 @@ _VK_SYNTAX = {
     "wl": ("[list | add/remove [VK ID или @ник]]", "/wl add -12345"),
 }
 _VK_SUMMARIES = {
-    "stats": "Сводка событий и активных варнов в этой беседе",
-    "queue": "Открытые случаи проверки в этой беседе",
-    "settings": "Доступные настройки беседы VK",
+    "id": ru.COMMAND_SUMMARIES["id"].replace("Telegram ID", "VK ID"),
     "mute": "Локальный мут: удалять новые сообщения после публикации",
     "ban": "Исключить и локально отслеживать возврат",
+    "unmute": "Снять локальный запрет писать",
+    "unban": "Снять локальную блокировку",
     "ro": "Удалять новые сообщения неадминистраторов после публикации",
     "kickall": "Режим рейда для наблюдаемых вступлений",
     "pin": "Закрепить сообщение без гарантии тихого режима",
     "npin": "Закрепить сообщение без гарантии уведомления",
+    "unpin": "Снять текущее закрепление; без ответа на сообщение",
+    "unpinall": "Снять все закрепления можно только в клиенте VK",
     "setlog": "Назначить проверенную беседу VK для журнала",
     "testlog": "Отправить пробное сообщение в беседу журнала",
     "export": "Выгрузить журнал CSV в разрешённую личную переписку",
@@ -179,20 +198,84 @@ def _syntax(spec: CommandSpec) -> tuple[str, str]:
 
 
 def _help(access: Access, chat: ChatRef) -> Reply:
-    lines = ["Команды VK", f"Префиксы: {' '.join(PREFIXES)}. Регистр не важен."]
-    for spec in visible_commands(access, scope=_peer_scope(chat)):
-        syntax, example = _syntax(spec)
-        names = ", ".join(f"/{word}" for word in spec.words)
-        command = f"{names} {syntax}" if syntax else names
-        summary = _VK_SUMMARIES.get(spec.name, spec.summary)
-        lines.append(f"{command} — {summary}" + (f". Пример: {example}" if example else ""))
-    return ("\n".join(lines),)
+    scope = _peer_scope(chat)
+    specs = list(visible_commands(access, scope=scope))
+    if scope is LINK_CHAT.scope:
+        specs.append(LINK_CHAT)
+    blocks = []
+    for title, low, high in ((ru.HELP_TITLE, Access.ALL, Access.ALL),
+                             (ru.HELP_STAFF, Access.AUDITOR, Access.MODERATOR),
+                             (ru.HELP_ADMIN, Access.ADMIN, Access.ADMIN)):
+        lines = []
+        for spec in specs:
+            if not low <= spec.access <= high:
+                continue
+            syntax = _VK_SYNTAX.get(spec.name, (ru.HELP_ARGS.get(spec.name, spec.args), ""))[0]
+            command = f"/{spec.name} {escape(syntax)}" if syntax else f"/{spec.name}"
+            summary = _VK_SUMMARIES.get(
+                spec.name, ru.COMMAND_SUMMARIES.get(spec.name, spec.summary),
+            )
+            line = ru.HELP_LINE.format(command=command, summary=escape(summary))
+            if spec.ru:
+                line += ru.HELP_SYNONYMS.format(words=", ".join(spec.ru))
+            lines.append(line)
+        if lines:
+            blocks.append("\n".join((title, *lines)))
+    blocks.append(ru.HELP_PREFIXES)
+    if scope is LINK_CHAT.scope and access >= Access.ADMIN:
+        blocks.append(ru.HELP_ADMIN_TAIL.replace("Добавьте бота в группу",
+                                                "Добавьте сообщество бота в беседу VK")
+                      + "\nПривяжите беседу через /linkchat. Для действий нужны допуски VK.")
+    return (template("\n\n".join(blocks)),)
 
 
 def _usage(spec: CommandSpec) -> Reply:
     syntax, example = _syntax(spec)
     return ((f"Использование: /{spec.name} {syntax}".rstrip()
-             + (f". Пример: {example}" if example else "")),)
+              + (f". Пример: {example}" if example else "")),)
+
+
+def _invalid(match: CommandMatch, event: IncomingMessage, exc: ValueError) -> Reply:
+    name = match.spec.name
+    messages = {
+        "check": ru.CHECK_USAGE, "mode": ru.MODE_INVALID.format(mode=escape(match.raw)),
+        "threshold": ru.THRESHOLD_INVALID if len(match.raw.split()) == 2 else ru.THRESHOLD_USAGE,
+        "muteduration": ru.DURATION_USAGE, "banduration": ru.DURATION_USAGE,
+        "editpolicy": ru.EDITPOLICY_INVALID.format(value=escape(match.raw)),
+        "warnlimit": ru.WARNLIMIT_INVALID, "lastlog": ru.LASTLOG_USAGE,
+        "ro": lockdown.BAD_DURATION, "kickall": lockdown.BAD_DURATION,
+        "queue": queue_text.QUEUE_BAD_PAGE, "case": queue_text.CASE_USAGE,
+        "dm": ru.MANUAL_DM_NEEDS_REPLY, "report": ru.REPORT_NEED_REPLY,
+        "pin": ru.PIN_NEED_REPLY, "npin": ru.PIN_NEED_REPLY,
+        "unmuteall": rollback.ROLLBACK_MUTE_USAGE, "unbanall": rollback.ROLLBACK_BAN_USAGE,
+        "rollback": rollback.ROLLBACK_USAGE,
+        "un": ru.UN_USAGE.replace("Telegram ID", "VK ID").replace(
+            " и не распространяется на запрещённые ссылки", " в этой беседе VK",
+        ).format(minutes=5),
+        "staffadd": ru.STAFF_ADD_USAGE.replace("Telegram ID", "VK ID"),
+        "staffdel": ru.STAFF_DEL_USAGE.replace("Telegram ID", "VK ID"),
+        "wl": ru.WL_USAGE.replace("Telegram ID", "VK ID"),
+        "export": queue_text.EXPORT_USAGE.format(max_days=90),
+        "rating": rating_text.USAGE.format(platform="VK"),
+        "ratingsettings": rating_text.SETTINGS_USAGE,
+        "setrules": (ru.SETRULES_TOO_LONG.format(length=len(match.raw), limit=RULES_MAX_LENGTH)
+                     if len(match.raw) > RULES_MAX_LENGTH else ru.SETRULES_BAD_HTML),
+    }
+    if name in {"pin", "npin", "dm"} and event.reply is not None and match.raw:
+        return _usage(match.spec)
+    if isinstance(exc, WarnActionError):
+        return (template(exc.text),)
+    if name == "stopword":
+        return (stopword_usage(match.raw),)
+    if name in {"mute", "ban"} and isinstance(exc, DurationError):
+        text = (ru.MANUAL_DURATION_RANGE if isinstance(exc, DurationRangeError) else
+                ru.MANUAL_BAD_DURATION.format(value=escape(match.raw[:100])))
+        return (template(text),)
+    if name in {"mute", "ban", "warn", "kick", "unmute", "unban", "unwarn"}:
+        return (ru.MANUAL_NO_TARGET.replace("Telegram ID", "VK ID"),)
+    if name in messages:
+        return (template(messages[name]),)
+    return _usage(match.spec)
 
 
 def _admit(event: IncomingMessage, store: ScopedStore) -> bool:
@@ -266,13 +349,14 @@ def _manual(name: str, raw: str, event: IncomingMessage) -> SanctionArgs:
             chosen = _target(word, min_digits=5)
         else:
             if name in {"mute", "ban"} and word.isdecimal() and len(word) < 5:
-                raise ValueError("missing unit")
+                raise DurationError("missing unit")
             reason = " ".join(raw[match.start():].split())[:REASON_MAX]
             break
+    duration = parse_duration(" ".join(durations)) if durations else None
     target = quote or chosen
     if target is None:
         raise ValueError("target required")
-    return SanctionArgs(target, parse_duration(" ".join(durations)) if durations else None, reason)
+    return SanctionArgs(target, duration, reason)
 
 
 def _message_args(name: str, raw: str, event: IncomingMessage, chat: ChatRef) -> MessageArgs:
@@ -358,6 +442,10 @@ def _arguments(name: str, raw: str, event: IncomingMessage, chat: ChatRef) -> Ar
         if not 0 < seconds <= 90 * 86400:
             raise ValueError("invalid export period")
         return ExportArgs(seconds)
+    if name == LINK_CHAT.name:
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", raw) or int(raw) >= 2**63:
+            raise ValueError("organization ID required")
+        return int(raw)
     if name == "setlog":
         if not re.fullmatch(r"[0-9]{1,19}", raw):
             raise ValueError("conversation peer required")
@@ -366,6 +454,8 @@ def _arguments(name: str, raw: str, event: IncomingMessage, chat: ChatRef) -> Ar
             raise ValueError("different conversation required")
         return peer
     if name == "setrules":
+        if not raw:
+            return ""
         if raw.lower() in CLEAR_WORDS:
             return None
         body = normalize_text(raw)
@@ -388,14 +478,6 @@ def _log_limit(raw: str) -> int:
     # Normalize Unicode decimal zeros before stripping leading zeros.
     digits = "".join(str(unicodedata.decimal(ch)) for ch in raw).lstrip("0")
     return int(digits or "0") if len(digits) <= 2 else 20
-
-
-def _plain(text: str) -> str:
-    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
-    text = "".join(
-        ch for ch in text if ch in "\n\u200d" or not unicodedata.category(ch).startswith("C")
-    )
-    return _VK_MARKUP.sub("［", text)
 
 
 def _clusters(text: str) -> Iterator[str]:
@@ -440,15 +522,6 @@ def render_plain(lines: Iterable[str]) -> Reply:
         if part == "\n":
             last_break = len(current)
     return tuple(page for page in (*result, "".join(current)) if page.strip())
-
-
-def _date(value: int | None) -> str:
-    if value is not None:
-        try:
-            return datetime.fromtimestamp(value, UTC).strftime("%d.%m.%Y %H:%M UTC")
-        except (OverflowError, OSError, ValueError):
-            pass
-    return "нет данных"
 
 
 def _display(value: str, limit: int = 100) -> str:
@@ -504,36 +577,47 @@ def _reason(code: str | None, category: str = "") -> str:
     return info.label if info else "другая причина"
 
 
-def _entry(row: Event) -> str:
-    verdict = _VERDICTS.get(row.verdict, "неизвестный результат")
-    return f"#{row.id} · {_date(row.created_at)} · {verdict} ({row.score}) · {_action(row.action)}"
+def lastlog_entry(event_id: int, created: int, verdict: str, score: int,
+                  reason: str | None, action: str) -> str:
+    return ru.LASTLOG_ENTRY.format(
+        event_id=event_id, time=_date(created), verdict=_VERDICTS.get(verdict, "нет данных"),
+        score=score, reason=escape(_reason(reason)), action=escape(_action(action)),
+    )
+
+
+def render_lastlog(entries: list[str]) -> Reply:
+    return render_plain((template(ru.LASTLOG.format(events="\n\n".join(entries))),)
+                        if entries else (ru.LASTLOG_EMPTY,))
 
 
 def render_check(verdict: Verdict) -> Reply:
     """Render a dry-run verdict, without input text, matched fragments or rule codes."""
-    action = _VERDICTS.get(verdict.action.value, "неизвестный результат")
-    lines = [f"Пробная проверка: {action} ({verdict.score})."]
+    rules = [
+        ru.CHECK_RULE.format(title=escape(_reason(finding.rule_id, finding.category.value)),
+                             score=finding.score)
+        for finding in verdict.findings[:12]
+    ]
+    if (more := len(verdict.findings) - len(rules)) > 0:
+        rules.append(ru.CHECK_MORE_RULES.format(count=more))
+    lines = [template(ru.CHECK_RESULT.format(
+        action=_VERDICTS[verdict.action.value], score=verdict.score,
+        categories=escape(", ".join(labels.category_label(c.value) for c in verdict.categories))
+        or "не выявлены", rules="\n".join(rules) or ru.CHECK_EMPTY_RULES,
+    ))]
     if verdict.degraded:
         lines.append("Часть проверок недоступна.")
-    lines.extend(
-        f"• {_reason(finding.rule_id, finding.category.value)} ({finding.score})"
-        for finding in verdict.findings[:12]
-    )
-    if len(verdict.findings) > 12:
-        lines.append(f"Других срабатываний: {len(verdict.findings) - 12}.")
     return render_plain(lines)
 
 
 async def _stats(chat: ChatRef, store: ScopedStore) -> Reply:
     mode, verdicts, warnings, rules = await store.chat_statistics(chat, now=int(time()))
-    label = {"off": "выключена", "review": "ручная проверка", "auto": "автоматическая"}
-    return (
-        f"Модерация: {label.get(mode, 'неизвестно')}. Событий: {sum(verdicts.values())}.",
-        *(f"{label.capitalize()}: {verdicts.get(key, 0)}" for key, label in _VERDICTS.items()),
-        f"Активные предупреждения: {warnings}.",
-        "Частые причины:",
-        *(f"{_reason(rule)} — {count}" for rule, count in rules),
-    )
+    return (template(ru.STATS.format(
+        mode=labels.MODES.get(mode, "не распознан"), total=sum(verdicts.values()),
+        warnings=warnings, allow=verdicts.get("allow", 0), review=verdicts.get("review", 0),
+        block=verdicts.get("block", 0),
+        rules="\n".join(ru.STATS_RULE.format(reason=escape(_reason(rule)), count=count)
+                        for rule, count in rules) or "Нет записей с указанной причиной.",
+    )),)
 
 
 async def _queue(page: int, chat: ChatRef, store: ScopedStore) -> Reply:
@@ -541,45 +625,31 @@ async def _queue(page: int, chat: ChatRef, store: ScopedStore) -> Reply:
         chat, page=page, page_size=PAGE_SIZE, after=time() - DEFAULT_REVIEW_TTL,
     )
     if not count:
-        return ("Нет открытых случаев в этой беседе.",)
+        return (queue_text.QUEUE_EMPTY,)
     pages = (count + PAGE_SIZE - 1) // PAGE_SIZE
-    return (f"Очередь {page}/{pages} · {count} случаев", *map(_entry, cases))
+    rows = [queue_text.QUEUE_LINE.format(
+        id=row.id, author=f"VK ID {row.user_id}" if row.user_id else queue_text.CASE_NO_AUTHOR,
+        when=_date(row.created_at), score=row.score, rules=escape(_reason(row.rule_id)),
+    ) for row in cases]
+    return (template("\n".join((queue_text.QUEUE_TITLE.format(total=count, page=page, pages=pages),
+                                 *rows, queue_text.QUEUE_FOOTER))),)
 
 
-async def _status(target: UserRef, chat: ChatRef, store: ScopedStore) -> Reply:
+async def _status(
+    target: UserRef, chat: ChatRef, store: ScopedStore, *, name: str, self_view: bool,
+) -> Reply:
     now = int(time())
     seen = await store.get_user(chat, target)
-    name = _display(seen.full_name) if seen else ""
     warnings = await store.count_warnings(chat, target, now=now)
-    recent = await store.list_warnings(chat, target, limit=500, now=now)
     active = await store.active_punishments(chat, target, kinds=("mute", "ban"), now=now)
-    history = await store.list_punishments(chat, target, limit=5)
-    role = await store.get_staff_role(chat, target)
-    immune = await store.immunity_until(chat, target, now=now)
     settings = await store.get_chat(chat)
-    warning_limit = f" из {settings.max_warnings}" if settings is not None else ""
-    result = [
-        f"{name + ' · ' if name else ''}VK ID: {target.user_id}",
-        f"Вступление: {_date(seen.joined_at if seen else None)}",
-        f"Впервые замечен: {_date(seen.first_seen if seen else None)}",
-        f"Последнее наблюдение: {_date(seen.last_seen if seen else None)}",
-        f"Роль в штате: {ROLE_LABELS.get(role, 'нет')}",
-        f"Активные предупреждения: {warnings}{warning_limit}",
-        *(f"• {_date(w.created_at)} · до {_date(w.expires_at) if w.expires_at else 'отмены'}"
-          for w in recent),
-    ]
-    if warnings > len(recent):
-        result.append(f"В списке показано {len(recent)} последних предупреждений.")
-    result.extend((f"Активные локальные меры: {len(active)}", *(
-        f"• {_action(p.kind)} · до {_date(p.until) if p.until else 'отмены'}" for p in active
-    )))
-    if history:
-        result.extend(("Последние меры (до 5):", *(
-            f"• {_date(p.created_at)} · {_action(p.kind)}" for p in history
-        )))
-    if immune is not None:
-        result.append(f"Иммунитет до: {_date(immune)}")
-    return tuple(result)
+    return tuple(member_card(
+        _display(seen.full_name) if seen else "", target.user_id,
+        (seen.joined_at or seen.first_seen) if seen else None, warnings,
+        settings.max_warnings if settings else 0,
+        [(p.kind, p.until) for p in active],
+        command=name, self_view=self_view,
+    ))
 
 
 async def _lookup(target: Target | None, chat: ChatRef, store: ScopedStore) -> UserRef | None:
@@ -595,8 +665,10 @@ async def _whitelist(
     if args.operation == "list":
         rows = await store.list_whitelist(chat)
         if not rows:
-            return ("Белый список пуст.",)
-        return ("Белый список VK (ID авторов):", *(f"• {item.user_id}" for item in rows))
+            return (ru.WL_EMPTY,)
+        return (template(ru.WL_LIST.format(count=len(rows), users="\n".join(
+            ru.WL_ENTRY.format(user_id=item.user_id) for item in rows
+        ))),)
     # find_user only returns the newest match, not a confirmed unique identity.
     if isinstance(args.target, NickTarget):
         return None
@@ -606,9 +678,11 @@ async def _whitelist(
         added = await store.add_whitelist(
             chat, args.target, actor=UserRef("vk", event.native_author_id),
         )
-        return ("Автор добавлен в белый список." if added else "Автор уже в белом списке.",)
+        text = ru.WL_ADDED if added else ru.WL_EXISTS
+        return (template(text.format(user_id=args.target.user_id)),)
     removed = await store.remove_whitelist(chat, args.target)
-    return ("Автор удалён из белого списка." if removed else "Автора нет в белом списке.",)
+    text = ru.WL_REMOVED if removed else ru.WL_NOT_FOUND
+    return (template(text.format(user_id=args.target.user_id)),)
 
 
 async def _staff(
@@ -647,9 +721,12 @@ async def _local(
     if isinstance(args, StopwordArgs):
         return await apply_stopword(args, chat, store)
     if name == "ping":
-        return ("На связи.",)
+        return (template(ru.PONG),)
     if name == "id":
-        result = [f"VK peer ID: {event.native_peer_id}", f"Ваш VK ID: {event.native_author_id}"]
+        result = [template(ru.ID.replace("Telegram", "VK").replace("ID чата:", "VK peer ID:")
+                           .format(chat_id=event.native_peer_id, user_id=event.native_author_id,
+                                   chat_type="личная переписка" if chat.peer_kind == "dm" else
+                                   "беседа"))]
         reply = _reply(event)
         if reply is not None:
             result.append(f"VK ID автора ответа: {reply.native_author_id}")
@@ -661,19 +738,20 @@ async def _local(
     if name == "lastlog":
         assert isinstance(args, int)
         rows = await store.recent_events(chat, limit=args)
-        return ("Журнал беседы:", *map(_entry, rows)) if rows else ("Журнал пуст.",)
+        return render_lastlog([
+            lastlog_entry(row.id, row.created_at, row.verdict, row.score, row.rule_id, row.action)
+            for row in rows
+        ])
     if name == "queue":
         assert isinstance(args, int)
         return await _queue(args, chat, store)
     if name == "staff":
         members = await store.list_staff(chat)
-        if not members:
-            return ("В штате пока никого нет.",)
-        return (
-            "Штат беседы:",
-            *(f"• VK ID {member.user_id}: {ROLE_LABELS.get(member.role, 'неизвестная роль')}"
-              for member in members),
-        )
+        rows = [ru.STAFF_ENTRY.format(who=f"VK ID {member.user_id}",
+                                    role=ROLE_LABELS.get(member.role, "неизвестная роль"))
+                for member in members]
+        text = ru.STAFF_LIST.format(members="\n".join(rows)) if rows else ru.STAFF_EMPTY
+        return (template(text.replace("Администраторы Telegram", "Администраторы VK")),)
     if isinstance(args, TargetArgs):
         if name == "wl":
             return await _whitelist(args, event, chat, store)
@@ -682,7 +760,8 @@ async def _local(
         if name in {"me", "status"}:
             ref = args.target or UserRef("vk", event.native_author_id)
             target = await _lookup(ref, chat, store)
-            return await _status(target, chat, store) if target else (NOT_FOUND,)
+            return (await _status(target, chat, store, name=name, self_view=args.target is None)
+                    if target else (NOT_FOUND,))
     return None
 
 
@@ -740,22 +819,22 @@ async def dispatch_command(
         lookup_enabled = rating_lookup or getattr(command_effect, "rating_lookup_enabled", None)
         enabled = await lookup_enabled(event, chat) if callable(lookup_enabled) else None
         if enabled is False:
-            return ("Запрос рейтинга в этой беседе выключен.",)
+            return (rating_text.DISABLED,)
         if enabled is not True:
             return (UNAVAILABLE,)
     try:
         parsed = parse_arguments(match, event, chat)
-    except ValueError:
-        usage = _usage(spec)
-        if spec.name == "setrules" and not match.raw and command_effect is not None:
-            status = await command_effect(ParsedCommand(spec, ""), event, chat)
-            return render_plain(usage + (status or ()))
-        return render_plain(usage)
+    except ValueError as exc:
+        return render_plain(_invalid(match, event, exc))
     args = parsed.args
     if (resolve_nickname is not None and isinstance(args, (TargetArgs, SanctionArgs))
             and isinstance(args.target, NickTarget)):
         target = await resolve_nickname(chat, args.target.username)
         if target is None:
+            if parsed.name in {"mute", "ban", "warn", "kick", "unmute", "unban", "unwarn"}:
+                return (template(ru.MANUAL_UNKNOWN_USERNAME.replace("Telegram ID", "VK ID").format(
+                    username=escape(f"@{args.target.username}"),
+                )),)
             return (NOT_FOUND,)
         parsed = replace(parsed, args=replace(args, target=target))
     if parsed.name == "help":
@@ -774,12 +853,34 @@ async def dispatch_command(
         except ScopeError:
             return ()
         if row is None:
-            return ("Случай не найден в этой беседе.",)
+            return (queue_text.CASE_NOT_FOUND.format(id=parsed.args),)
         # Never read incident text here. The hook may deliver it to an authenticated
         # DM, but its return value is deliberately not relayed to the source peer.
         if command_effect is not None:
             await command_effect(parsed, event, chat)
-        return render_plain((_entry(row), f"Причина: {_reason(row.rule_id)}."))
+        if row.action.endswith("_pending"):
+            state = "действие ещё не подтверждено"
+        elif row.action.endswith("_unknown"):
+            state = "результат действия не подтверждён"
+        elif row.action.endswith("_failed"):
+            state = "действие не выполнено"
+        elif row.action.startswith("manual:"):
+            state = queue_text.CASE_STATUS_REVIEWED
+        elif row.action == "review":
+            state = queue_text.CASE_STATUS_OPEN
+        else:
+            state = queue_text.CASE_STATUS_AUTO
+        return render_plain((template("\n".join((
+            queue_text.CASE_TITLE.format(id=row.id, when=_date(row.created_at)),
+            queue_text.CASE_AUTHOR.format(author=f"VK ID {row.user_id}" if row.user_id else
+                                          queue_text.CASE_NO_AUTHOR),
+            queue_text.CASE_VERDICT.format(verdict=_VERDICTS.get(row.verdict, "нет данных"),
+                                           score=row.score),
+            queue_text.CASE_RULES.format(rules=escape(_reason(row.rule_id))),
+            queue_text.CASE_ACTION.format(action=escape(_action(row.action))),
+            queue_text.CASE_STATUS.format(status=state),
+            *([queue_text.CASE_READ_ONLY] if access < Access.MODERATOR else []),
+        ))),))
     try:
         reply = await local_write(parsed, event, chat) if local_write is not None else None
         if reply is None:

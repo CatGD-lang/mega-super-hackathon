@@ -42,12 +42,13 @@ class FakeBot:
 async def test_start_and_help() -> None:
     message = FakeMessage()
     await cmd_start(message)
-    assert __version__ in message.answers[0]
-    assert "Бот модерации" in message.answers[0]
+    assert __version__ not in message.answers[0]
+    assert "бот модерации" in message.answers[0]
 
     await cmd_help(message)
     assert "/id" in message.answers[1]
     assert "/ping" in message.answers[1]
+    assert "верси" not in message.answers[1].lower()
 
 
 async def test_start_in_private_shows_portal(db: aiosqlite.Connection) -> None:
@@ -56,11 +57,14 @@ async def test_start_in_private_shows_portal(db: aiosqlite.Connection) -> None:
     await cmd_start(message)
     text = message.answers[0]
     assert "42" in text
-    assert "Щит-Контур" in text
+    assert "Phylax Chat Manager" in text
+    assert __version__ not in text
+    assert "email" in text
     markup = message.last_kwargs["reply_markup"]
     assert [row[0].callback_data for row in markup.inline_keyboard] == [
         "portal:create",
         "portal:code",
+        "portal:link-identity",
     ]
 
 
@@ -72,7 +76,7 @@ async def test_ping_and_id() -> None:
     await cmd_id(message)
     assert "-1001" in message.answers[1]
     assert "42" in message.answers[1]
-    assert "supergroup" in message.answers[1]
+    assert "Тип чата: супергруппа" in message.answers[1]
 
 
 async def test_membership_add_and_remove(bundle: StoreBundle) -> None:

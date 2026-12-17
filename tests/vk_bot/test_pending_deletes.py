@@ -54,7 +54,7 @@ class Fixture:
     def clock(self):
         return self.now
 
-    def can_delete(self, chat):
+    def can_delete(self, chat, _org):
         return self.allowed and chat.native_peer_id == PEER
 
     def make_ops(self):

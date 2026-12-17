@@ -148,7 +148,7 @@ class PendingDeletes:
 
     def __init__(
         self, operations: SQLiteOperations, client: Client, *, bot_id: int,
-        peers: frozenset[int], can_delete: Callable[[ChatRef], bool],
+        peers: frozenset[int], can_delete: Callable[[ChatRef, int], bool],
         clock: Callable[[], float] = time.time,
     ) -> None:
         if not _id(bot_id) or any(not _id(peer, minimum=CHAT_BASE + 1) for peer in peers):
@@ -165,10 +165,10 @@ class PendingDeletes:
         """Namespace routing only; dispatch_claim still validates the full scope."""
         return op.method == _DELETE and op.operation_key.startswith(PENDING_DELETE_PREFIX)
 
-    def _allowed(self, chat: ChatRef) -> bool:
+    def _allowed(self, chat: ChatRef, org_id: int) -> bool:
         return (chat.platform == "vk" and chat.bot_id == self._bot_id
                 and chat.peer_kind == "conversation" and chat.native_peer_id in self._peers
-                and self._can_delete(chat) is True)
+                and self._can_delete(chat, org_id) is True)
 
     async def finish_sent(
         self, dispatch: OperationDispatch, result: object, *, chat: ChatRef,
@@ -201,7 +201,7 @@ class PendingDeletes:
             if not SQLiteOperations.finish_in_transaction(conn, now, dispatch.claim,
                                                           outcome=outcome):
                 return False
-            if (ids is None or not ttl_seconds or not _id(org_id) or not self._allowed(chat)
+            if (ids is None or not ttl_seconds or not _id(org_id) or not self._allowed(chat, org_id)
                     or not _current_chat(conn, chat, org_id)):
                 return True
             cmid, global_id = ids
@@ -227,7 +227,8 @@ class PendingDeletes:
         return await self._operations._run(finish)
 
     def _scope(self, conn: sqlite3.Connection, notice: _Notice, op: Operation) -> bool:
-        return (self._allowed(notice.chat) and _current_chat(conn, notice.chat, notice.org_id)
+        return (self._allowed(notice.chat, notice.org_id)
+                and _current_chat(conn, notice.chat, notice.org_id)
                 and conn.execute(f"SELECT 1 FROM pending_deletes WHERE {_PENDING}",
                                  notice.pending_scope(op)).fetchone() is not None)
 

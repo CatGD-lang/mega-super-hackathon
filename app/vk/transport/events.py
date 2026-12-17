@@ -266,6 +266,8 @@ def _message(kind: str, data: dict, group_id: int) -> NormalizedEvent | None:
             raise _BadEvent
         if author == -group_id or out:
             return None
+    if kind == "message_reply" and (author != -group_id or "action" in data):
+        return None
     if kind == "message_edit" and author != -group_id:
         return None
     budget = [MAX_QUOTES]

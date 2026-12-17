@@ -454,6 +454,6 @@ async def test_settings_shows_limit_and_action(db: aiosqlite.Connection) -> None
     chat = await repos.chats.get(CHAT_ID)
     assert chat is not None
     text = message.answers[-1]
-    assert "<code>4</code>" in text
+    assert "Предупреждений до наказания: 4" in text
     assert describe_chat_limit(chat) in text
     assert ru.LIMIT_ACTION_BAN.format(duration="7 д") in text

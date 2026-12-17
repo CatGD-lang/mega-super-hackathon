@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+from html import escape
 
 import aiosqlite
 from aiogram import Bot, F, Router
@@ -113,7 +114,8 @@ async def _show_decision(
     if message is not None and hasattr(message, "edit_text"):
         original = getattr(message, "text", None)
         if original:
-            text = f"{original}\n\n{text}"
+            original_html = getattr(message, "html_text", None) or escape(original)
+            text = f"{original_html}\n\n{text}"
         try:
             await message.edit_text(text, reply_markup=None)
         except TelegramAPIError:

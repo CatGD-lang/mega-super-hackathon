@@ -703,11 +703,16 @@ def visible_commands(
 def _help_line(spec: CommandSpec) -> str:
     command = f"/{spec.name}"
     if spec.args:
-        command = f"{command} {html.escape(spec.args)}"
-    line = ru.HELP_LINE.format(command=command, summary=html.escape(spec.summary))
+        args = ru.HELP_ARGS.get(spec.name, spec.args)
+        command = f"{command} {html.escape(args)}"
+    line = ru.HELP_LINE.format(command=command, summary=html.escape(_telegram_summary(spec)))
     if spec.ru:
         line += ru.HELP_SYNONYMS.format(words=", ".join(spec.ru))
     return line
+
+
+def _telegram_summary(spec: CommandSpec) -> str:
+    return ru.COMMAND_SUMMARIES.get(spec.name, spec.summary)
 
 
 def render_help(access: Access, *, chat_type: str = "supergroup") -> str:
@@ -732,7 +737,7 @@ def render_help(access: Access, *, chat_type: str = "supergroup") -> str:
 def menu_commands(access: Access, *, scope: Scope | None = None) -> list[BotCommand]:
     """Меню Telegram: только латинские имена, без русских синонимов."""
     return [
-        BotCommand(command=spec.name, description=spec.summary)
+        BotCommand(command=spec.name, description=_telegram_summary(spec))
         for spec in visible_commands(access, scope=scope)
     ]
 

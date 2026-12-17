@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
@@ -27,7 +27,7 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    bot_token: str
+    bot_token: str = field(repr=False)
     allowed_chat_ids: tuple[int, ...]
     log_level: str = "INFO"
     log_file: Path = DEFAULT_LOG_FILE
@@ -37,13 +37,15 @@ class Settings:
     site_url: str = DEFAULT_SITE_URL
 
 
-def _load_config_module() -> ModuleType:
+def load_local_config() -> ModuleType:
     try:
         import config  # noqa: PLC0415 - локальный файл, может отсутствовать
-    except ImportError as exc:
-        raise ConfigError(
-            "не найден config.py: скопируй config.example.py в config.py и заполни BOT_TOKEN"
-        ) from exc
+    except ModuleNotFoundError as exc:
+        if exc.name != "config":
+            raise
+        return ModuleType("config")
+    except SyntaxError as exc:
+        raise ConfigError(f"синтаксическая ошибка в config.py (строка {exc.lineno})") from None
     return config
 
 
@@ -58,15 +60,23 @@ def _describe_source(module: ModuleType) -> str:
     return f"{path} (на диске: {stat.st_size} байт, изменён {changed})"
 
 
+def local_value(module: ModuleType, env: Mapping[str, str], key: str) -> str:
+    raw = getattr(module, key, None)
+    value = "" if raw is None else str(raw).strip()
+    return value or env.get(key, "").strip()
+
+
 def _read_token(module: ModuleType, env: Mapping[str, str]) -> str:
-    token = str(getattr(module, "BOT_TOKEN", "") or env.get("BOT_TOKEN", "")).strip()
+    token = local_value(module, env, "BOT_TOKEN")
     if not token:
         raise ConfigError(
             f"BOT_TOKEN пуст в {_describe_source(module)} и в окружении. "
             "Если токен уже вставлен в VS Code — нажми Ctrl+S, "
             "файл на диске ещё не обновлён"
         )
-    if ":" not in token or any(char.isspace() for char in token):
+    bot_id, _, secret = token.partition(":")
+    if (not bot_id.isascii() or not bot_id.isdecimal() or not secret
+            or any(char.isspace() for char in token)):
         raise ConfigError("BOT_TOKEN имеет неверный формат")
     return token
 
@@ -115,9 +125,8 @@ def _read_log_file(module: ModuleType, env: Mapping[str, str]) -> Path:
     return Path(raw)
 
 
-def _read_database_path(module: ModuleType, env: Mapping[str, str]) -> Path:
-    raw = getattr(module, "DATABASE_PATH", None) or env.get("DATABASE_PATH") or DEFAULT_DB_PATH
-    return Path(raw)
+def database_path_setting(module: ModuleType, env: Mapping[str, str]) -> Path:
+    return Path(local_value(module, env, "DATABASE_PATH") or DEFAULT_DB_PATH).expanduser()
 
 
 def _read_notice_ttl(module: ModuleType, env: Mapping[str, str]) -> int:
@@ -147,14 +156,14 @@ def load_settings(
     env: Mapping[str, str] | None = None,
 ) -> Settings:
     """Собрать настройки и упасть с понятной ошибкой, а не молча стартовать."""
-    module = config_module or _load_config_module()
+    module = config_module if config_module is not None else load_local_config()
     values = env if env is not None else os.environ
     return Settings(
         bot_token=_read_token(module, values),
         allowed_chat_ids=_read_chat_ids(module, values),
         log_level=_read_log_level(module, values),
         log_file=_read_log_file(module, values),
-        database_path=_read_database_path(module, values),
+        database_path=database_path_setting(module, values),
         notice_ttl=_read_notice_ttl(module, values),
         site_url=_read_site_url(module, values),
     )

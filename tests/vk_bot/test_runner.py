@@ -104,7 +104,8 @@ async def runtime(tmp_path, *, handler=None, policy=TEST_POLICY):
         yield path, Workers(
             store=store, inbox=SQLiteInbox(path, clock=clock),
             operations=SQLiteOperations(path, clock=clock), replies=ReplyQueue(path, clock=clock),
-            feed=FeedCapture(path, bot_id=7, peers=frozenset({PEER}), clock=clock),
+            feed=FeedCapture(path, bot_id=7, peers=None if policy.self_service else frozenset({PEER}),
+                             clock=clock),
             client=Client(), policy=policy, handler=handler, clock=clock,
         )
     finally:
@@ -316,7 +317,44 @@ def wire_message(kind="message_new", **fields):
     } | fields
     obj = {"message": message_data} if kind == "message_new" else message_data
     return normalize_batch([{"type": kind, "group_id": 7, "object": obj}],
-                           group_id=7, generation=1, from_ts="40", to_ts="41")
+                            group_id=7, generation=1, from_ts="40", to_ts="41")
+
+
+async def test_vk_feed_captures_own_echo_only_in_linked_allowed_conversation(tmp_path):
+    async def handler(*_args):
+        pytest.fail("Community messages are not incoming commands")
+
+    async with runtime(tmp_path, handler=handler) as (path, workers):
+        chat = await workers.store.allocate_chat(PEER, "conversation")
+        db = await connect(path)
+        try:
+            await db.execute("INSERT INTO portal_orgs VALUES (9,17,'fixture',100,'vk')")
+
+            async def echo(cmid, peer=PEER, *, date=100):
+                delivery, = wire_message(
+                    "message_reply", from_id=-7, peer_id=peer, date=date,
+                    conversation_message_id=cmid, text="/start", id=0,
+                )
+                claim = await ingest(workers, delivery.event, delivery.delivery_key)
+                await workers.handle(claim)
+                assert not await workers.inbox.owns_claim(claim)
+
+            await db.commit()
+            await echo(5)  # Not linked yet.
+            await db.execute("UPDATE chats SET org_id=9 WHERE chat_id=?", (chat.chat_id,))
+            await db.execute("INSERT INTO message_feed_groups(chat_id,platform) VALUES (?,'vk')",
+                             (chat.chat_id,))
+            await db.commit()
+            await echo(6, peer=15)  # DM.
+            await echo(7, peer=PEER + 1)  # Not allowlisted.
+            await echo(8, date=161)  # Beyond the permitted clock skew.
+            await echo(9)
+            assert list(map(tuple, await db.execute_fetchall(
+                "SELECT message_id, org_id, user_id, text FROM message_feed",
+            ))) == [(9, 9, -7, "/start")]
+            assert not workers.client.calls
+        finally:
+            await db.close()
 
 
 @pytest.mark.parametrize("mode", ["match", "stale", "foreign", "keyboard", "ambiguous", "running"])
@@ -639,7 +677,7 @@ def install_router(path, workers):
     moderator = Moderator(workers.store, clock=workers.clock)
     portal = PortalStore(path, bot_id=7, clock=workers.clock)
     reviews = Reviews(workers.store, directory, ReviewRecords(path, clock=workers.clock),
-                      peers=workers.policy.peers)
+                      peers=workers.policy.peers, linked_peers=workers.policy.self_service)
     workers.handler = Router(
         workers.store, directory, moderator, portal, ButtonRegistry(bot_id=7),
         reviews=reviews,
@@ -877,7 +915,7 @@ async def test_rules_public_read_and_fenced_moderator_write(tmp_path, monkeypatc
         claim = await command(content, 2)
         assert not await workers.inbox.owns_claim(claim)
         _, saved = await send_one(workers, 702)
-        assert "сохранены" in saved["message"]
+        assert "Правила опубликованы" in saved["message"]
         admin = False
         await command("/rules", 3)
         _, rules = await send_one(workers, 703)
@@ -886,12 +924,14 @@ async def test_rules_public_read_and_fenced_moderator_write(tmp_path, monkeypatc
         admin = True
         await command("/setrules clear", 4)
         _, cleared = await send_one(workers, 704)
-        assert "очищены" in cleared["message"]
+        assert "больше не показываются" in cleared["message"]
         expire = True
         await command(content, 5)
         assert await workers.operations.claim(7, ttl_seconds=1) is None
         source = await workers.store.resolve_chat(PEER)
-        assert await ChatRules(path).get(source, 7) == ("Правила беседы ещё не заданы.",)
+        assert await ChatRules(path).get(source, 7) == (
+            "В этом чате пока не опубликовали правила.",
+        )
 
 
 async def test_rating_uses_vk_history_and_checks_switch_before_parse(tmp_path, monkeypatch):
@@ -933,12 +973,12 @@ async def test_rating_uses_vk_history_and_checks_switch_before_parse(tmp_path, m
             return answer["message"]
 
         answer = await command("/rating 15", 1)
-        assert "В этой беседе: 3/100" in answer and "По беседам VK: 6.75/100" in answer
+        assert "В этом чате: 3/100" in answer and "По всем чатам VK: 6.75/100" in answer
         assert "выключен" in await command("/ratingsettings lookup off", 2)
-        assert "выключен" in await command("/rating malformed target", 3)
+        assert "отключили просмотр" in await command("/rating malformed target", 3)
         assert "не поддерживается" in await command("/ratingsettings join on", 4)
         assert "включён" in await command("/ratingsettings lookup on", 5)
-        assert "Использование" in await command("/rating malformed target", 6)
+        assert "Чей рейтинг показать?" in await command("/rating malformed target", 6)
 
 
 @pytest.mark.parametrize("text", [
@@ -1111,8 +1151,10 @@ async def test_report_is_private_fenced_and_deduplicated(tmp_path, monkeypatch, 
                 assert [row[0].splitlines() for row in texts] == [
                     ["fixture private reason", "fixture private excerpt"],
                 ]
-                for key, text in [("fixture", "Жалоба принята"), ("duplicate", "уже жаловались"),
-                                  ("cooldown", "новую жалобу можно через")]:
+                for key, text in [
+                    ("fixture", "Жалоба отправлена"), ("duplicate", "уже пожаловались"),
+                    ("cooldown", "Следующую жалобу можно отправить"),
+                ]:
                     payloads = await conn.execute_fetchall(
                         "SELECT params_json FROM vk_operations "
                         "WHERE group_id=7 AND operation_key=?",
@@ -1131,7 +1173,7 @@ async def test_report_is_private_fenced_and_deduplicated(tmp_path, monkeypatch, 
             await conn.close()
 
 
-async def test_report_dedup_window_is_per_reporter_and_current_org(tmp_path, monkeypatch):
+async def test_report_dedup_is_per_message_and_current_org(tmp_path, monkeypatch):
     async with runtime(tmp_path) as (path, workers):
         monkeypatch.setattr(commands, "monotonic", workers.clock)
         install_router(path, workers)
@@ -1152,29 +1194,33 @@ async def test_report_dedup_window_is_per_reporter_and_current_org(tmp_path, mon
             workers.client.call = call
             quote = Quote(16, "text", PEER, 3)
 
-            async def report(cmid, actor):
+            async def report(cmid, actor, reported=quote):
                 await workers.handle(await ingest(workers, message(
-                    text="/report", native_author_id=actor, cmid=cmid, reply=quote,
+                    text="/report", native_author_id=actor, cmid=cmid, reply=reported,
                 ), f"report-{cmid}"))
 
             await report(5, 15)
-            await report(6, 17)  # same CMID, another reporter
+            await report(6, 17)  # Same CMID: duplicate even with another reporter.
             await conn.execute("UPDATE chats SET org_id=10 WHERE chat_id=?", (source.chat_id,))
             await conn.commit()
             workers.clock.now += 3
             await report(7, 15)  # same CMID and author, but no history from the other org
             workers.clock.now += 60
-            await report(8, 15)  # exact window boundary
+            await report(8, 15)  # Still a duplicate when the reporter's cooldown has elapsed.
+            workers.clock.now += 3  # Pass the general command throttle for the same actor.
+            await report(9, 15, replace(quote, cmid=4))
             rows = await conn.execute_fetchall(
                 "SELECT org_id, reporter_id, message_id FROM reports ORDER BY id",
             )
-            assert list(map(tuple, rows)) == [(9, 15, 3), (9, 17, 3), (10, 15, 3), (10, 15, 3)]
+            assert list(map(tuple, rows)) == [(9, 15, 3), (10, 15, 3), (10, 15, 4)]
             assert len(await workers.store.recent_events(source)) == 2
         finally:
             await conn.close()
 
 
-@pytest.mark.parametrize("mode", ["ok", "denied", "moved", "lost_role", "expired", "unknown"])
+@pytest.mark.parametrize("mode", [
+    "ok", "denied", "moved", "moved_before_reply", "lost_role", "expired", "unknown",
+])
 async def test_case_content_is_ephemeral_and_only_in_callers_dm(tmp_path, monkeypatch, mode):
     async with runtime(tmp_path) as (path, workers):
         monkeypatch.setattr(commands, "monotonic", workers.clock)
@@ -1219,15 +1265,31 @@ async def test_case_content_is_ephemeral_and_only_in_callers_dm(tmp_path, monkey
             claim = await ingest(workers, message(text=f"/case #{event_id}"))
             await workers.handle(claim)
             await workers.handle(claim)
-            assert len(dm) == (1 if mode in {"ok", "unknown"} else 0)
+            assert len(dm) == (1 if mode in {"ok", "unknown", "moved_before_reply"} else 0)
             if dm:
                 assert "PRIVATE_CASE_BODY" in dm[0]["message"] and "forward" not in dm[0]
+                assert "Сообщение\nPRIVATE_CASE_BODY" in dm[0]["message"]
             rows = await conn.execute_fetchall("SELECT params_json FROM vk_operations")
             assert len(rows) == (0 if mode in {"moved", "lost_role"} else 1)
             assert all("PRIVATE_CASE_BODY" not in row[0] for row in rows)
-            if rows:
+            if mode == "moved_before_reply":
+                await conn.execute("UPDATE chats SET org_id=NULL WHERE chat_id=?", (chat.chat_id,))
+                await conn.commit()
+
+                async def end_on_idle(stop, _delay):
+                    stop.set()
+
+                monkeypatch.setattr(runner, "_pause", end_on_idle)
+                await asyncio.wait_for(workers.send(asyncio.Event()), timeout=2)
+                assert not [params for _, params in workers.client.calls if params.get("peer_id")
+                            == PEER or params.get("peer_ids") == [PEER]]
+                [row] = await conn.execute_fetchall("SELECT status FROM vk_operations")
+                assert row[0] == "failed"
+            elif rows:
                 _, public = await send_one(workers, 34)
                 assert public["peer_id"] == PEER and "PRIVATE_CASE_BODY" not in public["message"]
+                assert ("Текст сообщения отправлен" in public["message"]) == (mode == "ok")
+                assert ("Не удалось подтвердить" in public["message"]) == (mode == "unknown")
         finally:
             await conn.close()
 
@@ -1310,14 +1372,18 @@ async def test_export_is_private_and_never_replayed(tmp_path, monkeypatch, mode)
             if sent:
                 assert sent[0]["attachment"] == "doc-7_37_KEY" and "forward" not in sent[0]
             rows = await conn.execute_fetchall("SELECT params_json FROM vk_operations")
-            assert len(rows) == (1 if mode in {"denied", "disabled"} else 0)
+            assert len(rows) == (1 if mode in {"ok", "denied", "disabled", "unknown"} else 0)
+            assert any("Журнал отправлен в личку" in row[0] for row in rows) == (mode == "ok")
+            assert any("Не удалось подтвердить" in row[0] for row in rows) == (mode == "unknown")
             assert all("attachment" not in row[0] and "FORMULA" not in row[0] for row in rows)
         finally:
             await conn.close()
 
 
-@pytest.mark.parametrize("mode", ["ok", "moved", "no_admin", "left", "other_org", "restart"])
-async def test_log_route_checks_destination_and_never_claims_delivery(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode", [
+    "ok", "unknown", "moved", "no_admin", "left", "other_org", "restart",
+])
+async def test_log_route_acknowledges_only_confirmed_delivery(tmp_path, monkeypatch, mode):
     dest_peer = PEER + 1
     policy = RuntimePolicy(frozenset({PEER, dest_peer}), True, True)
     async with runtime(tmp_path, policy=policy) as (path, workers):
@@ -1351,7 +1417,7 @@ async def test_log_route_checks_destination_and_never_claims_delivery(tmp_path, 
             workers.client.call = call
             await workers.handle(await ingest(workers, message(text=f"/setlog {dest_peer}")))
             await send_one(workers, 34)
-            allowed = mode in {"ok", "moved", "restart"}
+            allowed = mode in {"ok", "unknown", "moved", "restart"}
             assert await workers.store.resolve_log_chat(source) == (dest if allowed else None)
             if not allowed:
                 assert [payload["peer_id"] for payload in captured] == [PEER]
@@ -1360,20 +1426,29 @@ async def test_log_route_checks_destination_and_never_claims_delivery(tmp_path, 
             claim = await ingest(workers, message(text="/testlog", cmid=6), "probe")
             await workers.handle(claim)
             assert not await workers.inbox.owns_claim(claim)
-            _, queued = await send_one(workers, 35)
-            assert queued["peer_id"] == PEER and "не подтверждена" in queued["message"]
+            assert await conn.execute_fetchall(
+                "SELECT 1 FROM vk_operations WHERE peer_id=? AND status='queued'", (PEER,),
+            ) == []
             if mode == "moved":
                 await conn.execute("UPDATE chats SET org_id=NULL WHERE chat_id=?", (dest.chat_id,))
                 await conn.commit()
             if mode == "restart":
                 workers._menus.clear()
+                workers._log_probes.clear()
             key = operation_key("vk-log-probe", "probe", "send", dest_peer)
-            if mode == "ok":
-                _, payload = await send_one(workers, [{
+            if mode in {"ok", "unknown"}:
+                result = [{
                     "peer_id": dest_peer, "message_id": 36, "conversation_message_id": 8,
-                }])
+                }] if mode == "ok" else [{"peer_id": PEER, "conversation_message_id": 8}]
+                _, payload = await send_one(workers, result)
                 assert payload["peer_ids"] == [dest_peer] and "forward" not in payload
-                assert (await workers.operations.get(7, key)).status is OperationStatus.SUCCEEDED
+                assert (await workers.operations.get(7, key)).status is (
+                    OperationStatus.SUCCEEDED if mode == "ok" else OperationStatus.UNKNOWN
+                )
+                _, follow_up = await send_one(workers, 37)
+                assert follow_up.get("peer_id", follow_up.get("peer_ids", [None])[0]) == PEER
+                assert ("пришло в беседу" in follow_up["message"]) == (mode == "ok")
+                assert ("Не удалось подтвердить" in follow_up["message"]) == (mode == "unknown")
             else:
                 stop = asyncio.Event()
                 original_call = workers.operations.finish
@@ -1384,8 +1459,17 @@ async def test_log_route_checks_destination_and_never_claims_delivery(tmp_path, 
                     return result
 
                 workers.operations.finish = finish
+                begin = workers.operations.begin_dispatch
+
+                async def begin_dispatch(claim, **kwargs):
+                    dispatch = await begin(claim, **kwargs)
+                    if dispatch is None:
+                        stop.set()
+                    return dispatch
+
+                workers.operations.begin_dispatch = begin_dispatch
                 await asyncio.wait_for(workers.send(stop), timeout=1)
-                assert len(captured) == 2
+                assert len(captured) == 1
                 assert (await workers.operations.get(7, key)).status is OperationStatus.FAILED
         finally:
             await conn.close()
@@ -1477,7 +1561,7 @@ async def test_manual_warning_is_local_and_replay_safe(tmp_path, monkeypatch):
             assert [tuple(row) for row in await conn.execute_fetchall(
                 "SELECT user_id, message_id, action FROM events",
             )] == [(16, 5, "manual:warn")]
-            assert "Снято активных предупреждений: 1" in await command("/unwarn", 8)
+            assert "Всего снято: 1" in await command("/unwarn", 8)
             assert [tuple(row) for row in await conn.execute_fetchall(
                 "SELECT kind, revoked_at IS NOT NULL FROM punishments",
             )] == [("warn", 1)]
@@ -1495,12 +1579,12 @@ async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_p
         assert await workers.store.resolve_chat(PEER + 1) is None
         await workers.handle(await ingest(workers, message(text="/ping"), "known"))
         _, payload = await send_one(workers, 822)
-        assert payload["message"] == "На связи." and payload["peer_id"] == PEER
+        assert payload["message"] == "🟢 Я на связи." and payload["peer_id"] == PEER
         assert (await workers.operations.get(7, "sanction")).status is OperationStatus.QUEUED
 
 
 @pytest.mark.parametrize("name,grant,outcome", [
-    ("kick", True, "queued"), ("mute", True, "local"), ("mute", False, "denied"),
+    ("kick", True, "ok"), ("mute", True, "local"), ("mute", False, "denied"),
     ("ban", False, "denied"), ("ban", True, "ok"), ("ban", True, "unknown"),
     ("ban", True, "rebound"), ("ban", True, "rejoined"), ("ban", True, "revoked"),
     ("ban", True, "join_mismatch"), ("ban", True, "rights_lost"),
@@ -1546,15 +1630,17 @@ async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name
                                               reply=Quote(15, "original", PEER, 5)))
         await workers.handle(claim)
         await workers.handle(claim)
-        _, response = await send_one(workers, 123)
         workers.client.answer = members
         if not grant:
-            assert response["message"] == commands.UNAVAILABLE
+            _, response = await send_one(workers, 123)
+            assert response["message"] == commands.EFFECT_DISABLED
             assert not await workers.store.recent_events(chat)
         else:
             event, = await workers.store.recent_events(chat)
             assert event.user_id == 15
             if name == "mute":
+                _, response = await send_one(workers, 123)
+                assert " fixture" in response["message"]
                 mute, = await workers.store.active_punishments(
                     chat, UserRef("vk", 15), kinds=("mute",), now=100,
                 )
@@ -1565,9 +1651,9 @@ async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name
                 assert event.action == "manual:mute"
             else:
                 assert event.action == f"manual:{name}_pending"
-                assert "не подтверждён" in response["message"]
                 operation = await workers.operations.claim(7, ttl_seconds=1)
                 assert operation.operation.method == "messages.removeChatUser"
+                workers.sanctions = executor
                 if name == "ban":
                     subject = UserRef("vk", 15)
                     assert not await workers.store.active_punishments(chat, subject, now=100)
@@ -1614,7 +1700,9 @@ async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name
                             action="chat_invite_user", cmid=8, occurred_at=104,
                         )
                         await workers.handle(await ingest(workers, join, "verified-rejoin"))
-                        pending = await workers.operations.claim(7, ttl_seconds=2)
+                        pending = await workers.operations.claim(
+                            7, ttl_seconds=2, method="messages.removeChatUser",
+                        )
                         assert (pending is None) == (outcome == "join_mismatch")
                         if pending is not None and outcome == "revoked":
                             async with aiosqlite.connect(path) as db:
@@ -1625,6 +1713,26 @@ async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name
                     wire = {"chat_id": PEER - CHAT_BASE, "member_id": 15}
                     kick_count = int(outcome != "rights_lost") + int(outcome == "rejoined")
                     assert writes == [wire] * kick_count
+                    if outcome != "rebound":
+                        _, response = await send_one(workers, 123)
+                        if outcome == "unknown":
+                            assert "не подтвердил результат" in response["message"]
+                        elif outcome != "rights_lost":
+                            assert "заблокирован" in response["message"]
+                            assert "fixture" in response["message"]
+                else:
+                    fallback = workers.client.call
+
+                    async def kick(method, params):
+                        if method == "messages.removeChatUser":
+                            assert params == {"chat_id": PEER - CHAT_BASE, "member_id": 15}
+                            return 1
+                        return await fallback(method, params)
+
+                    workers.client.call = kick
+                    await executor.dispatch_claim(operation)
+                    _, response = await send_one(workers, 123)
+                    assert "исключён" in response["message"] and "fixture" in response["message"]
         assert await workers.operations.claim(7, ttl_seconds=1) is None
 
 
@@ -1708,7 +1816,9 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
         _, prompt = await send_one(workers, [{
             "peer_id": dest_peer, "message_id": 900, "conversation_message_id": 20,
         }])
-        assert "Инцидент" in prompt["message"] and prompt["peer_ids"] == [dest_peer]
+        assert prompt["peer_ids"] == [dest_peer]
+        assert "⚠️ На проверку:" in prompt["message"]
+        assert f"/case {incident.id}" in prompt["message"]
 
         def click(key):
             if separate_log:

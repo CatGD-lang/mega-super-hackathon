@@ -24,6 +24,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from html import escape
 
 from app.analysis.base import AnalysisInput, Finding, Verdict, VerdictAction, aggregate
 from app.analysis.manager import AnalysisContext, AnalysisManager
@@ -51,7 +52,8 @@ from app.services.strikes import (
     format_duration,
     render_template,
 )
-from app.texts import ru
+from app.texts import labels, ru
+from app.utils.duration import normalize_punishment_duration
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +225,11 @@ class ModerationService:
             # Не удаляем и не наказываем: анализ не дал ответа. Но и молча
             # не пропускаем — отдаём админам на ручную проверку.
             return await self._review_outcome(
-                chat, request, verdict, actions, ru.REVIEW_DEGRADED_NOTIFY
+                chat,
+                request,
+                verdict,
+                actions,
+                self._review_text(request, verdict, template=ru.REVIEW_DEGRADED_NOTIFY),
             )
 
         if request.is_edit and chat.edit_policy == "delete" and request.message_id is not None:
@@ -266,25 +272,31 @@ class ModerationService:
             self._add_delete(actions, request)
 
         warning_recorded = False
-        if decision.punishment is not Punishment.NONE:
+        if decision.punishment is not Punishment.NONE and request.user_id is not None:
             actions.append(self._strike_action(request, decision))
-            if request.user_id is not None:
-                warning_recorded = await self._add_warning(chat, request, verdict, decision)
+            warning_recorded = await self._add_warning(chat, request, verdict, decision)
 
-        if decision.punishment is Punishment.NONE:
-            notify_text = self._review_text(request, verdict)
-        else:
-            notify_text = self._strike_text(request, verdict, decision, policy)
+        notify_text = self._review_text(request, verdict, template=ru.AUTO_MODERATION_NOTIFY)
         notify = self._notify(request, chat, notify_text)
         if notify is not None:
             actions.append(notify)
 
         event_id = await self._safe_record(chat, request, verdict, actions)
-        applied = await self._apply(actions, auto_event_id=event_id)
+        # Уведомление остаётся в плане события, но отправляется после результата санкции.
+        applied = await self._apply(
+            actions[:-1] if notify is not None else actions, auto_event_id=event_id
+        )
         sanction_recorded = (
             warning_recorded if decision.punishment is Punishment.WARN
             else any(action.kind.value == decision.punishment.value for action in applied)
         )
+        if notify is not None:
+            if sanction_recorded:
+                notify = replace(notify, text=self._strike_text(request, verdict, decision, policy))
+            elif decision.punishment is not Punishment.NONE:
+                notify = replace(notify, text=f"{notify_text}\n{ru.AUTO_SANCTION_UNCONFIRMED}")
+            actions[-1] = notify
+            await self._apply([notify])
         if request.user_id is not None and sanction_recorded:
             await self._record_punishment(
                 chat.chat_id,
@@ -491,9 +503,9 @@ class ModerationService:
     def _manual_duration(chat: Chat, action: str) -> int:
         """Срок ручной санкции: мут и бан берут настройки чата."""
         if action == review_keys.MUTE:
-            return chat.mute_duration
+            return normalize_punishment_duration(chat.mute_duration)
         if action == review_keys.BAN:
-            return chat.ban_duration
+            return normalize_punishment_duration(chat.ban_duration)
         return 0
 
     # --- ветки ---------------------------------------------------------
@@ -511,8 +523,8 @@ class ModerationService:
         notify = render_template(
             ru.SELF_HARM_NOTIFY,
             chat_id=chat.chat_id,
-            user_id=request.user_id,
-            message_id=request.message_id,
+            author=escape(self._username(request)),
+            message_id=request.message_id if request.message_id is not None else "—",
         )
         actions.append(
             ModerationAction(
@@ -714,7 +726,7 @@ class ModerationService:
     def _username(request: ModerationRequest) -> str:
         if request.username:
             return f"@{request.username}"
-        return str(request.user_id) if request.user_id is not None else "пользователь"
+        return f"ID {request.user_id}" if request.user_id is not None else "«Автор неизвестен»"
 
     @staticmethod
     def _top_rule(verdict: Verdict) -> str | None:
@@ -723,16 +735,22 @@ class ModerationService:
 
     @staticmethod
     def _rules(verdict: Verdict) -> str:
-        return ", ".join(finding.rule_id for finding in verdict.findings) or "нет"
+        reasons = dict.fromkeys(
+            labels.reason_label(finding.rule_id, finding.title, finding.category.value)
+            for finding in verdict.findings
+        )
+        return ", ".join(reasons) or "не указана"
 
-    def _review_text(self, request: ModerationRequest, verdict: Verdict) -> str:
+    def _review_text(
+        self, request: ModerationRequest, verdict: Verdict, *, template: str = ru.REVIEW_NOTIFY
+    ) -> str:
         return render_template(
-            ru.REVIEW_NOTIFY,
+            template,
             chat_id=request.chat_id,
-            message_id=request.message_id,
-            user_id=request.user_id,
+            message_id=request.message_id if request.message_id is not None else "—",
+            author=escape(self._username(request)),
             score=verdict.score,
-            rules=self._rules(verdict),
+            rules=escape(labels.clip(self._rules(verdict), 1000)),
         )
 
     def _strike_text(
@@ -744,9 +762,9 @@ class ModerationService:
     ) -> str:
         top = verdict.top_finding
         reason = (
-            render_template(ru.STRIKE_REASON, title=top.title, rule_id=top.rule_id)
+            escape(labels.reason_label(top.rule_id, top.title, top.category.value))
             if top
-            else "нарушение"
+            else "не указана"
         )
         templates = {
             Punishment.WARN: ru.WARN_TEXT,
@@ -757,7 +775,7 @@ class ModerationService:
         template = templates.get(decision.punishment, ru.WARN_TEXT)
         return render_template(
             template,
-            username=self._username(request),
+            username=escape(self._username(request)),
             reason=reason,
             count=decision.warnings_after,
             limit=policy.max_warnings,

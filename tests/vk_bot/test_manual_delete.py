@@ -5,9 +5,10 @@ import asyncio
 import pytest
 
 from app.db.vk_storage.operations import OperationStatus, SQLiteOperations
+from app.texts import ru
 from app.vk import runner
 from app.vk.domain.buttons import ButtonRegistry
-from app.vk.domain.commands import UNAVAILABLE
+from app.vk.domain.commands import EFFECT_DISABLED
 from app.vk.domain.effects import EffectCapabilities, SanctionExecutor
 from app.vk.domain.membership import Directory
 from app.vk.domain.router import Router
@@ -86,7 +87,7 @@ async def test_dm_reports_each_confirmed_result(tmp_path, monkeypatch, fault):
         if fault in {"grant", "foreign-peer"}:
             assert not sql(path, "SELECT 1 FROM vk_operations WHERE method='messages.delete'")
             response = pending(path)[0][2]["message"]
-            assert (response == UNAVAILABLE) if fault == "grant" else ("/dm" in response)
+            assert response == (EFFECT_DISABLED if fault == "grant" else ru.MANUAL_DM_NEEDS_REPLY)
             return
         if fault == "rights-lost":
             actor_admin = False

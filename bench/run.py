@@ -1,4 +1,4 @@
-"""Бенч-харнесс чтений дашборда «Щит-Контур».
+"""Бенч-харнесс чтений дашборда Phylax Chat Manager.
 
 Меряем p50/p95/p99 горячих запросов (``list_chats`` / ``list_events`` /
 ``dashboard_stats``) на готовой базе. Сейчас реально исполняется SQLite
@@ -276,7 +276,7 @@ def _config_for_args(args: argparse.Namespace) -> SyntheticConfig:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench.run",
-        description="Бенчмарк чтений дашборда «Щит-Контур» на синтетических данных.",
+        description="Бенчмарк чтений дашборда Phylax Chat Manager на синтетических данных.",
     )
     parser.add_argument("--profile", choices=sorted(_PROFILES), default="smoke")
     parser.add_argument("--backend", choices=("sqlite", "pg"), default="sqlite")

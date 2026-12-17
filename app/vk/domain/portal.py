@@ -14,7 +14,10 @@ from typing import Final, TypeVar
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox
 from app.db.vk_storage.scoped import ChatRef
+from app.services import portal_identity
+from app.services.branding import DEFAULT_NAME
 from app.services.portal import CONNECT_CODE_TTL, MAX_ORGS_PER_OWNER
+from app.texts import ru
 from app.utils.settings import DEFAULT_SITE_URL
 from app.vk.domain.buttons import ButtonSelection, Choice, _actor, _positive, is_dm
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
@@ -23,6 +26,7 @@ from app.vk.transport.events import CHAT_BASE, Event, IncomingMessage
 _START_CHOICES: Final = (
     Choice("Создать организацию", "create"),
     Choice("Получить код подключения", "code"),
+    Choice(portal_identity.BUTTON_TEXT, "link_identity"),
 )
 _T = TypeVar("_T")
 
@@ -53,7 +57,7 @@ class VerifiedAdder:
 
 
 class PortalStore:
-    """The only VK portal writes are authenticated DM choices and verified bot additions.
+    """VK portal writes require authenticated DM choices or verified chat authority.
 
     Organization ownership is a VK principal (independent of community); chat
     linking is separately scoped to the community that observed the addition.
@@ -99,7 +103,7 @@ class PortalStore:
         ).fetchone()
 
     async def start(
-        self, event: IncomingMessage, chat: ChatRef, *, project_name: str = "Щит-Контур",
+        self, event: IncomingMessage, chat: ChatRef, *, project_name: str = DEFAULT_NAME,
     ) -> PortalReply | None:
         if not isinstance(event, IncomingMessage) or not self._chat_in_event(event, chat):
             return None
@@ -110,7 +114,7 @@ class PortalStore:
         if not await self._run(lambda conn: self._chat_row(conn, chat) is not None):
             return None
         if chat.peer_kind == "conversation":
-            return PortalReply(event.native_peer_id, f"{project_name} — бот модерации.")
+            return PortalReply(event.native_peer_id, ru.START_PLAIN.format(project_name=project_name))
         return PortalReply(
             event.native_peer_id,
             f"{project_name} — панель модерации\n\nВаш VK ID: {event.native_author_id}\n"
@@ -158,6 +162,16 @@ class PortalStore:
             return replace(reply, _claim=claim) if reply.sensitive else None
 
         def choose(conn: sqlite3.Connection, now: int) -> PortalReply | None:
+            if choice.action == "link_identity":
+                # This code proves the VK sender, not ownership or membership of an org.
+                if claim is None:
+                    return None
+                code = portal_identity.issue_in_transaction(conn, "vk", actor_id, now)
+                if code is None:
+                    return PortalReply(actor_id, "Подождите несколько секунд и повторите.")
+                return PortalReply(
+                    actor_id, portal_identity.dm_text(code, actor_id), sensitive=True,
+                )
             orgs = conn.execute(
                 "SELECT id, name FROM portal_orgs WHERE owner_platform = 'vk' "
                 "AND owner_telegram_id = ? ORDER BY created_at, id LIMIT ?",
@@ -235,6 +249,66 @@ class PortalStore:
                 sensitive=True,
             )
         return PortalReply(actor_id, "Не удалось выдать код. Попробуйте ещё раз через /start.")
+
+    async def connect_conversation(
+        self, claim: InboxClaim, chat: ChatRef, org_id: int, *, title: str | None,
+    ) -> tuple[str, ...]:
+        """Called by the VK-only command after fresh provider admin and membership checks."""
+        event = claim.event
+        if (
+            not isinstance(event, IncomingMessage) or not _actor(event.native_author_id)
+            or chat.peer_kind != "conversation" or event.native_peer_id <= CHAT_BASE
+            or not self._chat_in_event(event, chat) or claim.group_id != chat.bot_id
+            or claim.peer_id != chat.native_peer_id or not _positive(org_id)
+        ):
+            return ()
+
+        def bind(conn: sqlite3.Connection) -> tuple[str, ...]:
+            now = self._clock()
+            if (now >= claim.received_at + REPLY_TTL
+                    or not SQLiteInbox.owns_in_transaction(conn, now, claim)):
+                return ()
+            chat_row = self._chat_row(conn, chat)
+            if chat_row is None:
+                return ()
+            # The VK sender must own the destination through their registered account,
+            # either as the primary VK ID or through an explicitly linked login alias.
+            owner = conn.execute(
+                """SELECT 1 FROM portal_orgs o
+                   JOIN portal_members m ON m.org_id = o.id AND m.platform = o.owner_platform
+                       AND m.telegram_id = o.owner_telegram_id AND m.role_key = 'owner'
+                   JOIN portal_accounts a ON a.platform = m.platform
+                       AND a.telegram_id = m.telegram_id
+                   WHERE o.id = ? AND ((a.platform = 'vk' AND a.telegram_id = ?) OR EXISTS (
+                       SELECT 1 FROM portal_identity_links l
+                       WHERE l.platform = 'vk' AND l.user_id = ?
+                         AND l.account_platform = a.platform AND l.account_id = a.telegram_id
+                   ))""",
+                (org_id, event.native_author_id, event.native_author_id),
+            ).fetchone()
+            if owner is None:
+                return ("Права в беседе VK подтверждены, но этот VK-профиль не найден среди "
+                        "способов входа владельца выбранной организации. Проверьте VK ID "
+                        "в кабинете и номер в команде. Если кабинета ещё нет, напишите "
+                        "/start сообществу в личные сообщения.",)
+            if chat_row["org_id"] not in (None, org_id):
+                return ("Беседа уже подключена к другой организации. Перенос недоступен.",)
+            conn.execute(
+                "UPDATE chats SET org_id = ?, title = COALESCE(?, title), updated_at = ? "
+                "WHERE platform = 'vk' AND chat_id = ?",
+                (org_id, title, int(now), chat.chat_id),
+            )
+            conn.execute(
+                "INSERT INTO message_feed_groups(platform, chat_id) VALUES ('vk', ?) "
+                "ON CONFLICT(platform, chat_id) DO NOTHING", (chat.chat_id,),
+            )
+            reply = ("Беседа подключена. Обновите сайт: она появится в чатах организации. "
+                     "В ленту попадут новые сообщения, которые получает бот.",)
+            if not ReplyQueue.complete_in_transaction(conn, now, claim, reply):
+                raise RuntimeError("VK chat connection lost its inbox claim")
+            return ()
+
+        return await self._run(bind, write=True)
 
     async def link_chat(self, chat: ChatRef, adder: VerifiedAdder) -> int | None:
         """Record only the first verified human adder, preferring their latest VK org."""

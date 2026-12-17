@@ -18,6 +18,7 @@ from app.vk.domain.effects import (
     verifies_pin,
 )
 from app.vk.domain.feed_actions import ACTIONS, ActionPlan, ActionResult, FeedAction
+from app.vk.domain.feed_grants import FeedGrantObserver
 from app.vk.domain.membership import Directory, Guard, MethodClient, is_human
 from app.vk.transport.errors import VkAuthError, VkError
 from app.vk.transport.events import CHAT_BASE
@@ -33,11 +34,13 @@ class FeedEffects:
     def __init__(
         self, client: MethodClient, directory: Directory, *, bot_id: int,
         capabilities: Callable[[ChatRef], EffectCapabilities] | None = None,
+        live_grants: FeedGrantObserver | None = None,
     ) -> None:
         self._client = client
         self._directory = directory
         self._bot_id = bot_id
         self._capabilities = capabilities
+        self._live_grants = live_grants
 
     def _supported(self, chat: ChatRef, org_id: int, action: str) -> bool:
         if self._capabilities is None or action == "unpin" or action not in ACTIONS:
@@ -61,9 +64,13 @@ class FeedEffects:
             message = MessageRef(chat, task.message_id)
         except ScopeError:
             return ActionResult("failed", "forbidden")
-        if not self._supported(chat, task.org_id, action):
+        explicit = self._supported(chat, task.org_id, action)
+        if not explicit and (self._live_grants is None or not await self._live_grants.allows(
+            chat, task.org_id, action,
+        )):
             return _UNSUPPORTED
         target = UserRef("vk", uid)
+        original = None
         if action not in _RELEASE:
             try:
                 obj = await self._client.call("messages.getByConversationMessageId", {
@@ -75,16 +82,26 @@ class FeedEffects:
                 return _NO_RIGHTS  # No mutation attempted.
             if not verifies_message(obj, message, target):
                 return _NO_RIGHTS
+            original = obj["items"][0]
             if action in _TARGET:
                 if await self._directory.guard_target(
-                    chat, target, kick=action in {"kick", "ban"},
+                    chat, target, kick=action in {"kick", "ban"}, for_connection=not explicit,
                 ) is not Guard.ALLOWED:
                     return _NO_RIGHTS
-            elif not await self._directory.verify_bot_admin(chat):
+            elif not await self._directory.verify_bot_admin(chat, for_connection=not explicit):
                 return _NO_RIGHTS
+            if not explicit and action in {"delete", "mute", "pin"}:
+                delete, pin = await self._directory.panel_acl(chat)
+                if not (pin if action == "pin" else delete):
+                    return _NO_RIGHTS
 
         def check(conn, now):
-            if _chat(conn, chat) is None or not self._supported(chat, task.org_id, action):
+            if _chat(conn, chat) is None or not (
+                self._supported(chat, task.org_id, action)
+                if explicit else self._live_grants is not None and self._live_grants.allows_in_transaction(
+                    conn, now, chat, task.org_id, action,
+                )
+            ):
                 return False
             if action in _TARGET and conn.execute(
                 "SELECT 1 FROM immunities WHERE platform='vk' AND chat_id=? AND user_id=? "
@@ -110,7 +127,7 @@ class FeedEffects:
                     data = await self._client.call("messages.pin", {
                         "peer_id": task.peer_id, "cmid": task.message_id,
                     })
-                    confirmed = verifies_pin(data, message, target)
+                    confirmed = verifies_pin(data, message, target, original=original)
                 elif action == "delete":
                     data = await self._client.call("messages.delete", {
                         "peer_id": task.peer_id, "cmids": [task.message_id], "delete_for_all": 1,

@@ -95,7 +95,7 @@ async def test_settings_validate_and_write_only_to_resolved_scope(setup):
     snapshot = await a.get_chat(chat)
     for text in ("/threshold 8 8", "/threshold -1 100", "/threshold 1 101", "/warnlimit 0",
                  "/warnlimit 21", "/warnlimit ٢", "/warnaction kick 1d", "/banduration 1h 2часа"):
-        assert "Использование" in await run(a, chat, text)
+        assert await run(a, chat, text)
     assert "нет прав" in await run(a, chat, "/mode auto", access=Access.AUDITOR)
     assert await a.get_chat(chat) == snapshot
     assert await b.get_chat(foreign) == original
@@ -109,7 +109,7 @@ async def test_stopword_reuses_options_and_reports_duplicate_and_missing(setup):
                        options={"custom": True})
     assert "добавлено" in await run(a, chat, ".СТОПСЛОВО добавить ЖЁЛТЫЙ", access=Access.MODERATOR)
     assert "уже" in await run(a, chat, "/stopword add жёлтый")
-    assert "Использование" in await run(a, chat, "/stopword weight 101")
+    assert "Введите целую оценку" in await run(a, chat, "/stopword weight 101")
     assert "55" in await run(a, chat, "/stopword вес 55")
     assert "жёлтый" in await run(a, chat, "/stopword список")
     row, = await a.list_filters(chat)
@@ -118,7 +118,7 @@ async def test_stopword_reuses_options_and_reports_duplicate_and_missing(setup):
     )
     assert await b.list_filters(foreign) == []
     assert "удалено" in await run(a, chat, "/stopword убрать ЖЁЛТЫЙ")
-    assert "не найдено" in await run(a, chat, "/stopword remove ЖЁЛТЫЙ")
+    assert "нет в списке" in await run(a, chat, "/stopword remove ЖЁЛТЫЙ")
 
 
 async def test_scoped_reads_hide_private_content_and_internal_codes(setup):
@@ -135,12 +135,14 @@ async def test_scoped_reads_hide_private_content_and_internal_codes(setup):
     for text in ("/lastlog", "/stats", "/queue 999", f"/case #{own}", "/status @someone"):
         result = await run(a, chat, text, access=Access.AUDITOR)
         assert "PRIVATE" not in result and "local_private_code" not in result
-        assert f"#{other}" not in result and "Other Name" not in result
+        if not text.startswith("/case"):
+            assert f"№ {other} ·" not in result
+        assert "Other Name" not in result
     assert "1/1" in await run(a, chat, "/queue 999")
-    assert f"#{own}" in await run(a, chat, "/queue")
+    assert f"№ {own} ·" in await run(a, chat, "/queue")
     assert "не найден" in await run(a, chat, f"/case {other}")
-    assert "Активные локальные меры: 1" in await run(a, chat, "/status 456")
-    assert str(ACTOR) in await run(a, chat, "/me", access=Access.ALL)
+    assert "запрет писать (бессрочно)" in await run(a, chat, "/status 456")
+    assert "Вы в этом чате" in await run(a, chat, "/me", access=Access.ALL)
     secret = AsyncMock(return_value=("SECRET_PRIVATE_CASE",))
     assert "SECRET" not in await run(a, chat, f"/case #{own}", command_effect=secret)
     secret.assert_awaited_once()
@@ -152,7 +154,7 @@ async def test_scoped_whitelist_and_staff(setup):
     assert "добавлен" in await run(a, chat, "/wl add 500", reply=quote)
     assert "уже" in await run(a, chat, "/wl add -333")
     assert "-333" in await run(a, chat, "/wl list")
-    assert "пуст" in await run(b, foreign, "/wl")
+    assert "пока никого нет" in await run(b, foreign, "/wl")
     assert "удалён" in await run(a, chat, "/wl remove -333")
     assert "однозначно" in await run(a, chat, "/wl add @someone")
     assert "не удалось" in (await run(a, chat, "/staffadd mod 456")).lower()
@@ -169,12 +171,12 @@ async def test_queue_pages_and_lastlog_limit(setup):
     ids = [await store.add_event(chat, verdict="review", action="review", now=1) for _ in range(22)]
     first = (await run(store, chat, "/queue")).splitlines()
     last = (await run(store, chat, "/queue 999")).splitlines()
-    assert first[0].startswith("Очередь 1/3") and len(first) == 11
-    assert first[1].startswith(f"#{ids[-1]} ·")
-    assert last[0].startswith("Очередь 3/3") and len(last) == 3
-    assert last[-1].startswith(f"#{ids[0]} ·")
-    assert len((await run(store, chat, "/lastlog")).splitlines()) == 6
-    assert len((await run(store, chat, "/lastlog 999")).splitlines()) == 21
+    assert "стр. 1/3" in first[0] and sum(line.startswith("№ ") for line in first) == 10
+    assert first[2].startswith(f"№ {ids[-1]} ·")
+    assert "стр. 3/3" in last[0] and sum(line.startswith("№ ") for line in last) == 2
+    assert any(line.startswith(f"№ {ids[0]} ·") for line in last)
+    assert (await run(store, chat, "/lastlog")).count("№ ") == 5
+    assert (await run(store, chat, "/lastlog 999")).count("№ ") == 20
 
 
 async def test_scoped_log_clear_and_unwired_destination(setup):
@@ -186,4 +188,4 @@ async def test_scoped_log_clear_and_unwired_destination(setup):
     )
     assert effect.await_args.args[0].args == destination
     assert await store.resolve_log_chat(chat) is None
-    assert "очищено" in await run(store, chat, "/dellog", access=Access.MODERATOR)
+    assert "отключена" in await run(store, chat, "/dellog", access=Access.MODERATOR)

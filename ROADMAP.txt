@@ -6,7 +6,7 @@
 
 ИЗМЕНЕНИЯ В 1.2
 ----------------------------------------------------------------
-Демо-сайт «Щит-Контур» перенесён в репозиторий как подпроект web/:
+Демо-сайт Phylax Chat Manager перенесён в репозиторий как подпроект web/:
 статика сайта лежит в web/site/ без изменения визуала, а web/app.py
 (FastAPI) отдаёт read-only API над реальной data/bot.db (эндпоинты
 /api/health, /api/dashboard, /api/events, /api/quarantine, /api/graph
@@ -164,7 +164,7 @@ bot/
   trainer/                    тренажёр «факт или фейк» (тема №3)
       generate.py, app.py, leaks.py, exercises.json,
       exercises.schema.json, static/
-  web/                        портал «Щит-Контур»: read-write API + статика
+  web/                        портал Phylax Chat Manager: read-write API + статика
       app.py, db_api.py, requirements.txt
       site/                   статика демо-сайта (10 HTML, assets/css/js)
                               + portal.html/portal.js — кабинет организаций
@@ -481,7 +481,7 @@ JSON-правила с импортом/экспортом, иммунитет �
   приведены статусы этапов, добавлен раздел «Текущее состояние»,
   риски R9-R10, регламент коммитов (подробные сообщения + точные
   дата/время с ПК), отмечено устаревание тега v1.0-demo.
-2026-12-11 v1.2 — интеграция демо-сайта «Щит-Контур» с БД бота:
+2026-12-11 v1.2 — интеграция демо-сайта Phylax Chat Manager с БД бота:
   добавлен подпроект web/ (FastAPI, read-only API над data/bot.db +
   статика web/site/ без изменения визуала), docs/WEB_DASHBOARD.md,
   tests/test_web_api.py (15 тестов). Структура, «Текущее состояние»

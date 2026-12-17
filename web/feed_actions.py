@@ -46,6 +46,7 @@ from web.message_feed import (
     _check_chat,
     _feed_punishments,
     _find_chat,
+    _live_vk_actions,
     _vk_action_grants,
 )
 from web.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, csrf_verify, origin_allowed
@@ -176,7 +177,11 @@ def feed_actions_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
             raise HTTPException(404, "сообщение не найдено", headers=_PRIVATE)
         target_user_id = original["user_id"]
         if is_vk:
-            if body.action not in grants.get((chat.bot_id, chat_id, org_id), ()):
+            supported = body.action in grants.get((chat.bot_id, chat_id, org_id), ())
+            if not supported:
+                live = await _live_vk_actions(conn, org_id, chat_id=chat_id)
+                supported = body.action in live.get((chat.bot_id, chat_id), ())
+            if not supported:
                 raise HTTPException(403, "действие недоступно", headers=_PRIVATE)
             if not isinstance(target_user_id, int) or not 0 < target_user_id < CHAT_BASE or (
                 actor_platform == "vk" and actor_id == target_user_id

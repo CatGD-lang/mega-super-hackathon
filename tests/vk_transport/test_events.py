@@ -51,6 +51,14 @@ def test_messages_are_scoped_by_group_peer_kind_and_cmid():
     assert normalize(update(from_id=-GROUP), update(out=1)) == ()
 
 
+def test_outgoing_feed_echo_requires_a_message_from_this_community():
+    assert normalize(
+        update("message_reply", from_id=-GROUP - 1),
+        update("message_reply", from_id=7),
+        update("message_reply", from_id=-GROUP, action={"type": "chat_title_update"}),
+    ) == ()
+
+
 def test_known_bot_edits_use_revision_and_unknown_inbound_edits_are_ignored():
     one, two, three = normalize(
         update("message_edit", from_id=-GROUP, update_time=200, text="one"),

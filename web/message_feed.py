@@ -23,7 +23,9 @@ from app.services.feed_delivery import TOKEN_ENV, TOKEN_HEADER, WEBHOOK_PATH
 from app.services.feed_media import media_extension, safe_extension
 from app.services.feed_policy import RETENTION_SECONDS
 from app.services.feed_punishments import active_punishments
+from app.utils.settings import load_local_config, local_value
 from app.vk.config import ENV_FEED_WEBHOOK_SECRET, ENV_GROUP_ID
+from app.vk.domain.feed_grants import ACTION_COLUMNS, LIVE_GRANTS, live_window, panel_actions
 from web import db_api
 from web.security import SESSION_COOKIE, origin_allowed
 
@@ -34,6 +36,8 @@ _WEBHOOK_MAX_BYTES = 1024
 _WEBHOOK_MAX_PER_SECOND = 256
 _FEED_REFRESH_INTERVAL = 1
 _FEED_KEEPALIVE_INTERVAL = 15
+# Display only: the VK worker still saves its own messages for future use.
+_SHOW_VK_BOT_MESSAGES = False
 _PRIVATE = {
     "Cache-Control": "private, no-store",
     "Cross-Origin-Resource-Policy": "same-origin",
@@ -76,6 +80,18 @@ def _vk_action_grants(grants: VkFeedGrants | None) -> dict[tuple[int, int, int],
     }
 
 
+async def _live_vk_actions(
+    conn: aiosqlite.Connection, org_id: int, *, chat_id: int | None = None,
+) -> dict[tuple[int, int], frozenset[str]]:
+    now = time.time()
+    scope = " AND v.chat_id=?" if chat_id is not None else ""
+    async with conn.execute(
+        f"SELECT v.bot_id,v.chat_id,{ACTION_COLUMNS} {LIVE_GRANTS} AND v.org_id=?{scope}",
+        (*live_window(now), org_id, *((chat_id,) if chat_id is not None else ())),
+    ) as cursor:
+        return {(row[0], row[1]): panel_actions(*row[2:]) for row in await cursor.fetchall()}
+
+
 class FeedEvent(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -101,6 +117,12 @@ class _FeedChat:
     @property
     def entry_scope(self) -> tuple[str, int, int]:
         return self.platform, self.chat_id, self.org_id
+
+    @property
+    def hidden_author(self) -> int | None:
+        if not _SHOW_VK_BOT_MESSAGES and self.platform == "vk" and self.bot_id:
+            return -self.bot_id
+        return None
 
 
 async def _authorize(conn: aiosqlite.Connection, request: Request) -> tuple[dict[str, Any], int]:
@@ -164,6 +186,18 @@ async def _feed_items(conn, rows, chat: _FeedChat, now: int) -> list[dict]:
     punishments = await _feed_punishments(
         conn, chat, {row["user_id"] for row in rows if row["user_id"] is not None}, now=now,
     )
+    names = {}
+    if chat.platform == "vk":
+        users = {row[field] for row in rows for field in ("user_id", "reply_to_user_id")
+                 if row[field] is not None}
+        if users:
+            marks = ",".join("?" for _ in users)
+            async with conn.execute(
+                f"""SELECT user_id, full_name FROM vk_feed_names WHERE bot_id = ? AND org_id = ?
+                    AND user_id IN ({marks}) AND checked_at > ? AND full_name IS NOT NULL""",
+                (chat.bot_id, chat.org_id, *users, now - RETENTION_SECONDS),
+            ) as cur:
+                names = dict(await cur.fetchall())
     items = []
     for row in rows:
         item = dict(row)
@@ -173,8 +207,12 @@ async def _feed_items(conn, rows, chat: _FeedChat, now: int) -> list[dict]:
         item["media_kind"] = mime.split("/", 1)[0] if mime in _INLINE else None
         item["chat_id"] = str(chat.chat_id)
         item["punishments"] = punishments.get(item["user_id"], {})
-        for field in ("user_id", "reply_to_user_id"):
+        for field, name_field in (
+            ("user_id", "full_name"), ("reply_to_user_id", "reply_to_full_name"),
+        ):
             if item[field] is not None:
+                if item[field] in names:
+                    item[name_field] = names[item[field]]
                 item[field] = str(item[field])
         item["media_url"] = (
             f"/api/message-feed/chats/{chat.chat_id}/messages/{item['message_id']}/media"
@@ -184,7 +222,16 @@ async def _feed_items(conn, rows, chat: _FeedChat, now: int) -> list[dict]:
             item["media_url"] += f"?edit_id={item['edit_id']}"
         if chat.platform == "vk":
             item["platform"] = "vk"
-            item["message_url"] = None  # No verified VK message deeplink contract yet.
+            if chat.bot_id and item["user_id"] == str(-chat.bot_id):
+                item["full_name"] = "Бот VK"
+                item["is_own_bot"] = True
+            if chat.bot_id and item["reply_to_user_id"] == str(-chat.bot_id):
+                item["reply_to_full_name"] = "Бот VK"
+            item["message_url"] = None  # The bot's VK peer is not the viewer's chat ID.
+            if not item["edited"]:
+                item["feed_url"] = db_api.vk_original_url(
+                    chat.org_id, chat.chat_id, item["message_id"], item["created_at"],
+                )
             for field in ("message_id", "reply_to_message_id", "edit_id"):
                 if item[field] is not None and abs(item[field]) > _MAX_JS_ID:
                     item[field] = str(item[field])
@@ -212,8 +259,9 @@ def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
     router = APIRouter(prefix="/api")
     grants = _vk_action_grants(vk_grants)
     tg_secret = os.getenv(TOKEN_ENV, "").strip().encode()
-    vk_secret = os.getenv(ENV_FEED_WEBHOOK_SECRET, "").strip().encode()
-    group = os.getenv(ENV_GROUP_ID, "").strip()
+    module = load_local_config()
+    vk_secret = local_value(module, os.environ, ENV_FEED_WEBHOOK_SECRET).encode()
+    group = local_value(module, os.environ, ENV_GROUP_ID)
     vk_bot_id = int(group) if group.isascii() and group.isdecimal() and len(group) <= 19 else 0
     if tg_secret == vk_secret or not 0 < vk_bot_id <= _MAX_ID:
         # Don't allow VK to authenticate with the legacy Telegram credential.
@@ -352,9 +400,11 @@ def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
                                     f"""{_SELECT_ENTRIES}
                                     WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ?
                                       AND f.message_id = ?
-                                      AND f.edit_id = ? AND f.created_at > ?""",
+                                      AND f.edit_id = ? AND f.created_at > ?
+                                      AND (? IS NULL OR f.user_id IS NOT ?)""",
                                     (*chat.entry_scope, event.message_id, event.edit_id,
-                                     now - RETENTION_SECONDS),
+                                      now - RETENTION_SECONDS, chat.hidden_author,
+                                      chat.hidden_author),
                                 ) as cur:
                                     rows = await cur.fetchall()
                                 items = await _feed_items(conn, rows, chat, now)
@@ -400,11 +450,13 @@ def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
         ) as cur:
             rows = await cur.fetchall()
         items = []
+        live = await _live_vk_actions(conn, org_id) if any(row["platform"] == "vk" for row in rows) else {}
         for row in rows:
             chat_id = str(row["chat_id"])
             item = {"chat_id": chat_id, "title": row["title"] or chat_id}
             if row["platform"] == "vk":
-                actions = grants.get((row["bot_id"], row["chat_id"], org_id), ())
+                key = row["bot_id"], row["chat_id"]
+                actions = grants.get((*key, org_id), frozenset()) | live.get(key, frozenset())
                 item.update(platform="vk", capabilities={"actions": sorted(actions)})
             items.append(item)
         return JSONResponse(
@@ -444,8 +496,9 @@ def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
                 f"""{_SELECT_ENTRIES}
                     WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ?
                       AND f.message_id = ? AND f.created_at = ? AND f.edit_id = 0
-                      AND f.created_at > ?""",
-                (*chat.entry_scope, original_id, original_at, now - RETENTION_SECONDS),
+                       AND f.created_at > ? AND (? IS NULL OR f.user_id IS NOT ?)""",
+                 (*chat.entry_scope, original_id, original_at, now - RETENTION_SECONDS,
+                  chat.hidden_author, chat.hidden_author),
             ) as cur:
                 rows = await cur.fetchall()
             if not rows:
@@ -461,7 +514,7 @@ def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
         now = int(time.time())
         lower = max(now - RETENTION_SECONDS + 1, bucket_start or 0)
         upper = bucket_end if bucket_end is not None else _MAX_ID
-        interval = (*chat.entry_scope, lower, upper)
+        interval = (*chat.entry_scope, lower, upper, chat.hidden_author, chat.hidden_author)
         # Match the dashboard's moderation-event window, not the feed TTL window.
         # EXISTS keeps a feed entry unique even if the message was checked twice.
         checked = ""
@@ -481,7 +534,8 @@ def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
             async with conn.execute(
                 f"""SELECT count(*) FROM message_feed_list f
                     WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ?
-                      AND f.created_at >= ? AND f.created_at < ?
+                       AND f.created_at >= ? AND f.created_at < ?
+                       AND (? IS NULL OR f.user_id IS NOT ?)
                     {checked}""",
                 (*interval, *checked_params),
             ) as cur:
@@ -489,7 +543,8 @@ def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
         async with conn.execute(
             f"""{_SELECT_ENTRIES}
                 WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ?
-                  AND f.created_at >= ? AND f.created_at < ?
+                   AND f.created_at >= ? AND f.created_at < ?
+                   AND (? IS NULL OR f.user_id IS NOT ?)
                   {checked}
                  AND (? IS NULL OR f.message_id < ?)
                  AND (f.created_at, f.message_id, f.edit_id) < (?, ?, ?)
@@ -535,8 +590,10 @@ def message_feed_router(db_path: Path, *, vk_grants: VkFeedGrants | None = None)
         async with conn.execute(
             """SELECT f.media, f.media_type, f.media_extension FROM message_feed_entries f
                WHERE f.platform = ? AND f.chat_id = ? AND f.org_id = ? AND f.message_id = ?
-                 AND f.created_at > ? AND f.media IS NOT NULL AND f.edit_id = ?""",
-            (*chat.entry_scope, message_id, int(time.time()) - RETENTION_SECONDS, edit_id),
+                  AND f.created_at > ? AND f.media IS NOT NULL AND f.edit_id = ?
+                  AND (? IS NULL OR f.user_id IS NOT ?)""",
+             (*chat.entry_scope, message_id, int(time.time()) - RETENTION_SECONDS, edit_id,
+              chat.hidden_author, chat.hidden_author),
         ) as cur:
             row = await cur.fetchone()
         if row is None:

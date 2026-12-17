@@ -1,4 +1,4 @@
-"""Чтение данных бота из SQLite для веб-дашборда «Щит-Контур».
+"""Чтение данных бота из SQLite для веб-дашборда Phylax Chat Manager.
 
 Модуль только читает базу (``PRAGMA query_only = ON``) и отдаёт простые
 JSON-сериализуемые структуры. Никакой бизнес-логики модерации здесь нет:
@@ -25,8 +25,8 @@ from urllib.parse import urlencode
 import aiosqlite
 
 from app.db.cursor import decode_after, encode_after
-from app.db.database import DEFAULT_DB_PATH
 from app.services.feed_policy import RETENTION_SECONDS
+from app.utils.settings import database_path_setting, load_local_config
 from web.moderation_view import js_safe_id, platform_view
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -65,16 +65,12 @@ _TABLES_FOR_HEALTH = (
 
 
 def default_db_path() -> Path:
-    """Путь к БД: ``DATABASE_PATH`` из окружения либо ``data/bot.db`` проекта.
+    """Общий ``DATABASE_PATH`` из config.py, окружения или по умолчанию.
 
     Относительный путь трактуется от корня репозитория (как у бота при
     запуске из корня), а не от текущего каталога процесса.
     """
-    raw = os.environ.get("DATABASE_PATH")
-    if raw:
-        path = Path(raw).expanduser()
-        return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
-    return DEFAULT_DB_PATH
+    return (PROJECT_ROOT / database_path_setting(load_local_config(), os.environ)).resolve()
 
 
 @asynccontextmanager
@@ -428,11 +424,9 @@ async def list_quarantine(
         item = _event_row(row, quarantine=True)
         created_at = item.pop("feed_created_at")
         if created_at is not None:
-            query = urlencode({
-                "org_id": item["org_id"], "chat_id": item["chat_id"],
-                "message_id": item["message_id"], "created_at": created_at,
-            })
-            item["feed_url"] = f"/messages.html?{query}"
+            item["feed_url"] = vk_original_url(
+                item["org_id"], item["chat_id"], item["message_id"], created_at,
+            )
         items.append(item)
     next_cursor = None
     if has_more and items:
@@ -443,6 +437,13 @@ async def list_quarantine(
         "items": items,
         "next_cursor": next_cursor,
     }
+
+
+def vk_original_url(org_id: int, chat_id: int | str, message_id: int | str, created_at: int) -> str:
+    query = urlencode({
+        "org_id": org_id, "chat_id": chat_id, "message_id": message_id, "created_at": created_at,
+    })
+    return f"/messages.html?{query}"
 
 
 async def dashboard_stats(

@@ -235,7 +235,7 @@ def telegram_error_text(exc: TelegramAPIError) -> str:
         return ru.MANUAL_TG_NO_RIGHTS
     if "user not found" in low or "participant" in low:
         return ru.MANUAL_TG_NOT_FOUND
-    return ru.MANUAL_TG_ERROR.format(error=html.escape(raw))
+    return ru.MANUAL_TG_ERROR
 
 
 async def _call(method: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> Any:

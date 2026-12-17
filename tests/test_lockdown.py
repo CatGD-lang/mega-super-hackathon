@@ -157,6 +157,20 @@ async def test_rooff_without_saved_state_sets_defaults(db: aiosqlite.Connection)
     assert bot.permissions == DEFAULT_PERMISSIONS
 
 
+async def test_rooff_with_corrupt_saved_permissions_reports_defaults(
+    db: aiosqlite.Connection,
+) -> None:
+    bot = FakeBot(permissions=LOCKED_PERMISSIONS)
+    repo = LockdownRepository(db)
+    await repo.put(CHAT_ID, RO, until=None, now=1, permissions_json="{")
+
+    text = await LockdownService(bot, db).open_chat(CHAT_ID, moderator_id=ADMIN)
+
+    assert text == texts.RO_OFF_DEFAULT
+    assert bot.permissions == DEFAULT_PERMISSIONS
+    assert await repo.get(CHAT_ID, RO) is None
+
+
 async def test_ro_state_survives_restart_and_expires_at_startup(
     db: aiosqlite.Connection,
 ) -> None:
@@ -203,7 +217,7 @@ async def test_ro_bad_duration_changes_nothing(db: aiosqlite.Connection) -> None
     await cmd_ro(FakeMessage("/ro abc"), CommandObject(args="abc"), bot, db, None, Access.ADMIN)
 
     assert bot.calls == []
-    assert bot.sent and bot.sent[0].startswith("Не понял срок")
+    assert bot.sent and bot.sent[0].startswith("Укажите срок от 1 минуты до 366 дней")
 
 
 # --- /kickall и /kickalloff --------------------------------------------------
@@ -219,7 +233,7 @@ async def test_raid_kicks_newbie_and_counts(db: aiosqlite.Connection) -> None:
     assert result.kicked
     assert bot.of("ban_chat_member") == [((CHAT_ID, NEWBIE), {})]
     assert bot.of("unban_chat_member") == [((CHAT_ID, NEWBIE), {"only_if_banned": True})]
-    assert "всего: 1" in (result.text or "")
+    assert "Всего исключено: 1" in (result.text or "")
     assert await service.stop_raid(CHAT_ID, moderator_id=ADMIN) == texts.RAID_OFF.format(kicked=1)
 
 
@@ -336,7 +350,7 @@ async def test_join_event_handler_kicks_in_raid(db: aiosqlite.Connection) -> Non
     await on_member_joined(event, bot, db)  # type: ignore[arg-type]
 
     assert bot.of("ban_chat_member") == [((CHAT_ID, NEWBIE), {})]
-    assert bot.sent and "всего: 1" in bot.sent[0]
+    assert bot.sent and "Всего исключено: 1" in bot.sent[0]
 
 
 async def test_startup_hook_expires_due_modes(db: aiosqlite.Connection) -> None:

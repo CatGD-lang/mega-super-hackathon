@@ -6,6 +6,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable
+from html import escape
 from pathlib import Path
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
@@ -13,9 +14,11 @@ from app.db.vk_storage.moderation import _chat
 from app.db.vk_storage.operations import Operation, SQLiteOperations, operation_key
 from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.services.rating import RatingSettings, Sanction, score
+from app.texts import rating as texts
 from app.vk.domain.commands import MAX_USER, NOT_FOUND, RatingSetting, TargetArgs
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.membership import Directory, is_human, matches_event
+from app.vk.domain.presentation import actor_name, template
 from app.vk.transport.events import IncomingMessage, MemberChange
 
 JOIN_RATING_PREFIX = "vk-join-rating-v1:"
@@ -39,7 +42,7 @@ def _describe(settings: RatingSettings, available: bool) -> str:
     join = "включён" if settings.join else "выключен"
     status = ("Показ только при первом подтверждённом наблюдении вступления."
               if available else "Доставка подтверждённых первых вступлений VK не поддерживается.")
-    return f"Запрос рейтинга: {lookup}. Показ при вступлении: {join} в настройках. {status}"
+    return template(texts.SETTINGS.format(lookup=lookup, join=join)) + "\n\n" + status
 
 
 def _scores(
@@ -55,8 +58,9 @@ def _scores(
     overall = score(Sanction(*row) for row in conn.execute(
         columns + "WHERE platform = 'vk' AND user_id = ?" + order, (user_id,),
     ))
-    return (f"Рейтинг нарушений · VK ID {user_id}", f"В этой беседе: {local:g}/100",
-            f"По беседам VK: {overall:g}/100", "В расчёте только записанные меры VK.")
+    return (template(texts.CARD.format(
+        who=escape(actor_name(conn, chat, user_id)), local=local, overall=overall, platform=" VK",
+    )),)
 
 
 def _intact_generation(conn: sqlite3.Connection, bot_id: int) -> int | None:
@@ -70,7 +74,7 @@ def _intact_generation(conn: sqlite3.Connection, bot_id: int) -> int | None:
 class ChatRating(_SQLiteStore):
     def __init__(
         self, path: str | Path, *, bot_id: int, directory: Directory | None = None,
-        join_stream: Callable[[ChatRef], bool] | None = None,
+        join_stream: Callable[[ChatRef, int | None], bool] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         super().__init__(path, clock=clock, busy_timeout_ms=5000)
@@ -78,10 +82,10 @@ class ChatRating(_SQLiteStore):
         self._directory = directory
         self._join_stream = join_stream
 
-    def _supports_join(self, chat: ChatRef) -> bool:
+    def _supports_join(self, chat: ChatRef, org_id: int | None) -> bool:
         return (chat.platform == "vk" and chat.bot_id == self._bot_id
                 and chat.peer_kind == "conversation" and self._join_stream is not None
-                and self._join_stream(chat) is True)
+                and self._join_stream(chat, org_id) is True)
 
     def _matches(self, event: IncomingMessage, chat: ChatRef) -> bool:
         return (chat.peer_kind == "conversation" and matches_event(event, chat, self._bot_id)
@@ -108,37 +112,46 @@ class ChatRating(_SQLiteStore):
             return (NOT_FOUND,)
 
         def read(conn: sqlite3.Connection, now: float) -> tuple[str, ...]:
-            settings = _settings(conn, chat)
-            if settings is None or not settings.lookup:
-                return ("Запрос рейтинга в этой беседе выключен.",)
             row = _chat(conn, chat)
             if row is None or row["org_id"] != expected_org:
                 return ()
+            settings = _settings(conn, chat)
+            if settings is None or not settings.lookup:
+                return (texts.DISABLED,)
             return _scores(conn, chat, expected_org, target.user_id)
 
         return await self._run(read, write=False)
 
     async def configure(
-        self, claim: InboxClaim, chat: ChatRef, args: RatingSetting,
+        self, claim: InboxClaim, chat: ChatRef, args: RatingSetting, *,
+        expected_org: int | None = None,
     ) -> tuple[str, ...]:
         event = claim.event
         if (not isinstance(event, IncomingMessage) or claim.peer_id != chat.native_peer_id
                 or claim.group_id != self._bot_id or not self._matches(event, chat)):
             return ()
         if args.key is None:
-            settings = await self._run(lambda conn, now: _settings(conn, chat), write=False)
-            return (_describe(settings, self._supports_join(chat)),) if settings is not None else ()
+            def read(conn: sqlite3.Connection, now: float) -> tuple[str, ...]:
+                row = _chat(conn, chat)
+                settings = _settings(conn, chat)
+                if row is None or row["org_id"] != expected_org or settings is None:
+                    return ()
+                return (_describe(settings, self._supports_join(chat, expected_org)),)
+
+            return await self._run(read, write=False)
         column = {"lookup": "lookup_enabled", "join": "join_enabled"}[args.key]
         if type(args.enabled) is not bool:
             raise ValueError("Invalid VK rating switch")
 
         def write(conn: sqlite3.Connection, now: float) -> None:
             settings = _settings(conn, chat)
-            if settings is None or now >= claim.received_at + REPLY_TTL:
+            row = _chat(conn, chat)
+            if (settings is None or row is None or row["org_id"] != expected_org
+                    or now >= claim.received_at + REPLY_TTL):
                 return
             effective = (RatingSettings(args.enabled, settings.join) if args.key == "lookup"
                          else RatingSettings(settings.lookup, args.enabled))
-            notice = _describe(effective, self._supports_join(chat))
+            notice = _describe(effective, self._supports_join(chat, expected_org))
             if not ReplyQueue.complete_in_transaction(conn, now, claim, (notice,)):
                 return
             conn.execute(
@@ -155,8 +168,7 @@ class ChatRating(_SQLiteStore):
                 or claim.peer_id != chat.native_peer_id or event.action not in _JOINS
                 or not is_human(event.member_id) or self._directory is None
                 or type(event.occurred_at) is not int
-                or not claim.received_at - REPLY_TTL < event.occurred_at <= claim.received_at
-                or not self._supports_join(chat)):
+                or not claim.received_at - REPLY_TTL < event.occurred_at <= claim.received_at):
             return False
         user = UserRef("vk", event.member_id)
         deadline = event.occurred_at + REPLY_TTL
@@ -165,7 +177,7 @@ class ChatRating(_SQLiteStore):
             row = _chat(conn, chat)
             generation = _intact_generation(conn, self._bot_id)
             if (row is None or row["org_id"] is None or generation is None or now >= deadline
-                    or not self._supports_join(chat)
+                    or not self._supports_join(chat, row["org_id"])
                     or not SQLiteInbox.owns_in_transaction(conn, now, claim)):
                 return None
             return row["org_id"], generation
@@ -218,6 +230,6 @@ class ChatRating(_SQLiteStore):
             return False
         row = _chat(conn, chat)
         settings = _settings(conn, chat)
-        return (self._supports_join(chat) and row is not None and row["org_id"] == ids[1]
+        return (self._supports_join(chat, ids[1]) and row is not None and row["org_id"] == ids[1]
                 and settings is not None and settings.join
                 and _intact_generation(conn, op.group_id) == ids[2])

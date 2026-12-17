@@ -374,7 +374,7 @@ async def test_S06_registry_metadata_gates_role_scope_and_throttle(monkeypatch):
     write.assert_not_awaited()
     now[0] += 60
     reply = await call(GROUP, Access.ADMIN, "/mode off --command_spec")
-    assert reply[0].startswith("Использование:")
+    assert "Выберите режим" in reply[0]
     write.assert_not_awaited()
     now[0] += 60
     assert await call(GROUP, Access.ADMIN) == ("saved",)
@@ -387,13 +387,13 @@ async def test_S07_rating_switch_precedes_target_usage():
     enabled = AsyncMock(return_value=False)
     assert await dispatch_command(
         incoming, GROUP, Store(), access=Access.ALL, rating_lookup=enabled, command_effect=effect,
-    ) == ("Запрос рейтинга в этой беседе выключен.",)
+    ) == ("В этом чате отключили просмотр рейтинга через /rating.",)
     enabled.assert_awaited_once_with(incoming, GROUP)
     enabled.return_value = True
     reply = await dispatch_command(
         incoming, GROUP, Store(), access=Access.ALL, rating_lookup=enabled, command_effect=effect,
     )
-    assert reply[0].startswith("Использование: /rating")
+    assert "Чей рейтинг показать?" in reply[0]
     effect.assert_not_awaited()
 
 
@@ -472,7 +472,7 @@ async def route(path, workers, text, *, reply=None):
 
 
 @pytest.mark.parametrize(("present", "expected"), rows(
-    ("S09-current-member", True, "Рейтинг нарушений · VK ID 16"),
+    ("S09-current-member", True, "📊 Рейтинг нарушений · VK ID 16"),
     ("S09-unconfirmed-nick", False, commands.NOT_FOUND),
 ))
 async def test_rating_nickname_requires_current_chat_membership(routed, present, expected):
@@ -489,7 +489,7 @@ async def test_S08_rating_accepts_documented_upper_id_bound(routed):
     path, workers, _ = routed
     members(workers)
     answer, = await route(path, workers, "/rating 4503599627370495")
-    assert answer.startswith("Рейтинг нарушений · VK ID 4503599627370495"), answer
+    assert answer.startswith("📊 Рейтинг нарушений · VK ID 4503599627370495"), answer
 
 
 @pytest.mark.parametrize(("text", "quote"), [
@@ -507,9 +507,10 @@ async def test_S11_S14_rating_settings_disclose_unavailable_join_delivery(routed
     path, workers, _ = routed
     members(workers)
     answer, = await route(path, workers, "/ratingsettings")
-    assert "Запрос рейтинга: включён" in answer and "Показ при вступлении: выключен" in answer
+    assert "Просмотр через /rating: включён" in answer
+    assert "при первом вступлении: выключен" in answer
     answer, = await route(path, workers, "/ratingsettings join on")
-    assert "Показ при вступлении: включён в настройках" in answer
+    assert "Показ при первом вступлении: включён" in answer
     assert "не поддерживается" in answer
 
 
@@ -517,7 +518,7 @@ async def test_S115_rules_are_rendered_as_vk_plain_text(routed):
     path, workers, _ = routed
     members(workers)
     answer, = await route(path, workers, '/setrules <b>Текст</b> и <a href="https://example.com">ссылка</a>')
-    assert "сохранены" in answer
+    assert "Правила опубликованы" in answer
     answer, = await route(path, workers, "/rules")
     assert "Текст и ссылка (https://example.com)" in answer
     assert "<b>" not in answer and "<a " not in answer
@@ -532,9 +533,9 @@ async def test_setrules_usage_includes_current_state(routed, content, state):
     members(workers)
     if content:
         answer, = await route(path, workers, f"/setrules {content}")
-        assert "сохранены" in answer
+        assert "Правила опубликованы" in answer
     answer, = await route(path, workers, "/setrules")
-    assert "Использование: /setrules" in answer and state in answer.casefold(), answer
+    assert "Как опубликовать правила чата" in answer and state in answer.casefold(), answer
 
 
 @pytest.fixture
@@ -561,7 +562,10 @@ def manual_router(routed):
 async def test_unpin_refuses_without_proven_effect_scope(routed, manual_router, reply):
     path, workers, _ = routed
     answer, = await route(path, workers, "/unpin", reply=reply)
-    assert answer.startswith("Снятие закрепа недоступно:")
+    if reply is not None:
+        assert answer.startswith("VK API не позволяет открепить конкретное сообщение")
+    else:
+        assert answer == commands.EFFECT_DISABLED
     assert not sql(path, "SELECT 1 FROM vk_operations WHERE method <> 'messages.send'")
 
 
@@ -612,7 +616,7 @@ async def test_S21_S22_whitelist_repeats_are_distinct(setup):
     assert "уже" in await run(store, chat, "/wl add -16")
     assert not await other.list_whitelist(foreign)
     assert "удалён" in await run(store, chat, "/wl remove -16")
-    assert "нет в белом списке" in await run(store, chat, "/wl remove -16")
+    assert "В белом списке нет участника" in await run(store, chat, "/wl remove -16")
 
 
 @pytest.mark.parametrize("text", rows(
@@ -623,7 +627,7 @@ async def test_S21_S22_whitelist_repeats_are_distinct(setup):
 async def test_stopword_weight_refused_by_service(setup, text):
     store, chat, _, _ = setup
     before = await store.list_filters(chat)
-    assert "Использование: /stopword" in await run(store, chat, text)
+    assert "Введите целую оценку" in await run(store, chat, text)
     assert await store.list_filters(chat) == before
 
 
@@ -633,9 +637,9 @@ async def test_S125_S126_queue_default_page_and_service_clamp(setup):
         await store.add_event(
             chat, verdict="review", action="review", message=MessageRef(chat, idx + 1), now=100,
         )
-    assert (await run(store, chat, "/queue")).startswith("Очередь 1/2 · 11 случаев")
-    assert (await run(store, chat, "/queue 0")).startswith("Очередь 1/2 · 11 случаев")
-    assert (await run(store, chat, "/queue 1234567 ignored")).startswith("Очередь 2/2 · 11 случаев")
+    assert "11 · стр. 1/2" in await run(store, chat, "/queue")
+    assert "11 · стр. 1/2" in await run(store, chat, "/queue 0")
+    assert "11 · стр. 2/2" in await run(store, chat, "/queue 1234567 ignored")
 
 
 @pytest.mark.parametrize("form", rows(("S127-scoped", "{}"), ("S128-scoped", "#{}")))
@@ -643,7 +647,7 @@ async def test_case_lookup_ignores_trailing_text_and_respects_scope(setup, form)
     store, chat, other, foreign = setup
     own = await store.add_event(chat, verdict="review", action="review", now=100)
     unrelated = await other.add_event(foreign, verdict="review", action="review", now=100)
-    assert f"#{own} ·" in await run(store, chat, f"/case {form.format(own)} ignored")
+    assert f"№ {own} ·" in await run(store, chat, f"/case {form.format(own)} ignored")
     assert "не найден" in await run(store, chat, f"/case {form.format(unrelated)} ignored")
 
 
@@ -666,7 +670,7 @@ async def test_S67_S68_report_reason_is_private_and_bounded(routed):
     members(workers)
     reply = Quote(16, "quoted   excerpt", PEER, 5)
     answers = await route(path, workers, "/report private\n  reason " + "x" * 220, reply=reply)
-    assert "Жалоба принята." in answers
+    assert any("Жалоба отправлена." in answer for answer in answers)
     review, = await workers.store.recent_events(chat)
     assert (review.user_id, review.message_id, review.action) == (16, 5, "review")
     stored, = sql(path, "SELECT text FROM incident_texts WHERE event_id=?", (review.id,))

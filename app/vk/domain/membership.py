@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -14,7 +15,7 @@ import aiosqlite
 from app.commands import Access
 from app.db.vk_storage.scoped import ChatRef, ScopedStore, ScopeError, UserRef
 from app.vk.transport.client import JsonValue, VkParam
-from app.vk.transport.errors import VkAuthError, VkError, VkTransientError
+from app.vk.transport.errors import VkApiError, VkAuthError, VkError, VkTransientError
 from app.vk.transport.events import (
     CHAT_BASE,
     ButtonPress,
@@ -27,6 +28,7 @@ from app.vk.transport.events import (
 _PAGE = 200
 _MAX_PAGES = 16
 _MAX_ID = 2**63 - 1
+logger = logging.getLogger(__name__)
 
 
 class MethodClient(Protocol):
@@ -67,6 +69,11 @@ class Member:
 class Conversation:
     state: str | None
     title: str | None
+    owner_id: int | None = None
+    admin_ids: frozenset[int] = frozenset()
+    can_moderate: bool = False
+    can_change_pin: bool = False
+    roles_complete: bool = False
 
 
 class Guard(StrEnum):
@@ -74,6 +81,14 @@ class Guard(StrEnum):
     DENIED = "denied"
     NOT_FOUND = "not_found"
     RETRYABLE = "retryable"
+
+
+class ChatConnection(StrEnum):
+    ALLOWED = "allowed"
+    BOT_ABSENT = "bot_absent"
+    VK_ACCESS_DENIED = "vk_access_denied"
+    ROLE_UNCONFIRMED = "role_unconfirmed"
+    VK_UNVERIFIED = "vk_unverified"
 
 
 class _InvalidMembership(ValueError):
@@ -164,19 +179,27 @@ class Directory:
             and type(action.get("member_id")) is int and action["member_id"] == event.member_id)
 
     async def conversation_state(self, chat: ChatRef) -> Conversation | None:
+        return await self._conversation_state(chat)
+
+    async def _conversation_state(
+        self, chat: ChatRef, *, for_connection: bool = False,
+    ) -> Conversation | None:
         if (
             chat.platform != "vk" or chat.bot_id != self._store.bot_id
             or chat.peer_kind != "conversation" or chat.native_peer_id <= CHAT_BASE
             or await self._store.resolve_chat(chat.native_peer_id) != chat
         ):
             return None
+        params: dict[str, VkParam] = {"peer_ids": [chat.native_peer_id]}
+        if for_connection:
+            params["group_id"] = self._store.bot_id
         try:
-            result = await self._client.call(
-                "messages.getConversationsById", {"peer_ids": [chat.native_peer_id]},
-            )
+            result = await self._client.call("messages.getConversationsById", params)
         except VkAuthError:
             raise
-        except VkError:
+        except VkError as exc:
+            if for_connection:
+                self._log_connection_probe("messages.getConversationsById", exc)
             return None
         if not isinstance(result, dict) or type(result.get("count")) is not int:
             return None
@@ -188,17 +211,89 @@ class Directory:
         if (
             not isinstance(peer, dict) or peer.get("type") != "chat"
             or type(peer.get("id")) is not int or peer["id"] != chat.native_peer_id
-            or not isinstance(settings, dict)
         ):
+            if for_connection:
+                raise _InvalidMembership
+            return None
+        if not isinstance(settings, dict):
             return None
         state, title = settings.get("state"), settings.get("title")
-        if not isinstance(state, str) or state not in {"in", "left", "kicked"}:
+        if not isinstance(state, str) or state not in {"in", "left", "kicked", "out"}:
             state = None
         if not isinstance(title, str) or not title.isprintable() or not 1 <= len(title) <= 256:
             title = None
-        return Conversation(state, title)
+        owner_id = settings.get("owner_id")
+        admins = settings.get("admin_ids")
+        admin_ids = (frozenset(uid for uid in admins if is_human(uid))
+                     if isinstance(admins, list) else frozenset())
+        roles_complete = is_human(owner_id) and isinstance(admins, list) and all(
+            type(uid) is int and -_MAX_ID <= uid < CHAT_BASE and uid != 0 for uid in admins
+        )
+        acl = settings.get("acl")
+        return Conversation(
+            state, title, owner_id if is_human(owner_id) else None, admin_ids,
+            isinstance(acl, dict) and acl.get("can_moderate") is True,
+            isinstance(acl, dict) and acl.get("can_change_pin") is True,
+            roles_complete,
+        )
 
-    async def _snapshot(self, chat: ChatRef) -> dict[int, Member]:
+    async def panel_acl(self, chat: ChatRef) -> tuple[bool, bool]:
+        """Provider ACL of this community: delete others' messages, change pin."""
+        try:
+            current = await self._conversation_state(chat, for_connection=True)
+        except (_InvalidMembership, ScopeError, aiosqlite.Error):
+            return False, False
+        if current is None or current.state != "in":
+            return False, False
+        return current.can_moderate, current.can_change_pin
+
+    @staticmethod
+    def _log_connection_probe(method: str, exc: VkError) -> None:
+        logger.info("VK chat connection: %s failed (%s, api_code=%s)", method,
+                    type(exc).__name__, exc.code if isinstance(exc, VkApiError) else None)
+
+    async def connection_authority(
+        self, event: IncomingMessage, chat: ChatRef,
+    ) -> tuple[ChatConnection, str | None]:
+        """Use native VK roles for linking only; never grant rights to other commands."""
+        actor = event.native_author_id
+        if (not matches_event(event, chat, self._store.bot_id) or chat.peer_kind != "conversation"
+                or not is_human(actor)):
+            return ChatConnection.VK_UNVERIFIED, None
+        try:
+            current = await self._conversation_state(chat, for_connection=True)
+        except _InvalidMembership:
+            return ChatConnection.VK_UNVERIFIED, None
+        state = current.state if current is not None else None
+        title = current.title if current is not None else None
+        if state in {"left", "kicked", "out"}:
+            return ChatConnection.BOT_ABSENT, None
+        native_admin = bool(current and (actor == current.owner_id or actor in current.admin_ids))
+        if state == "in" and native_admin:
+            return ChatConnection.ALLOWED, title
+
+        try:
+            members = await self._snapshot(chat, for_connection=True)
+        except VkAuthError:
+            raise
+        except VkError as exc:
+            self._log_connection_probe("messages.getConversationMembers", exc)
+            if isinstance(exc, VkApiError) and exc.code == 917:
+                return ChatConnection.VK_ACCESS_DENIED, None
+            return ChatConnection.VK_UNVERIFIED, None
+        except (_InvalidMembership, ScopeError, aiosqlite.Error):
+            return ChatConnection.VK_UNVERIFIED, None
+        if state != "in":
+            bot = members.get(-self._store.bot_id)
+            if bot is None or bot.is_message_request:
+                return ChatConnection.VK_UNVERIFIED, None
+        member = members.get(actor)
+        if (member is None or member.is_message_request
+                or not (native_admin or member.admin is True)):
+            return ChatConnection.ROLE_UNCONFIRMED, None
+        return ChatConnection.ALLOWED, title
+
+    async def _snapshot(self, chat: ChatRef, *, for_connection: bool = False) -> dict[int, Member]:
         peer = chat.native_peer_id
         if (
             chat.platform != "vk" or chat.bot_id != self._store.bot_id
@@ -209,10 +304,10 @@ class Directory:
         count = None
         members: dict[int, Member] = {}
         for _ in range(_MAX_PAGES):
-            response = await self._client.call(
-                "messages.getConversationMembers", {"peer_id": peer, "offset": len(members),
-                                                    "count": _PAGE},
-            )
+            params: dict[str, VkParam] = {"peer_id": peer, "offset": len(members), "count": _PAGE}
+            if for_connection:
+                params["group_id"] = self._store.bot_id
+            response = await self._client.call("messages.getConversationMembers", params)
             if not isinstance(response, dict):
                 raise _InvalidMembership
             total, rows = response.get("count"), response.get("items")
@@ -239,6 +334,29 @@ class Directory:
             return None
         try:
             member = (await self._snapshot(chat)).get(user.user_id)
+        except (_InvalidMembership, ScopeError, aiosqlite.Error, VkError):
+            return None
+        return member if member is not None and not member.is_message_request else None
+
+    async def _panel_member(self, chat: ChatRef, member: Member | None) -> Member | None:
+        if member is None or member.is_message_request or member.admin is not None:
+            return member
+        # Some responses omit false is_admin/is_owner flags on regular members.
+        current = await self._conversation_state(chat, for_connection=True)
+        if current is None or current.state != "in":
+            return member
+        owner = member.user_id == current.owner_id
+        admin = member.user_id in current.admin_ids
+        if owner or admin or current.roles_complete:
+            return Member(member.user_id, admin, owner, member.can_kick)
+        return member
+
+    async def panel_member(self, chat: ChatRef, user: UserRef) -> Member | None:
+        try:
+            member = (await self._snapshot(chat, for_connection=True)).get(user.user_id)
+            member = await self._panel_member(chat, member)
+        except VkAuthError:
+            raise
         except (_InvalidMembership, ScopeError, aiosqlite.Error, VkError):
             return None
         return member if member is not None and not member.is_message_request else None
@@ -340,9 +458,9 @@ class Directory:
         except (_InvalidMembership, ScopeError, VkError):
             return Guard.DENIED
 
-    async def verify_bot_admin(self, chat: ChatRef) -> bool:
+    async def verify_bot_admin(self, chat: ChatRef, *, for_connection: bool = False) -> bool:
         try:
-            bot = (await self._snapshot(chat)).get(-self._store.bot_id)
+            bot = (await self._snapshot(chat, for_connection=for_connection)).get(-self._store.bot_id)
             return bot is not None and bot.admin is True and not bot.is_message_request
         except VkAuthError:
             raise
@@ -351,7 +469,7 @@ class Directory:
 
     async def guard_target(
         self, chat: ChatRef, target: UserRef, *, actor: UserRef | None = None,
-        kick: bool = False, rejoin: bool = False,
+        kick: bool = False, rejoin: bool = False, for_connection: bool = False,
     ) -> Guard:
         """Check bot, target and optional moderator in the same new snapshot.
 
@@ -364,7 +482,7 @@ class Directory:
         ):
             return Guard.DENIED
         try:
-            members = await self._snapshot(chat)
+            members = await self._snapshot(chat, for_connection=for_connection)
             bot = members.get(-self._store.bot_id)
             if bot is None or bot.admin is not True or bot.is_message_request:
                 return Guard.DENIED
@@ -375,6 +493,8 @@ class Directory:
             member = members.get(target.user_id)
             if member is None or member.is_message_request:
                 return Guard.NOT_FOUND
+            if for_connection:
+                member = await self._panel_member(chat, member)
             if member.admin is not False or kick and member.can_kick is not True:
                 return Guard.DENIED
             now = int(self._clock())

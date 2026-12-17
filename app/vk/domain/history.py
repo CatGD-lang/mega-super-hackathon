@@ -13,119 +13,64 @@ from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
 from app.db.vk_storage.operations import Operation
 from app.db.vk_storage.scoped import ChatRef, UserRef
 from app.vk.domain.commands import (
-    _VERDICTS,
     ACCESS_DENIED,
     NOT_FOUND,
-    ROLE_LABELS,
     ParsedCommand,
     TargetArgs,
-    _action,
-    _date,
     _display,
-    render_plain,
+    lastlog_entry,
+    render_lastlog,
 )
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue, reply_key
 from app.vk.domain.membership import is_human, matches_event
+from app.vk.domain.presentation import member_card
 from app.vk.transport.events import CHAT_BASE, IncomingMessage
 
 COMMANDS = frozenset({"lastlog", "me", "status"})
 HISTORY_REPLY_PREFIX = "vk-history-v1:"
 _HISTORY_KEY = re.compile(r"(-[0-9]{16}):(none|[1-9][0-9]{0,18}):[a-f0-9]{64}")
 _AUDIT = {"lastlog", "status"}
-_DETAIL_LIMIT = 500
-_RECENT_MEASURES = 5
 
 
-def _lastlog(conn: sqlite3.Connection, chat: ChatRef, org_id: int | None, limit: int) -> list[str]:
+def _lastlog(
+    conn: sqlite3.Connection, chat: ChatRef, org_id: int | None, limit: int,
+) -> tuple[str, ...]:
     # Events are audit metadata: incident-body retention and review expiry do not
-    # apply here. Do not fetch findings, message content or raw rule codes.
+    # apply here. Do not fetch findings or message content. Rule codes are labeled before delivery.
     rows = conn.execute(
-        """SELECT id, created_at, verdict, score, action FROM events
+        """SELECT id, created_at, verdict, score, rule_id, action FROM events
            WHERE platform = 'vk' AND chat_id = ? AND bot_id = ? AND org_id IS ?
            ORDER BY created_at DESC, id DESC LIMIT ?""",
         (chat.chat_id, chat.bot_id, org_id, max(1, min(20, limit))),
     ).fetchall()
-    return ["Журнал беседы:", *(
-        f"#{row['id']} · {_date(row['created_at'])} · "
-        f"{_VERDICTS.get(row['verdict'], 'неизвестный результат')} ({row['score']}) · "
-        f"{_action(row['action'])}" for row in rows
-    )] if rows else ["Журнал пуст."]
-
-
-def _warnings(
-    conn: sqlite3.Connection, scope: tuple[int, int, int | None], now: float, limit: int,
-) -> list[str]:
-    where = """platform = 'vk' AND chat_id = ? AND user_id = ? AND org_id IS ?
-               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"""
-    params = (*scope, now)
-    count = conn.execute(f"SELECT count(*) FROM warnings WHERE {where}", params).fetchone()[0]
-    recent = conn.execute(
-        f"SELECT created_at, expires_at FROM warnings WHERE {where} "
-        "ORDER BY created_at DESC, id DESC LIMIT ?", (*params, _DETAIL_LIMIT),
-    ).fetchall()
-    lines = [f"Активные предупреждения: {count} из {limit}", *(
-        f"• {_date(created)} · до {_date(expires) if expires is not None else 'отмены'}"
-        for created, expires in recent
-    )]
-    if count > len(recent):
-        lines.append(f"В списке показано {len(recent)} последних предупреждений.")
-    return lines
-
-
-def _measures(
-    conn: sqlite3.Connection, scope: tuple[int, int, int | None], now: float,
-) -> list[str]:
-    local = """platform = 'vk' AND chat_id = ? AND user_id = ? AND org_id IS ?
-               AND effect = 'emulated' AND kind IN ('mute', 'ban')"""
-    active = local + ' AND revoked_at IS NULL AND ("until" IS NULL OR "until" > ?)'
-    params = (*scope, now)
-    count = conn.execute(f"SELECT count(*) FROM punishments WHERE {active}", params).fetchone()[0]
-    rows = conn.execute(
-        f'SELECT kind, "until" FROM punishments WHERE {active} '
-        "ORDER BY created_at DESC, id DESC LIMIT ?", (*params, _DETAIL_LIMIT),
-    ).fetchall()
-    lines = [f"Активные локальные меры: {count}", *(
-        f"• {_action(kind)} · до {_date(until) if until is not None else 'отмены'}"
-        for kind, until in rows
-    )]
-    if count > len(rows):
-        lines.append(f"В списке показано {len(rows)} последних активных мер.")
-    # Ended measures remain in the audit history, not in the active section.
-    history = conn.execute(
-        f"SELECT created_at, kind FROM punishments WHERE {local} "
-        "ORDER BY created_at DESC, id DESC LIMIT ?", (*scope, _RECENT_MEASURES),
-    ).fetchall()
-    if history:
-        lines.extend((f"Последние меры (до {_RECENT_MEASURES}):", *(
-            f"• {_date(created)} · {_action(kind)}" for created, kind in history
-        )))
-    return lines
+    return render_lastlog([lastlog_entry(*row) for row in rows])
 
 
 def _status(
     conn: sqlite3.Connection, scope: tuple[int, int, int | None], now: float, limit: int,
+    *, command: str, self_view: bool,
 ) -> list[str]:
-    # Seen-user observations and staff are chat-local by schema. Do not read
-    # immunities here: they are effects without an org snapshot in SQLite.
     chat_id, user_id, _ = scope
     seen = conn.execute(
-        """SELECT full_name, joined_at, first_seen, last_seen FROM seen_users
+        """SELECT full_name, COALESCE(joined_at, first_seen) AS joined FROM seen_users
            WHERE platform = 'vk' AND chat_id = ? AND user_id = ?""", (chat_id, user_id),
     ).fetchone()
-    staff = conn.execute(
-        "SELECT role FROM staff WHERE platform = 'vk' AND chat_id = ? AND user_id = ?",
-        (chat_id, user_id),
-    ).fetchone()
-    name = _display(seen["full_name"]) if seen is not None else ""
-    return [
-        f"{name + ' · ' if name else ''}VK ID: {user_id}",
-        f"Вступление: {_date(seen['joined_at'] if seen is not None else None)}",
-        f"Впервые замечен: {_date(seen['first_seen'] if seen is not None else None)}",
-        f"Последнее наблюдение: {_date(seen['last_seen'] if seen is not None else None)}",
-        f"Роль в штате: {ROLE_LABELS.get(staff['role'], 'нет') if staff is not None else 'нет'}",
-        *_warnings(conn, scope, now, limit),
-        *_measures(conn, scope, now),
-    ]
+    warnings = conn.execute(
+        """SELECT count(*) FROM warnings WHERE platform = 'vk' AND chat_id = ?
+           AND user_id = ? AND org_id IS ? AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)""", (*scope, now),
+    ).fetchone()[0]
+    measures = conn.execute(
+        '''SELECT kind, "until" FROM punishments WHERE platform = 'vk' AND chat_id = ?
+           AND user_id = ? AND org_id IS ? AND effect = 'emulated' AND kind IN ('mute', 'ban')
+           AND revoked_at IS NULL AND ("until" IS NULL OR "until" > ?)
+           ORDER BY created_at DESC, id DESC LIMIT 500''', (*scope, now),
+    ).fetchall()
+    return member_card(
+        _display(seen["full_name"] or "") if seen else "", user_id,
+        seen["joined"] if seen else None,
+        warnings, limit, [tuple(row) for row in measures], command=command, self_view=self_view,
+    )
 
 
 class History(_SQLiteStore):
@@ -208,10 +153,13 @@ class History(_SQLiteStore):
                 lines = (NOT_FOUND,)
                 if (isinstance(target, UserRef) and target.platform == "vk"
                         and is_human(target.user_id)):
-                    lines = _status(conn, (chat.chat_id, target.user_id, expected_org), now, row[0])
+                    lines = _status(
+                        conn, (chat.chat_id, target.user_id, expected_org), now, row[0],
+                        command=name, self_view=args.target is None,
+                    )
             else:
                 return
-            pages = render_plain(lines)
+            pages = tuple(lines)
             if not ReplyQueue.complete_in_transaction(conn, now, claim, pages):
                 return
             # ReplyQueue owns body formatting and inbox completion. Give every

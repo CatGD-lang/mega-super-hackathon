@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from app.analysis.base import Verdict, VerdictAction
+from app.utils.duration import normalize_punishment_duration
 
 DEFAULT_WARN_TTL = 7 * 24 * 3600  # неделя
 DEFAULT_MAX_WARNINGS = 3
@@ -131,7 +132,7 @@ class StrikePolicy:
                 punishment=Punishment.BAN,
                 warnings_before=active_warnings,
                 warnings_after=after,
-                duration=self.ban_duration,
+                duration=normalize_punishment_duration(self.ban_duration),
                 reason="force_action",
             )
 
@@ -187,7 +188,7 @@ class StrikePolicy:
             punishment=punishment,
             warnings_before=active_warnings,
             warnings_after=after,
-            duration=duration,
+            duration=normalize_punishment_duration(duration),
             reason=punishment.value,
             reset_warnings=reset,
         )
@@ -217,4 +218,4 @@ def format_duration(seconds: int) -> str:
         parts.append(f"{hours} ч")
     if minutes:
         parts.append(f"{minutes} мин")
-    return " ".join(parts) or "меньше минуты"
+    return " ".join(parts) or "меньше 1 мин"

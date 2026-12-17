@@ -20,8 +20,11 @@ from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _scope, _SQLiteSt
 from app.db.vk_storage.moderation import _chat, _check_message
 from app.db.vk_storage.operations import Operation, SQLiteOperations
 from app.db.vk_storage.scoped import ChatRef, UserRef
+from app.services.lockdown import format_until
+from app.texts import lockdown as texts
+from app.texts import ru
 from app.utils.duration import MAX_DURATION, MIN_DURATION
-from app.vk.domain.commands import UNAVAILABLE
+from app.vk.domain.commands import EFFECT_DISABLED, STREAM_UNAVAILABLE
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.effects import (
     SanctionExecutor,
@@ -31,24 +34,24 @@ from app.vk.domain.effects import (
     join_stream_intact,
 )
 from app.vk.domain.membership import Directory, Guard, is_human, matches_event
+from app.vk.domain.presentation import template
 from app.vk.transport.errors import VkError
 from app.vk.transport.events import CHAT_BASE, IncomingMessage, MemberChange
 
 _OFF = {"rooff": "ro", "kickalloff": "raid"}
 _ON = {"ro": "ro", "kickall": "raid"}
 COMMANDS = frozenset(_OFF) | {"ro", "kickall"}
-_LABEL = {"ro": "Локальный режим тишины", "raid": "Локальный режим защиты от рейда"}
 _NOTICE_PREFIX = "vk-mode-expiry:"
 _PERMISSION_BUDGET = 3
 
 
 def _ended(kind: str, kicked: int, *, expired: bool) -> str:
-    text = f"{_LABEL[kind]} {'истёк' if expired else 'выключен'}."
     if kind == "raid":
-        text += (f" Подтверждённых исключений: {kicked}."
-                 if type(kicked) is int and kicked >= 0 else " Счётчик исключений недоступен.")
-        return text + " Ранее исключённые участники не возвращаются автоматически."
-    return text + " Права беседы VK не изменены."
+        text = texts.RAID_EXPIRED if expired else texts.RAID_OFF
+        total = kicked if type(kicked) is int and kicked >= 0 else "нет данных"
+        return template(text.format(kicked=total)
+                        + "\nРанее исключённые участники не возвращаются автоматически.")
+    return template(texts.RO_EXPIRED if expired else texts.RO_OFF.splitlines()[0])
 
 
 class LocalModes(_SQLiteStore):
@@ -85,8 +88,8 @@ class LocalModes(_SQLiteStore):
             if expected_org is None or self._executor is None:
                 return False
             if name == "ro":
-                return self._executor.supports_mute(chat)
-            return name == "kickall" and self._executor.supports_raid(chat)
+                return self._executor.supports_mute(chat, expected_org)
+            return name == "kickall" and self._executor.supports_raid(chat, expected_org)
 
         ready = access >= minimum and granted() and await self._notice_permission(chat)
 
@@ -101,29 +104,46 @@ class LocalModes(_SQLiteStore):
                 "AND role = 'moderator'", (chat.chat_id, actor_id),
             ).fetchone() is not None
             if access < minimum or not staff_ok:
-                text = "Не удалось подтвердить права в исходной беседе VK."
+                text = ru.ADMIN_ONLY
             elif name in _ON:
-                if not ready or not granted() or not join_stream_intact(conn, self._bot_id):
-                    text = UNAVAILABLE
+                if not granted():
+                    text = EFFECT_DISABLED
+                elif not ready:
+                    text = "Не удалось подтвердить права сообщества бота в беседе VK."
+                elif not join_stream_intact(conn, self._bot_id):
+                    text = STREAM_UNAVAILABLE
                 else:
                     kind = _ON[name]
                     duration = 3600 if kind == "raid" and args is None else args
-                    self._activate(conn, now, chat, expected_org, kind, actor_id, duration)
-                    window = f"на {duration} с" if duration is not None else "до /rooff"
-                    behavior = (
-                        "Новые сообщения могут быть удалены после публикации." if kind == "ro"
-                        else "Только новые подтверждённые входы по ссылке могут привести "
-                             "к исключению; приглашения не обрабатываются."
-                    )
-                    text = (f"{_LABEL[kind]} включён {window}. {behavior} "
-                            "Права беседы VK не изменены.")
+                    active = active_mode(conn, now, chat, expected_org, kind)
+                    if kind == "ro" and active is not None:
+                        text = template(texts.RO_ALREADY)
+                    else:
+                        self._activate(conn, now, chat, expected_org, kind, actor_id,
+                                       duration, preserve_count=active is not None)
+                        if kind == "ro":
+                            text = "🔒 Режим тишины включён"
+                            if duration is not None:
+                                until = format_until(int(now) + duration)
+                                text = f"🔒 Режим тишины действует\n⏱ До {until}."
+                            text += ("\nВ VK бот удаляет наблюдаемые сообщения участников "
+                                     "после публикации. "
+                                     "Права беседы VK не изменены.\nОткрыть чат: /rooff.")
+                        else:
+                            msg = texts.RAID_EXTENDED if active is not None else texts.RAID_ON
+                            text = template(msg.replace(
+                                "Бот исключает новых участников, кроме администраторов "
+                                "и тех, кого они добавили.",
+                                "В VK бот исключает только участников "
+                                "с подтверждённым входом по ссылке.",
+                            ).format(until=format_until(int(now) + duration)))
             else:
                 kind = _OFF[name]
                 removed = conn.execute(
                     "DELETE FROM lockdowns WHERE platform = 'vk' AND chat_id = ? AND kind = ? "
                     "RETURNING kicked", (chat.chat_id, kind),
                 ).fetchone()
-                text = (f"{_LABEL[kind]} не найден."
+                text = ((texts.RAID_NOT_ACTIVE if kind == "raid" else "Режим тишины не включён.")
                         if removed is None else _ended(kind, removed["kicked"], expired=False))
             if not ReplyQueue.complete_in_transaction(conn, now, claim, (text,)):
                 raise RuntimeError("VK local mode command lost its inbox fence")
@@ -132,14 +152,16 @@ class LocalModes(_SQLiteStore):
         return ()
 
     @staticmethod
-    def _activate(conn, now, chat, org, kind, actor, duration) -> None:
+    def _activate(conn, now, chat, org, kind, actor, duration, *, preserve_count=False) -> None:
         since = int(now)
         conn.execute(
             '''INSERT INTO lockdowns(platform, chat_id, kind, "until", created_at, created_by)
                VALUES ('vk', ?, ?, ?, ?, ?)
                ON CONFLICT(platform, chat_id, kind) DO UPDATE SET "until"=excluded."until",
-                 created_at=excluded.created_at, created_by=excluded.created_by, kicked=0''',
-            (chat.chat_id, kind, since + duration if duration is not None else None, since, actor),
+                  created_at=excluded.created_at, created_by=excluded.created_by,
+                  kicked=CASE WHEN ? THEN lockdowns.kicked ELSE 0 END''',
+            (chat.chat_id, kind, since + duration if duration is not None else None, since, actor,
+             preserve_count),
         )
         conn.execute(
             """INSERT INTO events(platform, bot_id, chat_id, org_id, user_id, verdict, score,
@@ -152,7 +174,7 @@ class LocalModes(_SQLiteStore):
         event = claim.event
         if (not self._allowed(chat) or not _check_message(claim, chat)
                 or not isinstance(event, IncomingMessage) or not is_human(event.native_author_id)
-                or self._executor is None or not self._executor.supports_mute(chat)
+                or self._executor is None or not self._executor.supports_mute(chat, org)
                 or type(event.occurred_at) is not int or event.occurred_at > claim.received_at):
             return None
 
@@ -174,7 +196,7 @@ class LocalModes(_SQLiteStore):
                 or event.action != "chat_invite_user_by_link" or not is_human(event.member_id)
                 or type(event.occurred_at) is not int
                 or not claim.received_at - REPLY_TTL < event.occurred_at <= claim.received_at
-                or self._executor is None or not self._executor.supports_raid(chat)):
+                or self._executor is None):
             return False
         target = UserRef("vk", event.member_id)
         deadline = event.occurred_at + REPLY_TTL
@@ -182,7 +204,7 @@ class LocalModes(_SQLiteStore):
         def candidate(conn: sqlite3.Connection, now: float) -> tuple[int, int] | None:
             row = _chat(conn, chat)
             if (row is None or row["org_id"] is None or now >= deadline
-                    or not self._executor.supports_raid(chat)
+                    or not self._executor.supports_raid(chat, row["org_id"])
                     or not SQLiteInbox.owns_in_transaction(conn, now, claim)):
                 return None
             org = row["org_id"]

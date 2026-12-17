@@ -25,7 +25,7 @@ _MAX_MENUS = 2048
 _HANDLE = re.compile(r"[A-Za-z0-9_-]{22}\Z")
 _NUMBER = re.compile(r"(?:[1-9]|10)\Z")
 _REVIEW_ACTIONS = frozenset({"keep", "delete", "warn", "mute", "kick", "ban", "whitelist"})
-_PORTAL_ACTIONS = frozenset({"create", "code", "code_org"})
+_PORTAL_ACTIONS = frozenset({"create", "code", "code_org", "link_identity"})
 _Mode = Literal["callback", "text", "number"]
 
 

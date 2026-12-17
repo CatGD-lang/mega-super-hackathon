@@ -1,4 +1,4 @@
-# Многостадийная сборка прод-образа «Щит-Контур» (webhook + site + worker в одном образе).
+# Многостадийная сборка прод-образа Phylax Chat Manager (webhook + site + worker в одном образе).
 #
 # Корневой ./Dockerfile — минимальный образ только для бота (демо), его не трогаем.
 # Сборка:  docker build -f deploy/Dockerfile.prod -t shield-app:latest .

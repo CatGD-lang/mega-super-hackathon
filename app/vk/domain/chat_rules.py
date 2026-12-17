@@ -10,10 +10,12 @@ from pathlib import Path
 
 from app.db.vk_storage.ingress import InboxClaim, _SQLiteStore
 from app.db.vk_storage.scoped import ChatRef
-from app.services.chat_rules import normalize_text, render_rules_html
+from app.services.chat_rules import RULES_MAX_LENGTH, normalize_text, render_rules_html
+from app.texts import ru
 from app.vk.domain.commands import render_plain
 from app.vk.domain.delivery import REPLY_TTL, ReplyQueue
 from app.vk.domain.membership import is_human, matches_event
+from app.vk.domain.presentation import template
 from app.vk.transport.events import IncomingMessage
 
 
@@ -44,7 +46,8 @@ def _render(body: str) -> tuple[str, ...]:
     parser = _PlainRules()
     parser.feed(render_rules_html(body))
     parser.close()
-    return render_plain(("Правила беседы:", "".join(parser.parts).strip()))
+    title = template(ru.RULES_SHOW).replace("Правила этой группы", "Правила этой беседы")
+    return render_plain((title.format(text="".join(parser.parts).strip()),))
 
 
 class ChatRules(_SQLiteStore):
@@ -65,12 +68,21 @@ class ChatRules(_SQLiteStore):
                 (chat.chat_id, group_id, chat.native_peer_id),
             ).fetchone()
             if status_only:
-                return ("Правил нет." if row is None else "Правила опубликованы.",)
-            return ("Правила беседы ещё не заданы.",) if row is None else _render(row["text"])
+                current = (ru.SETRULES_CURRENT_NONE if row is None else
+                           ru.SETRULES_CURRENT_SET.format(length=len(row["text"])))
+                usage = ru.SETRULES_USAGE.split("\n\nОформление:", 1)[0].format(
+                    limit=RULES_MAX_LENGTH,
+                )
+                return (template(usage) + "\n\nОформление VK: текст и переносы строк. "
+                        "Чтобы убрать правила, отправьте /setrules off.\n\n"
+                        f"Сейчас: {current}.",)
+            return (ru.RULES_EMPTY,) if row is None else _render(row["text"])
 
         return await self._run(read, write=False)
 
-    async def change(self, claim: InboxClaim, chat: ChatRef, body: str | None) -> None:
+    async def change(
+        self, claim: InboxClaim, chat: ChatRef, body: str | None, *, expected_org: int | None,
+    ) -> None:
         event = claim.event
         if (
             not isinstance(event, IncomingMessage) or claim.peer_id != chat.native_peer_id
@@ -81,16 +93,23 @@ class ChatRules(_SQLiteStore):
         if body is not None:
             body = normalize_text(body)
             render_rules_html(body)
-        message = "Правила беседы очищены." if body is None else "Правила беседы сохранены."
-
         def write(conn: sqlite3.Connection, now: float) -> None:
             if now >= claim.received_at + REPLY_TTL or conn.execute(
                 """SELECT 1 FROM chats WHERE platform = 'vk' AND chat_id = ? AND bot_id = ?
-                   AND native_peer_id = ? AND peer_kind = 'conversation' AND enabled = 1""",
-                (chat.chat_id, chat.bot_id, chat.native_peer_id),
-            ).fetchone() is None or not ReplyQueue.complete_in_transaction(
-                conn, now, claim, (message,),
-            ):
+                   AND native_peer_id = ? AND peer_kind = 'conversation' AND enabled = 1
+                   AND org_id IS ?""",
+                (chat.chat_id, chat.bot_id, chat.native_peer_id, expected_org),
+            ).fetchone() is None:
+                return
+            if body is None:
+                row = conn.execute(
+                    "SELECT 1 FROM chat_rules WHERE platform = 'vk' AND chat_id = ?",
+                    (chat.chat_id,),
+                ).fetchone()
+                message = ru.SETRULES_NOTHING if row is None else ru.SETRULES_CLEARED
+            else:
+                message = template(ru.SETRULES_SET.format(length=len(body)))
+            if not ReplyQueue.complete_in_transaction(conn, now, claim, (message,)):
                 return
             if body is None:
                 conn.execute(

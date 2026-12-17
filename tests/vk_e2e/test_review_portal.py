@@ -10,6 +10,7 @@ from vk_bot.test_review_matrix import MODERATOR, SUBJECT, inline_options, press,
 from vk_bot.test_runner import PEER, ingest, install_router, message, runtime, send_one
 
 from app.db.database import connect
+from app.services import portal_identity
 from app.services.review import DEFAULT_REVIEW_TTL
 from app.vk.domain import commands
 from app.vk.transport.events import ClientCapabilities, Quote
@@ -17,6 +18,40 @@ from web.app import create_app
 
 INLINE = ClientCapabilities(True, True, ("callback",))
 NOTICE = 21
+
+
+async def test_vk_link_code_is_delivered_only_to_the_bound_dm(tmp_path, monkeypatch):
+    actor = SUBJECT.user_id
+    async with runtime(tmp_path) as (path, workers):
+        monkeypatch.setattr(commands, "monotonic", workers.clock)
+        install_router(path, workers)
+        await workers.handle(await ingest(workers, message(
+            native_peer_id=actor, text="/start", capabilities=INLINE,
+        ), "identity-start"))
+        _, prompt = await send_one(workers, [{
+            "peer_id": actor, "message_id": 900, "conversation_message_id": 7,
+        }])
+        handle = inline_options(prompt["keyboard"])[portal_identity.BUTTON_TEXT]
+        click = press(handle, peer=actor, actor=actor, cmid=7, key="identity-link")
+        wrong_peer = replace(click, native_peer_id=PEER)
+        await workers.handle(await ingest(workers, wrong_peer, "wrong-peer"))
+        assert not await rows(path, "SELECT digest FROM portal_identity_codes")
+        workers.client.answer = 901
+        claim = await ingest(workers, click, "identity-link")
+        await workers.handle(claim)
+        method, sent = workers.client.calls[-1]
+        assert method == "messages.send" and sent["peer_id"] == actor
+        code = sent["message"].splitlines()[0].split(": ")[1]
+        assert await rows(path, "SELECT platform, user_id, digest FROM portal_identity_codes") == [
+            ("vk", actor, portal_identity._digest(code)),
+        ]
+        assert not await workers.inbox.owns_claim(claim)
+        assert all(code not in (payload or "") for (payload,) in await rows(
+            path, "SELECT params_json FROM vk_operations",
+        ))
+        assert not await rows(path, "SELECT code FROM portal_codes")
+        await workers.handle(await ingest(workers, replace(click, event_id="replay"), "replay"))
+        assert [p for m, p in workers.client.calls if m == "messages.send"] == [prompt, sent]
 
 
 @pytest.mark.parametrize("invalid", ["forged", "peer", "rebind", "expired"])

@@ -2,8 +2,8 @@
 setlocal
 cd /d "%~dp0"
 
-rem Сайт запускается вторым процессом: сначала бот (run.cmd), он же применяет
-rem миграции. Без готовой базы API отвечает 503 «база данных не найдена».
+rem Сайт запускается отдельно. SQLite готовит run.cmd или run.cmd --check.
+rem Без готовой базы API отвечает 503 «база данных не найдена».
 set "PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=%~dp0..\bot\.venv\Scripts\python.exe"
 if not exist "%PY%" (

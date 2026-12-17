@@ -1,14 +1,27 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from app.db.database import connect
-from app.vk.domain.effects import EffectCapabilities
+from app.db.vk_storage.moderation import ModerationRecords
+from app.db.vk_storage.operations import SQLiteOperations
+from app.vk.domain.buttons import ButtonRegistry
+from app.vk.domain.effects import EffectCapabilities, SanctionExecutor, update_sanction_audit
 from app.vk.domain.feed_actions import ActionResult, FeedActionConsumer
 from app.vk.domain.feed_effects import FeedEffects
+from app.vk.domain.feed_grants import FeedGrantObserver
 from app.vk.domain.membership import Directory
+from app.vk.domain.moderation import Moderator
+from app.vk.domain.router import Router
+from app.vk.domain.sanctions import ManualSanctions
+from app.vk.runner import RuntimePolicy
 from app.vk.transport.errors import VkUnknownOutcome
+from app.vk.transport.events import Delivery, MemberChange
+from app.vk.transport.inbox import CommitResult, GapReason, PollCommit
 
+from .test_moderation import Analyzer
 from .test_runner import PEER, ingest, message, runtime
 
 
@@ -31,7 +44,13 @@ async def setup(conn, workers):
         "platform) VALUES ('fixture-digest', 18, 9, 1, 200, 'vk')",
     )
     await conn.commit()
-    assert await workers.feed.capture(chat, await ingest(workers, message())) is not None
+    original = await ingest(workers, message())
+    assert await workers.feed.capture(chat, original) is not None
+    assert await workers.inbox.finish(original)
+    await conn.execute(
+        "INSERT OR IGNORE INTO seen_users(platform,chat_id,user_id,first_seen,last_seen) "
+        "VALUES ('vk',?,15,100,100)", (chat.chat_id,),
+    )
     await conn.execute(
         "INSERT INTO feed_actions(id, platform, bot_id, actor_platform, chat_id, message_id, "
         "org_id, actor_telegram_id, action, target_user_id, session_digest, created_at, "
@@ -50,6 +69,113 @@ async def state(conn):
     return [tuple(row) for row in await conn.execute_fetchall(
         "SELECT status, error_code, effect, attempts FROM feed_actions ORDER BY id",
     )]
+
+
+@pytest.mark.parametrize("kind", ["mute", "ban"])
+@pytest.mark.parametrize("change", [None, "gap", "revoke"])
+async def test_vk_panel_punishment_enforced_only_in_live_scope(tmp_path, kind, change):
+    policy = RuntimePolicy(commands=True, self_service=True)
+    async with runtime(tmp_path, policy=policy) as (path, workers):
+        conn = await connect(path)
+        try:
+            await setup(conn, workers)
+            chat = await workers.store.resolve_feed_chat(PEER)
+            await conn.execute("UPDATE feed_actions SET action=? WHERE id=1", (kind,))
+            await conn.commit()
+            stop = asyncio.Event()
+            calls = []
+
+            async def call(method, params):
+                if method == "messages.getConversationMembers":
+                    return {"count": 2, "items": [
+                        {"member_id": -7, "is_admin": True}, {"member_id": 15, "can_kick": True},
+                    ]}
+                if method == "messages.getConversationsById":
+                    return {"count": 1, "items": [{
+                        "peer": {"type": "chat", "id": PEER},
+                        "chat_settings": {"state": "in", "owner_id": 18, "admin_ids": [-7, 18],
+                                          "acl": {"can_moderate": True}},
+                    }]}
+                if method == "messages.getByConversationMessageId":
+                    cmid, = params["conversation_message_ids"]
+                    original = {"peer_id": PEER, "conversation_message_id": cmid, "from_id": 15}
+                    if kind == "ban" and cmid == 7:
+                        original.update(date=102, action={"type": "chat_invite_user", "member_id": 15})
+                    return {"count": 1, "items": [original]}
+                calls.append((method, params))
+                if workers.clock.now == 102:
+                    stop.set()
+                if method == "messages.delete":
+                    assert params == {"peer_id": PEER, "cmids": [7], "delete_for_all": 1}
+                    return [{"conversation_message_id": 7, "response": 1}]
+                assert method == "messages.removeChatUser" and params == {"chat_id": 12, "member_id": 15}
+                return 1
+
+            workers.client.call = call
+            directory = Directory(workers.client, workers.store, clock=workers.clock)
+            lease = await workers.inbox.acquire(7, ttl_seconds=100)
+            cursor = (await workers.inbox.poll_state(lease)).cursor
+            assert await workers.inbox.commit(lease, PollCommit(cursor, "2")) is CommitResult.COMMITTED
+            observer = FeedGrantObserver(path, directory, lease, clock=workers.clock)
+            await observer.refresh()
+            effects = FeedEffects(workers.client, directory, bot_id=7, live_grants=observer)
+            worker = FeedActionConsumer(path, bot_id=7, peers=None, prepare=effects.prepare,
+                                        enabled=lambda: True, clock=workers.clock)
+            assert await worker.run_once()
+            assert (await state(conn))[0] == ("succeeded", None, "emulated", 1)
+            assert [x[0] for x in calls] == (["messages.removeChatUser"] if kind == "ban" else [])
+            calls.clear()
+
+            workers.operations = SQLiteOperations(path, clock=workers.clock, on_terminal=update_sanction_audit)
+            sanctions = workers.sanctions = SanctionExecutor(
+                workers.client, workers.store, workers.operations, directory=directory,
+                panel_grants=observer, clock=workers.clock,
+            )
+            assert not sanctions.supports_action(chat, deletes=True, automatic=True, org_id=9)
+            assert not sanctions.supports_ban(chat, 9)
+            records = ModerationRecords(path, clock=workers.clock)
+            workers.handler = Router(
+                workers.store, directory, Moderator(
+                    workers.store, Analyzer(), directory=directory, records=records,
+                    executor=sanctions, clock=workers.clock,
+                ), None, ButtonRegistry(bot_id=7), records=records,
+                manual_sanctions=ManualSanctions(path, directory, sanctions, clock=workers.clock),
+            )
+            workers.clock.now = 102
+            event = message(cmid=7, occurred_at=102, text="synthetic follow-up") if kind == "mute" else MemberChange(
+                bot_id=7, native_peer_id=PEER, native_author_id=18, cmid=7, member_id=15,
+                action="chat_invite_user", occurred_at=102,
+            )
+            cursor = (await workers.inbox.poll_state(lease)).cursor
+            assert await workers.inbox.commit(lease, PollCommit(
+                cursor, "3", (Delivery("follow-up", PEER, event),),
+            )) is CommitResult.COMMITTED
+            claim = await workers.inbox.claim(7, ttl_seconds=30)
+            assert claim is not None
+            await workers.handle(claim)
+            method = "messages.delete" if kind == "mute" else "messages.removeChatUser"
+            query = "SELECT status FROM vk_operations WHERE method=?"
+            assert [row[0] for row in await conn.execute_fetchall(query, (method,))] == ["queued"]
+
+            if change == "gap":
+                cursor = (await workers.inbox.poll_state(lease)).cursor
+                assert await workers.inbox.commit(lease, PollCommit(
+                    cursor, "4", gap=GapReason.HISTORY_EXPIRED,
+                )) is CommitResult.COMMITTED
+            elif change == "revoke":
+                await conn.execute("UPDATE punishments SET revoked_at=102 WHERE kind=?", (kind,))
+                await conn.commit()
+            if change is None:
+                await asyncio.wait_for(workers.dispatch_sanctions(stop), timeout=3)
+                assert [x[0] for x in calls] == [method]
+            else:
+                claim = await workers.operations.claim(7, ttl_seconds=30, method=method)
+                await sanctions.dispatch_claim(claim)
+                assert not calls
+            expected = "succeeded" if change is None else "failed"
+            assert [row[0] for row in await conn.execute_fetchall(query, (method,))] == [expected]
+        finally:
+            await conn.close()
 
 
 @pytest.mark.parametrize("mode,expected", [
