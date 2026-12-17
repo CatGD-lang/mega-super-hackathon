@@ -142,6 +142,19 @@ def test_policy_parses_strict_allowlist_without_inheriting_other_platform():
         RuntimePolicy.from_env({"SHIELD_VK_CSV_UPLOAD_HOST": "https://csv.vk.com/post"})
 
 
+async def test_startup_roles_only_observe_configured_peers(caplog):
+    client = Client()
+    client.answer = {"count": 1, "items": [{"member_id": -7, "is_admin": True}]}
+    with caplog.at_level("INFO", logger=runner.__name__):
+        await runner._observe_startup_roles(client, 7, frozenset({PEER, PEER + 1}), asyncio.Event())
+    assert [(method, payload["peer_id"]) for method, payload in client.calls] == [
+        ("messages.getConversationMembers", PEER),
+        ("messages.getConversationMembers", PEER + 1),
+    ]
+    assert "admin=2 non-admin=0 unknown=0" in caplog.text
+    assert "effects unverified" in caplog.text
+
+
 async def test_schema_check_never_migrates_or_creates(tmp_path):
     path = tmp_path / "missing.db"
     assert await run_vk(VKConfig(database_path=path), RuntimePolicy(), asyncio.Event()) == 0

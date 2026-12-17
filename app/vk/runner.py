@@ -74,7 +74,7 @@ from app.vk.domain.router import Response, Router
 from app.vk.domain.sanctions import ManualSanctions
 from app.vk.domain.settings import ChatSettings
 from app.vk.domain.warnings import Warnings
-from app.vk.transport.capabilities import probe_readiness
+from app.vk.transport.capabilities import probe_chat_capabilities, probe_readiness
 from app.vk.transport.client import VkClient
 from app.vk.transport.errors import VkAuthError, VkError, VkFatalError, VkTransientError
 from app.vk.transport.events import (
@@ -659,6 +659,27 @@ async def _supervise(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def _observe_startup_roles(
+    client: Client, group_id: int, peers: frozenset[int], stop: asyncio.Event,
+) -> None:
+    observed = {True: 0, False: 0, None: 0}
+    # Startup is bounded even when the lease is not yet being renewed.
+    try:
+        async with asyncio.timeout(_POLL_LEASE / 4):
+            for peer in sorted(peers):
+                if stop.is_set():
+                    break
+                caps = await probe_chat_capabilities(client, group_id, peer)
+                observed[caps.admin_observed] += 1
+    except TimeoutError:
+        logger.info("VK: chat role observations incomplete; effects unverified")
+    if peers:
+        logger.info(
+            "VK: observed chat roles (admin=%s non-admin=%s unknown=%s); effects unverified",
+            observed[True], observed[False], observed[None],
+        )
+
+
 async def run_vk(
     config: VKConfig, policy: RuntimePolicy, stop: asyncio.Event, *,
     check_only: bool = False,
@@ -685,6 +706,7 @@ async def run_vk(
                 logger.error("VK: settings not ready (%s)", readiness.issue)
                 return 1
             if check_only:
+                await _observe_startup_roles(client, group_id, policy.peers, stop)
                 logger.info("VK: settings verified; delivery and effects not verified")
                 return 0
             inbox = SQLiteInbox(config.database_path)
@@ -693,6 +715,7 @@ async def run_vk(
                 logger.error("VK: another Long Poll leader is active")
                 return 1
             try:
+                await _observe_startup_roles(client, group_id, policy.peers, stop)
                 operations = SQLiteOperations(
                     config.database_path, on_terminal=update_sanction_audit,
                 )
