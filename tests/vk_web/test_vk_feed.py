@@ -228,9 +228,14 @@ async def test_vk_publisher_auth_exact_committed_entry_and_stream_resync(store, 
         await db.commit()
         while b"event: refresh" not in (await read())["body"]:
             pass
+        async with stream(app, owner):
+            history = (await client.get(MESSAGES)).raise_for_status().json()["items"]
+            assert any(row["message_id"] == 5 and not row["edited"] and row["text"] == "db-only"
+                       for row in history)
         await portal.destroy_session(db, owner, platform="vk")
         while b"event: access-revoked" not in (await read())["body"]:
             pass
+        assert (await client.get(f"/api/messages/stream?chat_id={CHAT}")).status_code == 401
 
 
 async def test_vk_stream_rechecks_moderate_after_role_removal(store, monkeypatch):

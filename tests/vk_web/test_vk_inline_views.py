@@ -13,6 +13,7 @@ from web.app import create_app
 from web.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE
 
 CHAT = -(2**52)
+VK_FEED_ACTIONS = {"mute", "ban", "kick", "pin", "delete", "unmute", "unban"}
 
 
 @asynccontextmanager
@@ -88,7 +89,8 @@ async def test_quarantine_original_link_requires_separate_moderate_permission(tm
 
 
 @pytest.mark.asyncio
-async def test_inline_feed_declares_only_explicit_admission_grants(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["default", "pin-only", "all-supported"])
+async def test_inline_feed_declares_only_explicit_admission_grants(tmp_path, monkeypatch, mode):
     path = tmp_path / "bot.db"
     async with initialized(path) as db:
         org = (await portal.create_org(db, 1, platform="vk"))["id"]
@@ -105,6 +107,14 @@ async def test_inline_feed_declares_only_explicit_admission_grants(tmp_path, mon
             "INSERT INTO message_feed(platform,chat_id,message_id,org_id,created_at,user_id) "
             "VALUES ('vk',?,31,?,?,4)", (CHAT, org, now),
         )
+        releases = {}
+        for kind in ("mute", "ban"):
+            cur = await db.execute(
+                "INSERT INTO punishments (platform,chat_id,org_id,user_id,kind,source,"
+                "created_at,effect) VALUES ('vk',?,?,4,?,'manual',?,'emulated')",
+                (CHAT, org, kind, now),
+            )
+            releases["un" + kind] = str(cur.lastrowid)
         await db.commit()
 
     monkeypatch.setenv("SHIELD_VK_GROUP_ID", "7")
@@ -112,23 +122,26 @@ async def test_inline_feed_declares_only_explicit_admission_grants(tmp_path, mon
     base = "https://testserver"
     chats = "/api/message-feed/chats"
     action = f"{chats}/{CHAT}/messages/31/actions"
-    for grants in (None, {(7, CHAT, org): {"pin", "unpin"}, (8, CHAT, org): {"delete"}}):
-        transport = httpx.ASGITransport(app=create_app(
-            path, serve_site=False, secure_cookies=True, vk_feed_grants=grants,
-        ))
-        async with httpx.AsyncClient(transport=transport, base_url=base) as web:
-            web.cookies.set(SESSION_COOKIE, token)
-            assert (await web.get("/api/auth/me")).status_code == 200
-            caps = (await web.get(chats)).json()["items"][0]["capabilities"]
-            assert caps == {"actions": ["pin"] if grants else []}
-            headers = {"origin": base, CSRF_HEADER: web.cookies[CSRF_COOKIE]}
-            assert (await web.post(action, json={"action": "pin"})).status_code == 403
-            for kind in ("unpin", "delete"):
-                res = await web.post(action, json={"action": kind}, headers=headers)
-                assert res.status_code == 403
-            res = await web.post(action, json={"action": "pin"}, headers=headers)
-            assert res.status_code == (202 if grants else 403)
-            if grants:
+    expected = {"default": set(), "pin-only": {"pin"}, "all-supported": VK_FEED_ACTIONS}[mode]
+    grants = {(7, CHAT, org): expected | {"unpin"}, (8, CHAT, org): {"delete"}}
+    transport = httpx.ASGITransport(app=create_app(
+        path, serve_site=False, secure_cookies=True,
+        vk_feed_grants=None if mode == "default" else grants,
+    ))
+    async with httpx.AsyncClient(transport=transport, base_url=base) as web:
+        web.cookies.set(SESSION_COOKIE, token)
+        assert (await web.get("/api/auth/me")).status_code == 200
+        caps = (await web.get(chats)).json()["items"][0]["capabilities"]
+        assert caps == {"actions": sorted(expected)}
+        headers = {"origin": base, CSRF_HEADER: web.cookies[CSRF_COOKIE]}
+        assert (await web.post(action, json={"action": "pin"})).status_code == 403
+        for kind in sorted(VK_FEED_ACTIONS | {"unpin"}):
+            body = {"action": kind}
+            if kind in releases:
+                body["punishment_id"] = releases[kind]
+            res = await web.post(action, json=body, headers=headers)
+            assert res.status_code == (202 if kind in expected else 403), (kind, res.text)
+            if kind in expected:
                 ident = res.json()["id"]
                 poll = await web.get(f"/api/message-feed/actions/{ident}")
                 assert poll.json() == {"status": "queued", "id": ident}
