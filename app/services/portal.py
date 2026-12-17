@@ -319,64 +319,88 @@ async def register_account(
     await conn.commit()
 
 
-async def account_telegram_id_by_email(conn: aiosqlite.Connection, email: str) -> int | None:
-    """Telegram ID по уже нормализованному email; ``None`` если не найден."""
+def _platform(platform: str) -> str:
+    if platform not in ("telegram", "vk"):
+        raise PortalError("bad_platform", "неизвестная платформа")
+    return platform
+
+
+def _principal_id(raw: Any, platform: str) -> int:
+    user_id = normalize_telegram_id(raw)
+    if platform == "vk" and user_id >= 2_000_000_000:
+        raise PortalError("bad_login", "ожидается VK ID пользователя")
+    return user_id
+
+
+async def account_telegram_id_by_email(
+    conn: aiosqlite.Connection, email: str, *, platform: str = "telegram",
+) -> int | None:
+    """Provider ID по нормализованному email в указанной платформе."""
     async with conn.execute(
-        "SELECT telegram_id FROM portal_accounts WHERE platform = 'telegram' AND email = ?",
-        (email,),
+        "SELECT telegram_id FROM portal_accounts WHERE platform = ? AND email = ?",
+        (_platform(platform), email),
     ) as cur:
         row = await cur.fetchone()
     return None if row is None else int(row["telegram_id"])
 
 
-async def get_account_email(conn: aiosqlite.Connection, telegram_id: int) -> str | None:
+async def get_account_email(
+    conn: aiosqlite.Connection, telegram_id: int, *, platform: str = "telegram",
+) -> str | None:
     """Email аккаунта (``None`` у старых аккаунтов, созданных до почты)."""
     async with conn.execute(
-        "SELECT email FROM portal_accounts WHERE platform = 'telegram' AND telegram_id = ?",
-        (telegram_id,),
+        "SELECT email FROM portal_accounts WHERE platform = ? AND telegram_id = ?",
+        (_platform(platform), telegram_id),
     ) as cur:
         row = await cur.fetchone()
     return None if row is None or row["email"] is None else str(row["email"])
 
 
-async def resolve_login(conn: aiosqlite.Connection, login: Any) -> int:
-    """Telegram ID по строке входа: числа — как ID, с ``@`` — как email.
+async def resolve_login(
+    conn: aiosqlite.Connection, login: Any, *, platform: str = "telegram",
+) -> int:
+    """Provider ID по строке входа: числа — как ID, с ``@`` — как email.
 
     Старые аккаунты без почты входят по ID и работают без изменений.
     Неверная строка/неизвестный аккаунт — ``bad_credentials`` (401): форма
     ответа не подсказывает, что именно не подошло.
     """
+    platform = _platform(platform)
     try:
         if isinstance(login, bool):
             raise ValueError
         if isinstance(login, int):
-            return normalize_telegram_id(login)
+            return _principal_id(login, platform)
         text = str(login).strip()
         if not text:
             raise ValueError
         if looks_like_email(text):
-            found = await account_telegram_id_by_email(conn, normalize_email(text))
+            found = await account_telegram_id_by_email(
+                conn, normalize_email(text), platform=platform,
+            )
             if found is None:
                 raise PortalError("bad_credentials", "неверный id или пароль")
             return found
-        return normalize_telegram_id(int(text))
+        return _principal_id(int(text), platform)
     except (PortalError, TypeError, ValueError) as exc:
         if isinstance(exc, PortalError) and exc.code == "bad_credentials":
             raise
         raise PortalError("bad_credentials", "неверный id или пароль") from exc
 
 
-async def authenticate(conn: aiosqlite.Connection, login: Any, password: str) -> int:
-    """Проверить пароль и вернуть Telegram ID.
+async def authenticate(
+    conn: aiosqlite.Connection, login: Any, password: str, *, platform: str = "telegram",
+) -> int:
+    """Проверить пароль и вернуть provider ID (по умолчанию Telegram).
 
     ``login`` — Telegram ID (int или строка из цифр) либо email. Старый
     вызов ``authenticate(conn, 123, pw)`` и вход ``"user@example.com"``
     проходят через одно и то же разрешение идентификатора.
     """
-    telegram_id = await resolve_login(conn, login)
+    telegram_id = await resolve_login(conn, login, platform=platform)
     async with conn.execute(
-        "SELECT password_hash FROM portal_accounts WHERE platform = 'telegram' AND telegram_id = ?",
-        (telegram_id,),
+        "SELECT password_hash FROM portal_accounts WHERE platform = ? AND telegram_id = ?",
+        (platform, telegram_id),
     ) as cur:
         row = await cur.fetchone()
     if row is None:
@@ -391,8 +415,8 @@ async def authenticate(conn: aiosqlite.Connection, login: Any, password: str) ->
         fresh = await asyncio.to_thread(hash_password, password)
         await conn.execute(
             "UPDATE portal_accounts SET password_hash = ? "
-            "WHERE platform = 'telegram' AND telegram_id = ?",
-            (fresh, telegram_id),
+            "WHERE platform = ? AND telegram_id = ? AND password_hash = ?",
+            (fresh, platform, telegram_id, stored),
         )
         await conn.commit()
     return telegram_id
@@ -416,12 +440,14 @@ async def create_org(
     name: str | None = None,
     *,
     now: int | None = None,
+    platform: str = "telegram",
 ) -> dict[str, Any]:
-    owner_id = normalize_telegram_id(owner_id)
+    platform = _platform(platform)
+    owner_id = _principal_id(owner_id, platform)
     async with conn.execute(
         "SELECT COUNT(*) AS n FROM portal_orgs "
-        "WHERE owner_platform = 'telegram' AND owner_telegram_id = ?",
-        (owner_id,),
+        "WHERE owner_platform = ? AND owner_telegram_id = ?",
+        (platform, owner_id),
     ) as cur:
         count = int((await cur.fetchone())["n"])
     if count >= MAX_ORGS_PER_OWNER:
@@ -432,9 +458,9 @@ async def create_org(
     # пройти параллельная заявка, и владелец получал одиннадцатую организацию.
     cur = await conn.execute(
         "INSERT INTO portal_orgs(owner_platform, owner_telegram_id, name, created_at) "
-        "SELECT 'telegram', ?, ?, ? WHERE (SELECT COUNT(*) FROM portal_orgs "
-        "WHERE owner_platform = 'telegram' AND owner_telegram_id = ?) < ?",
-        (owner_id, clean_name, timestamp, owner_id, MAX_ORGS_PER_OWNER),
+        "SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM portal_orgs "
+        "WHERE owner_platform = ? AND owner_telegram_id = ?) < ?",
+        (platform, owner_id, clean_name, timestamp, platform, owner_id, MAX_ORGS_PER_OWNER),
     )
     if cur.rowcount != 1:
         await cur.close()
@@ -444,14 +470,14 @@ async def create_org(
     await cur.close()
     await conn.execute(
         "INSERT OR IGNORE INTO portal_members(org_id, platform, telegram_id, role_key, created_at) "
-        "VALUES (?, 'telegram', ?, 'owner', ?)",
-        (org_id, owner_id, timestamp),
+        "VALUES (?, ?, ?, 'owner', ?)",
+        (org_id, platform, owner_id, timestamp),
     )
     # Чаты, добавленные этим пользователем до создания организации, привязываем.
     await conn.execute(
-        "UPDATE chats SET org_id = ? WHERE platform = 'telegram' "
+        "UPDATE chats SET org_id = ? WHERE platform = ? "
         "AND added_by = ? AND org_id IS NULL",
-        (org_id, owner_id),
+        (org_id, platform, owner_id),
     )
     await conn.commit()
     async with conn.execute("SELECT * FROM portal_orgs WHERE id = ?", (org_id,)) as cur:
@@ -460,16 +486,18 @@ async def create_org(
     return _org_dict(row)
 
 
-async def list_orgs(conn: aiosqlite.Connection, telegram_id: int) -> list[dict[str, Any]]:
+async def list_orgs(
+    conn: aiosqlite.Connection, telegram_id: int, *, platform: str = "telegram",
+) -> list[dict[str, Any]]:
     async with conn.execute(
         """
         SELECT o.*, m.role_key,
                (SELECT COUNT(*) FROM chats c WHERE c.org_id = o.id) AS chats_total
         FROM portal_orgs o
-        JOIN portal_members m ON m.org_id = o.id AND m.platform = 'telegram' AND m.telegram_id = ?
+        JOIN portal_members m ON m.org_id = o.id AND m.platform = ? AND m.telegram_id = ?
         ORDER BY o.created_at, o.id
         """,
-        (int(telegram_id),),
+        (_platform(platform), int(telegram_id)),
     ) as cur:
         rows = await cur.fetchall()
     result = []
@@ -478,8 +506,10 @@ async def list_orgs(conn: aiosqlite.Connection, telegram_id: int) -> list[dict[s
         org["role_key"] = row["role_key"]
         org["chats_total"] = int(row["chats_total"])
         org["is_owner"] = (
-            row["owner_platform"] == "telegram" and org["owner_telegram_id"] == int(telegram_id)
+            row["owner_platform"] == platform and org["owner_telegram_id"] == int(telegram_id)
         )
+        if platform == "vk":
+            org["owner_platform"] = row["owner_platform"]
         result.append(org)
     return result
 
@@ -507,13 +537,14 @@ async def rename_org(
     name: str | None,
     *,
     now: int | None = None,
+    platform: str = "telegram",
 ) -> dict[str, Any]:
     """Переименовать организацию: владелец или обладатель права ``settings``.
 
     Проверка идёт по ``org_id`` из пути и ``telegram_id`` сессии, поэтому чужой
     тенант получает ``forbidden``: ``ensure_permission`` не находит членство.
     """
-    await ensure_permission(conn, org_id, telegram_id, PERM_SETTINGS)
+    await ensure_permission(conn, org_id, telegram_id, PERM_SETTINGS, platform=platform)
     clean = _clean_org_name(name)
     await conn.execute(
         "UPDATE portal_orgs SET name = ? WHERE id = ?",
@@ -572,13 +603,15 @@ async def touch_profile(
     }
 
 
-async def get_profile(conn: aiosqlite.Connection, telegram_id: int) -> dict[str, Any] | None:
+async def get_profile(
+    conn: aiosqlite.Connection, telegram_id: int, *, platform: str = "telegram",
+) -> dict[str, Any] | None:
     """Имя для верхней панели или ``None`` (тогда фронт покажет «Аккаунт»)."""
     telegram_id = int(telegram_id)
     async with conn.execute(
         "SELECT first_name, last_name FROM portal_profiles "
-        "WHERE platform = 'telegram' AND telegram_id = ?",
-        (telegram_id,),
+        "WHERE platform = ? AND telegram_id = ?",
+        (_platform(platform), telegram_id),
     ) as cur:
         row = await cur.fetchone()
     display = ""
@@ -586,6 +619,8 @@ async def get_profile(conn: aiosqlite.Connection, telegram_id: int) -> dict[str,
         display = " ".join(
             part for part in (row["first_name"], row["last_name"]) if part
         ).strip()
+    if not display and platform == "vk":
+        return None  # No fallback to profiles observed in unrelated VK chats.
     if not display:
         # Фолбэк для аккаунтов, у которых ещё не было /start после релиза:
         # последняя запись имени из Telegram в любом чате.
@@ -615,11 +650,13 @@ async def get_profile(conn: aiosqlite.Connection, telegram_id: int) -> dict[str,
     }
 
 
-async def get_membership(conn: aiosqlite.Connection, org_id: int, telegram_id: int) -> str | None:
+async def get_membership(
+    conn: aiosqlite.Connection, org_id: int, telegram_id: int, *, platform: str = "telegram",
+) -> str | None:
     async with conn.execute(
-        "SELECT role_key FROM portal_members WHERE platform = 'telegram' "
+        "SELECT role_key FROM portal_members WHERE platform = ? "
         "AND org_id = ? AND telegram_id = ?",
-        (org_id, int(telegram_id)),
+        (_platform(platform), org_id, int(telegram_id)),
     ) as cur:
         row = await cur.fetchone()
     return str(row["role_key"]) if row else None
@@ -686,32 +723,35 @@ async def role_permissions(conn: aiosqlite.Connection, org_id: int, role_key: st
 
 
 async def member_permissions(
-    conn: aiosqlite.Connection, org_id: int, telegram_id: int
+    conn: aiosqlite.Connection, org_id: int, telegram_id: int, *, platform: str = "telegram",
 ) -> list[str]:
-    role_key = await get_membership(conn, org_id, telegram_id)
+    role_key = await get_membership(conn, org_id, telegram_id, platform=platform)
     if role_key is None:
         return []
     perms = await role_permissions(conn, org_id, role_key)
     # moderate даётся фактическому владельцу организации при проверке прав, а не
     # пресету/роли: формальный member с role_key=owner им не наделяется. Так
     # право не наследуется старыми ролями и не «протекает» через пресеты.
-    org = await get_org(conn, org_id)
-    if org is not None and org["owner_telegram_id"] == int(telegram_id):
-        if PERM_MODERATE not in perms:
+    async with conn.execute(
+        "SELECT 1 FROM portal_orgs WHERE id=? AND owner_platform=? AND owner_telegram_id=?",
+        (org_id, platform, int(telegram_id)),
+    ) as cur:
+        if PERM_MODERATE not in perms and await cur.fetchone() is not None:
             perms.append(PERM_MODERATE)
     return perms
 
 
 async def ensure_permission(
-    conn: aiosqlite.Connection, org_id: int, telegram_id: int, perm: str
+    conn: aiosqlite.Connection, org_id: int, telegram_id: int, perm: str, *,
+    platform: str = "telegram",
 ) -> None:
-    perms = await member_permissions(conn, org_id, telegram_id)
+    perms = await member_permissions(conn, org_id, telegram_id, platform=platform)
     if perm not in perms:
         raise PortalError("forbidden", "недостаточно прав")
 
 
 async def ensure_moderate_permission(
-    conn: aiosqlite.Connection, org_id: int, telegram_id: int
+    conn: aiosqlite.Connection, org_id: int, telegram_id: int, *, platform: str = "telegram",
 ) -> None:
     """Проверить право исполнять действия через сайт.
 
@@ -722,7 +762,7 @@ async def ensure_moderate_permission(
     формальный member с ``role_key=owner`` и пресет admin его не получают;
     кастомная роль без явного ``moderate`` получает ``forbidden``.
     """
-    await ensure_permission(conn, org_id, telegram_id, PERM_MODERATE)
+    await ensure_permission(conn, org_id, telegram_id, PERM_MODERATE, platform=platform)
 
 
 async def create_role(
@@ -734,8 +774,9 @@ async def create_role(
     perms: list[str],
     *,
     now: int | None = None,
+    platform: str = "telegram",
 ) -> dict[str, Any]:
-    await ensure_permission(conn, org_id, telegram_id, PERM_SETTINGS)
+    await ensure_permission(conn, org_id, telegram_id, PERM_SETTINGS, platform=platform)
     clean_key = (key or "").strip().lower()
     if not clean_key or not clean_key.replace("_", "").isalnum():
         raise PortalError("bad_role", "ключ роли: латиница, цифры, подчёркивания")
@@ -747,7 +788,7 @@ async def create_role(
     # Эскалация: ``settings`` сам по себе не даёт создать роль с правом
     # исполнения действий — moderate выдаёт только тот, у кого оно есть.
     if PERM_MODERATE in allowed:
-        await ensure_moderate_permission(conn, org_id, telegram_id)
+        await ensure_moderate_permission(conn, org_id, telegram_id, platform=platform)
     async with conn.execute(
         "SELECT 1 FROM portal_roles WHERE org_id = ? AND key = ?", (org_id, clean_key)
     ) as cur:
@@ -829,15 +870,16 @@ async def create_invite_code(
     *,
     now: int | None = None,
     ttl: int = INVITE_CODE_TTL,
+    platform: str = "telegram",
 ) -> dict[str, Any]:
-    await ensure_permission(conn, org_id, telegram_id, PERM_CODES)
+    await ensure_permission(conn, org_id, telegram_id, PERM_CODES, platform=platform)
     perms = await role_permissions(conn, org_id, role_key)
     if not perms:
         raise PortalError("role_missing", "роль не найдена")
     # Приглашение не выдаёт право, которого нет у приглашающего: одного
     # ``codes`` мало, чтобы позвать в admin/owner или роль с moderate.
     if PERM_MODERATE in perms:
-        await ensure_moderate_permission(conn, org_id, telegram_id)
+        await ensure_moderate_permission(conn, org_id, telegram_id, platform=platform)
     # Роль владельца выдаётся только адресным connect-кодом (с проверкой
     # привязки telegram_id), а не приглашением.
     if role_key == "owner":
@@ -851,9 +893,13 @@ async def redeem_code(
     telegram_id: int,
     *,
     now: int | None = None,
+    platform: str = "telegram",
 ) -> dict[str, Any]:
     """Погасить код и добавить аккаунт в организацию. Возвращает организацию+роль."""
     telegram_id = int(telegram_id)
+    platform = _platform(platform)
+    if platform == "vk":
+        return await _redeem_vk(conn, code, telegram_id, now=now)
     timestamp = _now(now)
     code_value = (code or "").strip().upper()
     async with conn.execute("SELECT * FROM portal_codes WHERE code = ?", (code_value,)) as cur:
@@ -912,6 +958,69 @@ async def redeem_code(
     return {"org": org, "role_key": role_key}
 
 
+async def _consume_vk_code(
+    conn: aiosqlite.Connection, code: str, user_id: int, now: int, *, connect_only: bool,
+) -> tuple[int, str]:
+    """Consume an eligible code while holding the caller's SQLite write transaction."""
+    value = (code or "").strip().upper()
+    if not re.fullmatch(r"[0-9A-F]{8}", value):
+        raise PortalError("code_invalid", "код не подходит этому пользователю")
+    async with conn.execute(
+        "SELECT c.*, o.owner_platform, o.owner_telegram_id FROM portal_codes c "
+        "JOIN portal_orgs o ON o.id=c.org_id WHERE c.code=?", (value,),
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        raise PortalError("code_invalid", "код не подходит этому пользователю")
+    role = str(row["role_key"])
+    is_owner = row["owner_platform"] == "vk" and row["owner_telegram_id"] == user_id
+    if row["kind"] == "connect":
+        if not (row["platform"] == "vk" and row["telegram_id"] == user_id
+                and is_owner and role == "owner"):
+            raise PortalError("code_invalid", "код не подходит этому пользователю")
+    elif row["kind"] != "invite" or connect_only:
+        raise PortalError("code_invalid", "код не подходит этому пользователю")
+    elif role.strip().lower() == "owner":
+        raise PortalError("code_owner_invite", "приглашение с ролью владельца отключено")
+    if row["used_at"] is not None:
+        raise PortalError("code_used", "код уже использован")
+    if int(row["expires_at"]) <= now:
+        raise PortalError("code_expired", "срок действия кода истёк")
+    org_id = int(row["org_id"])
+    if row["kind"] == "invite" and not await role_permissions(conn, org_id, role):
+        raise PortalError("role_missing", "роль не найдена")
+    if is_owner:
+        role = "owner"  # A generic invite cannot replace the actual owner's membership.
+    await conn.execute("UPDATE portal_codes SET used_at=? WHERE code=?", (now, value))
+    await conn.execute(
+        "INSERT INTO portal_members(org_id,platform,telegram_id,role_key,created_at) "
+        "VALUES (?,'vk',?,?,?) ON CONFLICT(org_id,platform,telegram_id) "
+        "DO UPDATE SET role_key=excluded.role_key", (org_id, user_id, role, now),
+    )
+    return org_id, role
+
+
+async def _redeem_vk(
+    conn: aiosqlite.Connection, code: str, user_id: int, *, now: int | None,
+) -> dict[str, Any]:
+    user_id = _principal_id(user_id, "vk")
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        async with conn.execute(
+            "SELECT 1 FROM portal_accounts WHERE platform='vk' AND telegram_id=?", (user_id,),
+        ) as cur:
+            if await cur.fetchone() is None:
+                raise PortalError("forbidden", "нет VK-аккаунта")
+        org_id, role = await _consume_vk_code(conn, code, user_id, _now(now), connect_only=False)
+        org = await get_org(conn, org_id)
+        assert org is not None
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+    return {"org": org, "role_key": role}
+
+
 # --- Сессии -------------------------------------------------------------------
 
 
@@ -926,35 +1035,69 @@ def _token_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+async def register_vk_account(
+    conn: aiosqlite.Connection, user_id: int, email: str, password: str, code: str, *,
+    now: int | None = None,
+) -> str:
+    """Verify the addressed DM code, register and issue a session in one commit."""
+    user_id = _principal_id(user_id, "vk")
+    email = normalize_email(email)
+    check_password_strength(password)
+    password_hash = await asyncio.to_thread(hash_password, password)
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        timestamp = _now(now)
+        async with conn.execute(
+            "SELECT 1 FROM portal_accounts WHERE platform='vk' AND telegram_id=?", (user_id,),
+        ) as cur:
+            if await cur.fetchone() is not None:
+                raise PortalError("account_exists", "аккаунт уже зарегистрирован")
+        org_id, _ = await _consume_vk_code(conn, code, user_id, timestamp, connect_only=True)
+        async with conn.execute(
+            "INSERT INTO portal_accounts(platform,telegram_id,email,password_hash,created_at) "
+            "VALUES ('vk',?,?,?,?) ON CONFLICT(lower(email)) DO NOTHING",
+            (user_id, email, password_hash, timestamp),
+        ) as cur:
+            if cur.rowcount != 1:
+                raise PortalError("email_exists", "этот email уже зарегистрирован")
+        token = await _insert_session(conn, "vk", user_id, org_id, timestamp)
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+    return token
+
+
 async def create_session(
     conn: aiosqlite.Connection,
     telegram_id: int,
     *,
     active_org_id: int | None = None,
     now: int | None = None,
+    platform: str = "telegram",
 ) -> str:
-    timestamp = _now(now)
-    # Заодно чистим просроченные сессии: вход — единственное место, где
-    # наверняка есть read-write соединение.
-    await purge_expired_sessions(conn, now=timestamp)
-    token = secrets.token_urlsafe(32)
-    await conn.execute(
-        "INSERT INTO portal_sessions(token, platform, telegram_id, active_org_id, created_at, "
-        "expires_at) VALUES (?, 'telegram', ?, ?, ?, ?)",
-        (
-            _token_digest(token),
-            int(telegram_id),
-            active_org_id,
-            timestamp,
-            timestamp + SESSION_TTL,
-        ),
-    )
+    platform = _platform(platform)
+    token = await _insert_session(conn, platform, int(telegram_id), active_org_id, _now(now))
     await conn.commit()
     return token
 
 
+async def _insert_session(
+    conn: aiosqlite.Connection, platform: str, user_id: int, org_id: int | None, now: int,
+) -> str:
+    await _delete_expired_sessions(conn, now)
+    token = secrets.token_urlsafe(32)
+    await conn.execute(
+        "INSERT INTO portal_sessions(token, platform, telegram_id, active_org_id, created_at, "
+        "expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (_token_digest(token), platform, user_id, org_id, now, now + SESSION_TTL),
+    )
+    return token
+
+
 async def resolve_session(
-    conn: aiosqlite.Connection, token: str, *, now: int | None = None
+    conn: aiosqlite.Connection, token: str, *, now: int | None = None,
+    platform: str | None = "telegram",
 ) -> dict[str, Any] | None:
     """Прочитать сессию. Только чтение: соединение может быть read-only.
 
@@ -965,55 +1108,88 @@ async def resolve_session(
     if not token:
         return None
     timestamp = _now(now)
-    async with conn.execute(
-        "SELECT telegram_id, active_org_id, expires_at FROM portal_sessions "
-        "WHERE platform = 'telegram' AND token = ?",
-        (_token_digest(token),),
-    ) as cur:
+    # Only a trusted consumer may opt into both platforms; the cookie determines scope.
+    digest = _token_digest(token)
+    query = ("SELECT platform, telegram_id, active_org_id, expires_at "
+             "FROM portal_sessions WHERE token=?")
+    params = (digest,)
+    if platform is not None:
+        query += " AND platform=?"
+        params = (digest, _platform(platform))
+    async with conn.execute(query, params) as cur:
         row = await cur.fetchone()
     if row is None or int(row["expires_at"]) <= timestamp:
         return None
     # Наружу отдаём исходный (сырой) токен: по нему ``web/app.py`` вызывает
     # ``select_org``/``destroy_session``, как и в PG-бэкенде.
-    return {
+    result = {
         "token": token,
         "telegram_id": int(row["telegram_id"]),
         "active_org_id": row["active_org_id"],
     }
+    if platform != "telegram":
+        result["platform"] = row["platform"]
+    return result
 
 
 async def purge_expired_sessions(conn: aiosqlite.Connection, *, now: int | None = None) -> int:
     """Удалить просроченные сессии; возвращает, сколько удалено."""
-    cur = await conn.execute("DELETE FROM portal_sessions WHERE expires_at <= ?", (_now(now),))
-    deleted = int(cur.rowcount or 0)
-    await cur.close()
+    deleted = await _delete_expired_sessions(conn, _now(now))
     await conn.commit()
     return deleted
 
 
-async def destroy_session(conn: aiosqlite.Connection, token: str) -> None:
-    await conn.execute(
-        "DELETE FROM portal_sessions WHERE platform = 'telegram' AND token = ?",
-        (_token_digest(token),),
-    )
+async def _delete_expired_sessions(conn: aiosqlite.Connection, now: int) -> int:
+    async with conn.execute("DELETE FROM portal_sessions WHERE expires_at<=?", (now,)) as cur:
+        return int(cur.rowcount or 0)
+
+
+async def destroy_session(
+    conn: aiosqlite.Connection, token: str, *, platform: str | None = "telegram",
+) -> None:
+    digest = _token_digest(token)
+    if platform is None:
+        await conn.execute("DELETE FROM portal_sessions WHERE token=?", (digest,))
+    else:
+        await conn.execute("DELETE FROM portal_sessions WHERE platform=? AND token=?",
+                           (_platform(platform), digest))
     await conn.commit()
 
 
-async def select_org(conn: aiosqlite.Connection, token: str, org_id: int, telegram_id: int) -> None:
-    if await get_membership(conn, org_id, telegram_id) is None:
-        raise PortalError("forbidden", "нет доступа к организации")
-    await conn.execute(
+async def select_org(
+    conn: aiosqlite.Connection, token: str, org_id: int, telegram_id: int, *,
+    platform: str = "telegram", now: int | None = None,
+) -> None:
+    if platform == "telegram":
+        if await get_membership(conn, org_id, telegram_id) is None:
+            raise PortalError("forbidden", "нет доступа к организации")
+        await conn.execute(
+            "UPDATE portal_sessions SET active_org_id=? "
+            "WHERE platform='telegram' AND token=? AND telegram_id=?",
+            (org_id, _token_digest(token), int(telegram_id)),
+        )
+        await conn.commit()
+        return
+    async with conn.execute(
         "UPDATE portal_sessions SET active_org_id = ? "
-        "WHERE platform = 'telegram' AND token = ? AND telegram_id = ?",
-        (org_id, _token_digest(token), int(telegram_id)),
-    )
+        "WHERE platform=? AND token=? AND telegram_id=? AND expires_at>? "
+        "AND EXISTS (SELECT 1 FROM portal_members m WHERE m.platform=portal_sessions.platform "
+        "AND m.telegram_id=portal_sessions.telegram_id AND m.org_id=?)",
+        (org_id, _platform(platform), _token_digest(token), int(telegram_id), _now(now), org_id),
+    ) as cur:
+        changed = cur.rowcount
+    if changed != 1:
+        await conn.rollback()
+        raise PortalError("forbidden", "нет доступа к организации")
     await conn.commit()
 
 
-async def members(conn: aiosqlite.Connection, org_id: int) -> list[dict[str, Any]]:
+async def members(
+    conn: aiosqlite.Connection, org_id: int, *, include_platform: bool = False,
+) -> list[dict[str, Any]]:
     async with conn.execute(
         """
-        SELECT m.telegram_id, m.role_key, m.created_at,
+        SELECT m.platform, m.telegram_id, m.role_key, m.created_at,
                COALESCE(NULLIF(TRIM(COALESCE(p.first_name, '') || ' ' ||
                                     COALESCE(p.last_name, '')), ''),
                    (SELECT TRIM(u.full_name) FROM seen_users u
@@ -1024,8 +1200,13 @@ async def members(conn: aiosqlite.Connection, org_id: int) -> list[dict[str, Any
                     ORDER BY u.last_seen DESC, u.chat_id LIMIT 1)) AS display_name
         FROM portal_members m
         LEFT JOIN portal_profiles p ON p.platform = m.platform AND p.telegram_id = m.telegram_id
-        WHERE m.platform = 'telegram' AND m.org_id = ? ORDER BY m.created_at, m.telegram_id
+        WHERE m.org_id = ? AND (? OR m.platform = 'telegram')
+        ORDER BY m.created_at, m.telegram_id, m.platform
         """,
-        (org_id,),
+        (org_id, include_platform),
     ) as cur:
-        return [dict(row) for row in await cur.fetchall()]
+        result = [dict(row) for row in await cur.fetchall()]
+    if not include_platform:
+        for row in result:
+            del row["platform"]
+    return result
