@@ -320,6 +320,15 @@ class Directory:
         except (_InvalidMembership, ScopeError, VkError):
             return Guard.DENIED
 
+    async def verify_bot_admin(self, chat: ChatRef) -> bool:
+        try:
+            bot = (await self._snapshot(chat)).get(-self._store.bot_id)
+            return bot is not None and bot.admin is True and not bot.is_message_request
+        except VkAuthError:
+            raise
+        except (_InvalidMembership, ScopeError, aiosqlite.Error, VkError):
+            return False
+
     async def guard_target(
         self, chat: ChatRef, target: UserRef, *, actor: UserRef | None = None,
         kick: bool = False, rejoin: bool = False,
@@ -357,6 +366,8 @@ class Directory:
                 ))
                 if banned != rejoin:
                     return Guard.DENIED
+        except VkAuthError:
+            raise
         except (VkTransientError, aiosqlite.Error):
             return Guard.RETRYABLE
         except (_InvalidMembership, ScopeError, VkError):

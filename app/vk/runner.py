@@ -46,6 +46,7 @@ from app.vk.domain.delivery import (
 from app.vk.domain.effects import (
     DM_RESULT_PREFIX,
     SANCTION_METHODS,
+    EffectCapabilities,
     EffectStatus,
     SanctionExecutor,
     dm_result_in_scope,
@@ -63,6 +64,7 @@ from app.vk.domain.exports import (
 )
 from app.vk.domain.feed import FeedCapture
 from app.vk.domain.feed_actions import FeedActionConsumer
+from app.vk.domain.feed_effects import FeedEffects
 from app.vk.domain.history import HISTORY_REPLY_PREFIX, History
 from app.vk.domain.local_modes import LocalModes
 from app.vk.domain.logs import LogRoutes
@@ -766,6 +768,7 @@ async def _observe_startup_roles(
 async def run_vk(
     config: VKConfig, policy: RuntimePolicy, stop: asyncio.Event, *,
     check_only: bool = False,
+    approved_capabilities: Mapping[ChatRef, EffectCapabilities] | None = None,
 ) -> int:
     if not config.enabled:
         logger.info("VK: disabled")
@@ -773,6 +776,15 @@ async def run_vk(
     group_id = config.group_id
     if group_id is None:
         raise ConfigError("Не задан SHIELD_VK_GROUP_ID")
+    approved = {
+        chat: caps for chat, caps in (approved_capabilities or {}).items()
+        if chat.bot_id == group_id and chat.peer_kind == "conversation"
+        and chat.native_peer_id in policy.peers
+    }
+
+    def capabilities(chat: ChatRef) -> EffectCapabilities:
+        return approved.get(chat, EffectCapabilities())
+
     await check_schema(config.database_path)
     store = await ScopedStore.open(config.database_path, bot_id=group_id)
     publisher = None
@@ -817,10 +829,13 @@ async def run_vk(
                 sanctions = None
                 pending_deletes = None
                 directory = Directory(client, store)
-                # Readiness is not a grant. Production cannot acquire effect capabilities
-                # until per-peer pilot approvals exist.
+                # The CLI does not supply approvals. Probes and env flags grant no effects.
                 if policy.commands:
-                    sanctions = SanctionExecutor(client, store, operations, directory=directory)
+                    sanctions = SanctionExecutor(client, store, operations, directory=directory,
+                                                 capabilities=capabilities)
+                feed_effects = FeedEffects(
+                    client, directory, bot_id=group_id, capabilities=capabilities,
+                )
                 local_modes = LocalModes(config.database_path, directory, bot_id=group_id,
                                          peers=policy.peers, executor=sanctions)
                 if sanctions is not None:
@@ -872,6 +887,10 @@ async def run_vk(
                                       publisher=publisher),
                     handler=handler, feed_actions=FeedActionConsumer(
                         config.database_path, bot_id=group_id, peers=policy.peers,
+                        prepare=feed_effects.prepare,
+                        enabled=lambda: not stop.is_set() and policy.commands and any(
+                            caps.feed_actions for caps in approved.values()
+                        ),
                     ),
                     private_cases=private_cases,
                     exports=exports, upload_csv=upload_csv,

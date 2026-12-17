@@ -26,6 +26,7 @@ from app.db.vk_storage.operations import operation_key as make_key
 from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, ScopeError, UserRef
 from app.vk.transport.errors import (
     VkApiError,
+    VkAuthError,
     VkBatchError,
     VkError,
     VkFatalError,
@@ -85,6 +86,9 @@ class EffectCapabilities:
     full_message_stream: bool = False
     verified_join_stream: bool = False
     raid_kick: bool = False
+    pin: bool = False
+    feed_actions: frozenset[str] = frozenset()
+    feed_org_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,11 +485,13 @@ class SanctionExecutor:
                     "peer_id": intent.chat.native_peer_id,
                     "conversation_message_ids": [intent.message.message_id],
                 })
+            except VkAuthError:
+                raise
             except VkTransientError:
                 return EffectStatus.RETRYABLE
             except VkError:
                 return EffectStatus.DENIED
-            if not _verified_message(payload, intent):
+            if not verifies_message(payload, intent.message, intent.target):
                 return EffectStatus.DENIED
         if intent.purpose in _DM_LINKS:
             guard = await self._directory.guard_message_delete(intent.chat, intent.actor)
@@ -546,10 +552,10 @@ class SanctionExecutor:
         if decision is None:
             try:
                 response = await self._client.call(op.method, wire)
-                decision = _response_status(response, intent)
+                decision = mutation_status(response, intent.message)
             except VkError as error:
-                retry_code = _api_code(error, intent)
-                decision = _error_status(error, retry_code)
+                retry_code = mutation_error_code(error, intent.message)
+                decision = mutation_error_status(error, retry_code)
             # Cancellation or an unexpected exception leaves running work for the
             # journal to reap as unknown; never release it back to the ready queue.
         if decision is EffectStatus.RETRYABLE:
@@ -670,7 +676,7 @@ def _current_scope(current: Chat | None, intent: SanctionIntent) -> bool:
     )
 
 
-def _verified_message(payload: object, intent: SanctionIntent) -> bool:
+def verifies_message(payload: object, message: MessageRef, author: UserRef) -> bool:
     if not isinstance(payload, dict) or not _exact_int(payload.get("count"), 1):
         return False
     rows = payload.get("items")
@@ -678,26 +684,29 @@ def _verified_message(payload: object, intent: SanctionIntent) -> bool:
         return False
     row = rows[0]
     return (
-        intent.message is not None and "action" not in row
-        and _exact_int(row.get("peer_id"), intent.chat.native_peer_id)
-        and _exact_int(row.get("conversation_message_id"), intent.message.message_id)
-        and _exact_int(row.get("from_id"), intent.target.user_id)
+        "action" not in row and _exact_int(row.get("peer_id"), message.chat.native_peer_id)
+        and _exact_int(row.get("conversation_message_id"), message.message_id)
+        and _exact_int(row.get("from_id"), author.user_id)
     )
+
+
+def verifies_pin(payload: object, message: MessageRef, author: UserRef) -> bool:
+    return verifies_message({"count": 1, "items": [payload]}, message, author)
 
 
 def _exact_int(value: object, expected: int | None) -> bool:
     return type(value) is int and value == expected
 
 
-def _response_status(payload: object, intent: SanctionIntent) -> EffectStatus:
-    if intent.message is None:
+def mutation_status(payload: object, message: MessageRef | None) -> EffectStatus:
+    if message is None:
         return EffectStatus.APPLIED if _exact_int(payload, 1) else EffectStatus.UNKNOWN
     if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
         return EffectStatus.UNKNOWN
     row = payload[0]
     if (
-        not _exact_int(row.get("conversation_message_id"), intent.message.message_id)
-        or "peer_id" in row and not _exact_int(row["peer_id"], intent.chat.native_peer_id)
+        not _exact_int(row.get("conversation_message_id"), message.message_id)
+        or "peer_id" in row and not _exact_int(row["peer_id"], message.chat.native_peer_id)
     ):
         return EffectStatus.UNKNOWN
     if "error" not in row and _exact_int(row.get("response"), 1):
@@ -705,17 +714,17 @@ def _response_status(payload: object, intent: SanctionIntent) -> EffectStatus:
     return EffectStatus.UNKNOWN
 
 
-def _api_code(error: VkError, intent: SanctionIntent | None = None) -> int | None:
+def mutation_error_code(error: VkError, message: MessageRef | None = None) -> int | None:
     if isinstance(error, VkApiError):
         return error.code
-    if isinstance(error, VkBatchError) and intent and intent.message and len(error.items) == 1:
+    if isinstance(error, VkBatchError) and message is not None and len(error.items) == 1:
         item = error.items[0]
         if item.target_id == intent.message.message_id and item.outcome == "rejected":
             return item.code
     return None
 
 
-def _error_status(error: VkError, code: int | None) -> EffectStatus:
+def mutation_error_status(error: VkError, code: int | None) -> EffectStatus:
     if isinstance(error, VkUnknownOutcome):
         return EffectStatus.UNKNOWN
     if code in _BACKOFF:

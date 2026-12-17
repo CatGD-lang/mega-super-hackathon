@@ -3,7 +3,11 @@ from __future__ import annotations
 import pytest
 
 from app.db.database import connect
+from app.vk.domain.effects import EffectCapabilities
 from app.vk.domain.feed_actions import ActionResult, FeedActionConsumer
+from app.vk.domain.feed_effects import FeedEffects
+from app.vk.domain.membership import Directory
+from app.vk.transport.errors import VkUnknownOutcome
 
 from .test_runner import PEER, ingest, message, runtime
 
@@ -107,8 +111,154 @@ async def test_lost_feed_claim_is_unknown_not_retried(tmp_path):
             )
             stale = await consumer._claim()
             workers.clock.now += 46
-            assert not await consumer.run_once()
+            recovered = FeedActionConsumer(
+                path, bot_id=7, peers=frozenset({PEER}), clock=workers.clock,
+            )
+            assert not await recovered.run_once()
             assert not await consumer._finish(stale, ActionResult("succeeded", effect="deleted"))
             assert (await state(conn))[0] == ("unknown", "unconfirmed", None, 1)
+        finally:
+            await conn.close()
+
+
+@pytest.mark.parametrize("action,fault,status,code,effect", [
+    ("delete", None, "succeeded", None, "deleted"),
+    ("delete", "bad-result", "unknown", "unconfirmed", None),
+    ("delete", "bad-author", "failed", "no_rights", None),
+    ("delete", "immunity-race", "failed", "forbidden", None),
+    ("delete", "logout-race", "failed", "forbidden", None),
+    ("delete", "disable-race", "failed", "forbidden", None),
+    ("delete", "rebind-during", "unknown", "unconfirmed", None),
+    ("delete", "other-org-grant", "failed", "unsupported", None),
+    ("delete", "review-no-punish", "failed", "forbidden", None),
+    ("kick", None, "succeeded", None, "native"),
+    ("kick", "protected-target", "failed", "no_rights", None),
+    ("mute", None, "succeeded", None, "emulated"),
+    ("mute", "gap", "failed", "forbidden", None),
+    ("ban", None, "succeeded", None, "emulated"),
+    ("ban", "gap", "failed", "forbidden", None),
+    ("ban", "timeout", "unknown", "unconfirmed", None),
+    ("ban", "logout-during", "unknown", "unconfirmed", None),
+    ("pin", None, "succeeded", None, "native"),
+    ("pin", "bad-result", "unknown", "unconfirmed", None),
+    ("unpin", None, "failed", "unsupported", None),
+    ("unban", None, "succeeded", None, "emulated"),
+    ("unmute", None, "succeeded", None, "emulated"),
+    ("unmute", "expired", "failed", "forbidden", None),
+])
+async def test_vk_feed_effects_require_current_scope_and_provider_proof(
+    tmp_path, action, fault, status, code, effect,
+):
+    async with runtime(tmp_path) as (path, workers):
+        conn = await connect(path)
+        try:
+            await setup(conn, workers)
+            rows = await conn.execute_fetchall("SELECT chat_id FROM feed_actions WHERE id=1")
+            chat_id = rows[0][0]
+            release = action in {"unban", "unmute"}
+            if release:
+                await conn.execute(
+                    'INSERT INTO punishments (id,platform,org_id,chat_id,user_id,kind,source,'
+                    'reason,created_at,"until",effect) '
+                    "VALUES (1,'vk',9,?,15,?,'manual','manual',1,?,'emulated')",
+                    (chat_id, action[2:], 100 if fault == "expired" else 200),
+                )
+            await conn.execute("UPDATE feed_actions SET action=?,punishment_id=? WHERE id=1",
+                               (action, 1 if release else None))
+            if fault == "gap":
+                await conn.execute("UPDATE vk_poll_cursor SET gap_reason='history_expired'")
+            if fault == "review-no-punish":
+                await conn.execute(
+                    "INSERT INTO events(platform,bot_id,chat_id,org_id,user_id,message_id,"
+                    "verdict,score,findings_json,action,created_at) "
+                    "VALUES ('vk',7,?,9,15,5,'review',0,'[]','review_no_punish',100)", (chat_id,),
+                )
+            await conn.commit()
+            external = []
+
+            async def call(method, params):
+                original = {"peer_id": PEER, "conversation_message_id": 5,
+                            "from_id": 16 if fault == "bad-author" else 15}
+                if method == "messages.getByConversationMessageId":
+                    assert params == {"peer_id": PEER, "conversation_message_ids": [5]}
+                    return {"count": 1, "items": [original]}
+                if method == "messages.getConversationMembers":
+                    assert params["peer_id"] == PEER
+                    if fault == "logout-race":
+                        await conn.execute("DELETE FROM portal_sessions")
+                    await conn.commit()
+                    return {"count": 2, "items": [
+                        {"member_id": -7, "is_admin": True},
+                        {"member_id": 15, "is_admin": fault == "protected-target",
+                         "is_owner": False, "can_kick": True},
+                    ]}
+                external.append(method)
+                if fault == "rebind-during":
+                    await conn.execute("UPDATE chats SET org_id=NULL WHERE chat_id=?", (chat_id,))
+                if fault == "logout-during":
+                    await conn.execute("DELETE FROM portal_sessions")
+                await conn.commit()
+                if fault == "timeout":
+                    raise VkUnknownOutcome("fixture")
+                if method == "messages.delete":
+                    assert params == {"peer_id": PEER, "cmids": [5], "delete_for_all": 1}
+                    return [{"conversation_message_id": 6 if fault == "bad-result" else 5,
+                             "response": 1}]
+                if method == "messages.pin":
+                    assert params == {"peer_id": PEER, "cmid": 5}
+                    return {**original, "peer_id": PEER + int(fault == "bad-result")}
+                assert method == "messages.removeChatUser"
+                assert params == {"chat_id": 12, "member_id": 15}
+                return 1
+
+            workers.client.call = call
+            directory = Directory(workers.client, workers.store, clock=workers.clock)
+            adapter = FeedEffects(
+                workers.client, directory, bot_id=7, capabilities=lambda _: EffectCapabilities(
+                    delete_for_all=True, kick=True, full_message_stream=True,
+                    verified_join_stream=True, pin=True, feed_actions=frozenset({action}),
+                    feed_org_id=10 if fault == "other-org-grant" else 9,
+                ),
+            )
+            enabled = True
+
+            async def prepare(task):
+                nonlocal enabled
+                plan = await adapter.prepare(task)
+                if fault == "disable-race":
+                    enabled = False
+                if fault == "immunity-race":
+                    await conn.execute(
+                        'INSERT INTO immunities(platform,chat_id,user_id,"until",granted_by,'
+                        "created_at) VALUES ('vk',?,15,200,18,100)", (chat_id,),
+                    )
+                    await conn.commit()
+                return plan
+
+            consumer = FeedActionConsumer(
+                path, bot_id=7, peers=frozenset({PEER}), clock=workers.clock,
+                prepare=prepare, enabled=lambda: enabled,
+            )
+            assert await consumer.run_once()
+            assert not await consumer.run_once()
+            assert await state(conn) == [(status, code, effect, 1), ("queued", None, None, 0)]
+            if action in {"delete", "ban", "kick", "pin"} and status != "failed":
+                assert len(external) == 1
+            else:
+                assert external == []
+            rows = await conn.execute_fetchall(
+                'SELECT kind, revoked_at, "until" FROM punishments ORDER BY id',
+            )
+            if release:
+                assert [tuple(row) for row in rows] == [
+                    (action[2:], 100 if status == "succeeded" else None,
+                     100 if fault == "expired" else 200),
+                ]
+            elif action in {"mute", "ban"} and status == "succeeded":
+                assert [tuple(row) for row in rows] == [
+                    (action, None, 3700 if action == "mute" else None),
+                ]
+            else:
+                assert not rows
         finally:
             await conn.close()

@@ -8,6 +8,7 @@ HTTP success alone. Portal authorization never grants provider capabilities.
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -62,6 +63,13 @@ class _Claim:
     token: str = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class ActionPlan:
+    check: Callable[[sqlite3.Connection, float], bool]
+    apply: Callable[[sqlite3.Connection, float], ActionResult]
+    dispatch: Callable[[], Awaitable[ActionResult]] | None = None
+
+
 def _permitted(row) -> bool:
     if row["role_key"] is None or row["session_valid"] != 1:
         return False
@@ -80,6 +88,8 @@ class FeedActionConsumer(_SQLiteStore):
     def __init__(
         self, path: str | Path, *, bot_id: int, peers: frozenset[int],
         executors: dict[str, Callable[[FeedAction], Awaitable[ActionResult]]] | None = None,
+        prepare: Callable[[FeedAction], Awaitable[ActionPlan | ActionResult]] | None = None,
+        enabled: Callable[[], bool] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         super().__init__(path, clock=clock, busy_timeout_ms=5000)
@@ -88,9 +98,19 @@ class FeedActionConsumer(_SQLiteStore):
         self._bot_id = bot_id
         self._peers = peers
         self._executors = dict(executors or {})
+        self._prepare = prepare
+        self._enabled = enabled
 
-    async def _claim(self) -> _Claim | None:
+    async def _claim(self, *, allow_new: bool = True) -> _Claim | None:
         token = uuid4().hex
+
+        if not allow_new:
+            expired = await self._run(lambda conn, now: conn.execute(
+                "SELECT 1 FROM feed_actions WHERE platform='vk' AND bot_id=? "
+                "AND status='running' AND lease_expires_at<=? LIMIT 1", (self._bot_id, now),
+            ).fetchone(), write=False)
+            if expired is None:
+                return None
 
         def claim(conn, now):
             now = int(now)
@@ -101,6 +121,8 @@ class FeedActionConsumer(_SQLiteStore):
                      AND status='running' AND lease_expires_at<=? LIMIT 128)""",
                 (now, now, self._bot_id, now),
             )
+            if not allow_new:
+                return None
             row = conn.execute(
                 """UPDATE feed_actions SET status='running', claim_token=?, claimed_at=?,
                        updated_at=?, started_at=?, lease_expires_at=?, attempts=attempts+1
@@ -112,10 +134,9 @@ class FeedActionConsumer(_SQLiteStore):
 
         return await self._run(claim)
 
-    async def _validate(self, claim: _Claim) -> FeedAction | ActionResult:
-        def read(conn, now):
-            row = conn.execute(
-                """SELECT a.*, c.native_peer_id, m.user_id AS author, m.created_at AS sent_at,
+    def _read_claim(self, conn, now, claim: _Claim) -> FeedAction | ActionResult:
+        row = conn.execute(
+            """SELECT a.*, c.native_peer_id, m.user_id AS author, m.created_at AS sent_at,
                           o.owner_platform, o.owner_telegram_id, member.role_key, role.perms,
                           EXISTS (SELECT 1 FROM portal_sessions s WHERE s.token=a.session_digest
                             AND s.platform=a.actor_platform AND s.telegram_id=a.actor_telegram_id
@@ -123,7 +144,8 @@ class FeedActionConsumer(_SQLiteStore):
                           EXISTS (SELECT 1 FROM punishments p
                             WHERE p.platform='vk' AND p.org_id=a.org_id
                             AND p.id=a.punishment_id AND p.chat_id=a.chat_id AND p.user_id=m.user_id
-                            AND p.kind=substr(a.action,3) AND p.revoked_at IS NULL
+                             AND p.kind=substr(a.action,3) AND p.effect='emulated'
+                             AND p.revoked_at IS NULL
                             AND (p.until IS NULL OR p.until>?)) AS active_punishment
                    FROM feed_actions a
                    JOIN chats c ON c.platform=a.platform AND c.bot_id=a.bot_id
@@ -139,45 +161,103 @@ class FeedActionConsumer(_SQLiteStore):
                      AND role.key=member.role_key
                    WHERE a.platform='vk' AND a.bot_id=? AND a.id=? AND a.status='running'
                      AND a.claim_token=? AND a.lease_expires_at>?""",
-                (now, now, self._bot_id, claim.id, claim.token, now),
-            ).fetchone()
-            if row is None or row["native_peer_id"] not in self._peers:
-                return ActionResult("failed", "chat_moved")
-            if (
-                not _permitted(row) or row["created_at"] + _QUEUE_TTL <= now
-                or not now - RETENTION_SECONDS < row["sent_at"] <= now + 60
-                or row["target_user_id"] != row["author"] or row["author"] is None
-                or row["author"] <= 0 or row["action"].startswith("un")
-                and row["action"] != "unpin" and row["active_punishment"] != 1
-            ):
-                return ActionResult("failed", "forbidden")
-            return FeedAction(
-                row["id"], row["chat_id"], row["message_id"], row["native_peer_id"], row["org_id"],
-                row["actor_telegram_id"], row["actor_platform"], row["action"], row["author"],
-                row["punishment_id"],
-            )
+            (now, now, self._bot_id, claim.id, claim.token, now),
+        ).fetchone()
+        if row is None or row["native_peer_id"] not in self._peers:
+            return ActionResult("failed", "chat_moved")
+        if (
+            not _permitted(row) or row["created_at"] + _QUEUE_TTL <= now
+            or not now - RETENTION_SECONDS < row["sent_at"] <= now + 60
+            or row["target_user_id"] != row["author"] or row["author"] is None
+            or row["author"] <= 0 or row["action"].startswith("un")
+            and row["action"] != "unpin" and row["active_punishment"] != 1
+        ):
+            return ActionResult("failed", "forbidden")
+        return FeedAction(
+            row["id"], row["chat_id"], row["message_id"], row["native_peer_id"], row["org_id"],
+            row["actor_telegram_id"], row["actor_platform"], row["action"], row["author"],
+            row["punishment_id"],
+        )
 
-        return await self._run(read, write=False)
+    async def _validate(self, claim: _Claim) -> FeedAction | ActionResult:
+        return await self._run(lambda conn, now: self._read_claim(conn, now, claim), write=False)
 
     async def _finish(self, claim: _Claim, result: ActionResult) -> bool:
-        return await self._run(lambda conn, now: bool(conn.execute(
+        return await self._run(lambda conn, now: self._write_result(conn, now, claim, result))
+
+    def _write_result(self, conn, now, claim: _Claim, result: ActionResult) -> bool:
+        return bool(conn.execute(
             """UPDATE feed_actions SET status=?, error_code=?, effect=?, finished_at=?,
                    updated_at=?, claim_token=NULL, lease_expires_at=NULL
                WHERE platform='vk' AND bot_id=? AND id=? AND status='running'
                  AND claim_token=? AND lease_expires_at>?""",
             (result.status, result.code, result.effect, int(now), int(now),
              self._bot_id, claim.id, claim.token, now),
-        ).rowcount))
+        ).rowcount)
+
+    async def _run_plan(self, claim: _Claim, action: FeedAction, plan: ActionPlan) -> None:
+        def recheck(conn, now):
+            current = self._read_claim(conn, now, claim)
+            if isinstance(current, ActionResult):
+                return current
+            if (current != action or self._enabled is None or not self._enabled()
+                    or not plan.check(conn, now)):
+                return ActionResult("failed", "forbidden")
+            return None
+
+        def finish(conn, now, *, after_dispatch=False):
+            result = recheck(conn, now)
+            if result is None:
+                result = plan.apply(conn, now)
+            elif after_dispatch:
+                result = ActionResult("unknown", "unconfirmed")
+            if not self._write_result(conn, now, claim, result):
+                raise RuntimeError("VK feed action lost its transactional fence")
+
+        if plan.dispatch is None:
+            await self._run(lambda conn, now: finish(conn, now)
+                            if self._owned(conn, now, claim) else None)
+            return
+        rejected = await self._run(recheck, write=False)
+        if rejected is not None:
+            await self._finish(claim, rejected)
+            return
+        result = await plan.dispatch()
+        if result.status == "succeeded":
+            await self._run(lambda conn, now: finish(conn, now, after_dispatch=True)
+                            if self._owned(conn, now, claim) else None)
+        else:
+            await self._finish(claim, result)
+
+    def _owned(self, conn, now, claim: _Claim) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM feed_actions WHERE platform='vk' AND bot_id=? AND id=? "
+            "AND status='running' AND claim_token=? AND lease_expires_at>?",
+            (self._bot_id, claim.id, claim.token, now),
+        ).fetchone() is not None
 
     async def run_once(self) -> bool:
-        if not self._executors:
-            return False  # Do not claim work until an operator has verified a capability.
-        claim = await self._claim()
+        approved = bool(self._executors) or (
+            self._prepare is not None and self._enabled is not None and self._enabled()
+        )
+        claim = await self._claim(allow_new=approved)
         if claim is None:
             return False
         action = await self._validate(claim)
         if isinstance(action, ActionResult):
             result = action
+        elif self._prepare is not None:
+            try:
+                plan = await self._prepare(action)
+                if isinstance(plan, ActionPlan):
+                    await self._run_plan(claim, action, plan)
+                    return True
+                result = plan
+            except VkAuthError:
+                await self._finish(claim, ActionResult("failed", "no_rights"))
+                raise
+            except VkError:
+                result = ActionResult("unknown", "unconfirmed")
         elif (execute := self._executors.get(action.action)) is None:
             result = ActionResult("failed", "unsupported")
         else:
