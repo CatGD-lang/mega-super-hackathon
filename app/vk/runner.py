@@ -53,6 +53,7 @@ from app.vk.domain.exports import (
 )
 from app.vk.domain.feed import FeedCapture
 from app.vk.domain.feed_actions import FeedActionConsumer
+from app.vk.domain.history import HISTORY_REPLY_PREFIX, History
 from app.vk.domain.logs import LogRoutes
 from app.vk.domain.membership import Directory
 from app.vk.domain.moderation import Moderator
@@ -170,6 +171,7 @@ class Workers:
         private_cases: PrivateCases | None = None,
         exports: Exports | None = None,
         upload_csv: Callable[[object, bytes], Awaitable[str]] | None = None,
+        history: History | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
@@ -184,6 +186,7 @@ class Workers:
         self.private_cases = private_cases
         self.exports = exports
         self.upload_csv = upload_csv
+        self.history = history
         self.clock = clock
         self._menus: dict[str, tuple[float, MenuReply]] = {}
         self._dm_denials: OrderedDict[int, float] = OrderedDict()
@@ -521,6 +524,8 @@ class Workers:
                     raise
                 except VkError:
                     allowed = False
+            if allowed and op.operation_key.startswith(HISTORY_REPLY_PREFIX):
+                allowed = self.history is not None and await self.history.allows_delivery(op)
             if stop.is_set():
                 await self.operations.release_claim(claim)
                 return
@@ -642,8 +647,10 @@ async def run_vk(
                 private_cases = None
                 exports = None
                 upload_csv = None
+                history = None
                 if policy.commands:
                     directory = Directory(client, store)
+                    history = History(config.database_path)
                     private_cases = PrivateCases(config.database_path, directory)
                     if policy.direct_messages and policy.csv_upload_host:
                         exports = Exports(config.database_path, directory)
@@ -666,6 +673,7 @@ async def run_vk(
                         branding=Branding(config.database_path, bot_id=group_id,
                                           owner_id=policy.branding_owner),
                         relief=Relief(config.database_path, directory),
+                        history=history,
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,
@@ -677,6 +685,7 @@ async def run_vk(
                     ),
                     private_cases=private_cases,
                     exports=exports, upload_csv=upload_csv,
+                    history=history,
                 )
                 async with LongPoll(client, inbox, lease) as poller:
                     await _supervise(workers, poller, lease, stop)
