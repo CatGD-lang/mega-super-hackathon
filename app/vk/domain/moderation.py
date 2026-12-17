@@ -15,7 +15,7 @@ from app.analysis.rules import load_ruleset
 from app.analysis.stopwords import DETECTOR_NAME
 from app.db.contract.models import Chat
 from app.db.vk_storage.ingress import InboxClaim
-from app.db.vk_storage.moderation import ModerationRecords
+from app.db.vk_storage.moderation import ModerationRecords, active_mute
 from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, ScopeError, UserRef
 from app.services.dedup import DedupCache
 from app.services.stopwords import StopwordService
@@ -187,7 +187,12 @@ class Moderator:
         if self._records is not None:
             assert claim is not None
             first_observed = await self._records.first_observed(claim, chat)
-        if settings.mode not in {"review", "auto"}:
+        mute = bool(
+            self._records is not None and settings.org_id and self._executor is not None
+            and self._executor.supports_mute(chat) and is_human(event.native_author_id)
+            and await self._records.has_emulated_mute(chat, settings.org_id, event.native_author_id)
+        )
+        if settings.mode not in {"review", "auto"} and not mute:
             return ModerationOutcome(skipped="mode_off")
         key = (chat.chat_id, delivery_key)
         if key in self._recent or key in self._inflight:
@@ -195,7 +200,7 @@ class Moderator:
         self._inflight.add(key)
         try:
             outcome = await self._handle_message(
-                event, chat, settings, delivery_key, first_observed, claim,
+                event, chat, settings, delivery_key, first_observed, claim, mute=mute,
             )
         finally:
             self._inflight.remove(key)
@@ -206,7 +211,7 @@ class Moderator:
 
     async def _handle_message(
         self, event: IncomingMessage, chat: ChatRef, settings: Chat, delivery_key: str,
-        first_observed: bool, claim: InboxClaim | None,
+        first_observed: bool, claim: InboxClaim | None, *, mute: bool,
     ) -> ModerationOutcome:
         user = UserRef("vk", event.native_author_id)
         human = is_human(user.user_id)
@@ -242,18 +247,22 @@ class Moderator:
             first_observed=first_observed is True and verified, exemption=exemption,
             target_verified=verified and bool(settings.org_id), warn_ttl=self._warn_ttl,
         )
+        mute = (mute and verified and exemption is None and not verdict.no_punish
+                and not verdict.degraded and not plan.review)
+        if mute:
+            plan = replace(plan, delete=True)
         if not plan.review and not plan.delete:
             return ModerationOutcome(plan, skipped=plan.skipped)
         if await self._store.get_chat(chat) != settings:
             return ModerationOutcome(skipped="settings_changed")
         return await self._record(
-            event, chat, settings, user, plan, delivery_key, now, claim, first_observed,
+            event, chat, settings, user, plan, delivery_key, now, claim, first_observed, mute=mute,
         )
 
     async def _record(
         self, event: IncomingMessage, chat: ChatRef, settings: Chat, user: UserRef,
         plan: ModerationPlan, delivery_key: str, now: int, claim: InboxClaim | None,
-        first_observed: bool,
+        first_observed: bool, *, mute: bool,
     ) -> ModerationOutcome:
         verdict = plan.verdict
         cmid = event.cmid
@@ -271,26 +280,28 @@ class Moderator:
             # A review owns the disposition of its original; do not race a reviewer
             # with a second journal entry that can delete the same message.
             if (plan.delete and not plan.review and message is not None
-                    and settings.org_id and self._executor):
-                candidate = SanctionIntent(
-                    delivery_key, chat, settings.org_id, user, message=message,
-                    automatic_mode=settings.mode,
-                )
-                if self._executor.supports(candidate):
-                    intent = candidate
+                    and settings.org_id and self._executor is not None
+                    and self._executor.supports_action(chat, deletes=True, automatic=True)):
+                intent = "mute_delete" if mute else "auto_delete"
 
             queued = None
 
             def write_intent(conn, stamp, event_id):
                 nonlocal queued
                 if intent is not None and stamp < claim.received_at + REPLY_TTL:
-                    linked = replace(intent, audit=(event_id, "auto_delete"))
+                    if mute and not active_mute(conn, stamp, chat, settings.org_id, user.user_id):
+                        return
+                    linked = SanctionIntent(
+                        delivery_key, chat, settings.org_id, user, message=message,
+                        automatic_mode=settings.mode, audit=(event_id, intent),
+                    )
                     linked.persist(conn, stamp, deadline=claim.received_at + REPLY_TTL)
                     conn.execute(
-                        "UPDATE events SET action = 'auto:delete_pending' "
+                        "UPDATE events SET action = ? "
                         "WHERE platform = 'vk' AND bot_id = ? AND chat_id = ? "
                         "AND org_id = ? AND id = ?",
-                        (chat.bot_id, chat.chat_id, settings.org_id, event_id),
+                        ("mute:delete_pending" if mute else "auto:delete_pending",
+                         chat.bot_id, chat.chat_id, settings.org_id, event_id),
                     )
                     queued = linked
 

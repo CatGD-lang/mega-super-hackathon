@@ -35,6 +35,7 @@ from app.vk.domain.reports import Reports
 from app.vk.domain.review import Reviews
 from app.vk.domain.roster import Roster
 from app.vk.domain.router import Router
+from app.vk.domain.sanctions import ManualSanctions
 from app.vk.domain.settings import ChatSettings
 from app.vk.domain.warnings import Warnings
 from app.vk.runner import RuntimePolicy, Workers, check_schema, run_vk
@@ -1213,13 +1214,70 @@ async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_p
         assert (await workers.operations.get(7, "sanction")).status is OperationStatus.QUEUED
 
 
+@pytest.mark.parametrize("name,grant", [("kick", True), ("mute", True), ("mute", False)])
+async def test_manual_sanction_uses_same_peer_reply_and_one_fence(tmp_path, name, grant):
+    async with runtime(tmp_path) as (path, workers):
+        chat = await workers.store.allocate_chat(PEER, "conversation")
+        conn = await connect(path)
+        try:
+            await conn.execute("INSERT INTO portal_orgs VALUES (1, 17, 'org', 100, 'vk')")
+            await conn.execute("UPDATE chats SET org_id = 1 WHERE chat_id = ?", (chat.chat_id,))
+            await conn.commit()
+        finally:
+            await conn.close()
+        directory = Directory(workers.client, workers.store, clock=workers.clock)
+        executor = SanctionExecutor(
+            workers.client, workers.store, workers.operations, directory=directory,
+            clock=workers.clock, capabilities=lambda ref: EffectCapabilities(
+                delete_for_all=grant and ref == chat, kick=grant and ref == chat,
+                full_message_stream=grant and ref == chat,
+            ),
+        )
+        workers.handler = Router(
+            workers.store, directory, Moderator(workers.store, directory=directory),
+            PortalStore(path, bot_id=7), ButtonRegistry(bot_id=7),
+            manual_sanctions=ManualSanctions(path, directory, executor, clock=workers.clock),
+        )
+        workers.client.answer = {"count": 3, "items": [
+            {"member_id": 15, "is_admin": False, "is_owner": False, "can_kick": True},
+            {"member_id": 17, "is_admin": True}, {"member_id": -7, "is_admin": True},
+        ]}
+        text = f"/{name}" + (" 2m fixture" if name == "mute" else " fixture")
+        claim = await ingest(workers, message(native_author_id=17, cmid=6, text=text,
+                                              reply=Quote(15, "original", PEER, 5)))
+        await workers.handle(claim)
+        await workers.handle(claim)
+        _, response = await send_one(workers, 123)
+        if not grant:
+            assert response["message"] == commands.UNAVAILABLE
+            assert not await workers.store.recent_events(chat)
+        else:
+            event, = await workers.store.recent_events(chat)
+            assert event.user_id == 15
+            if name == "mute":
+                mute, = await workers.store.active_punishments(
+                    chat, UserRef("vk", 15), kinds=("mute",), now=100,
+                )
+                assert mute.until == 220
+                assert await ModerationRecords(path, clock=workers.clock).has_emulated_mute(
+                    chat, 1, 15,
+                )
+                assert event.action == "manual:mute"
+            else:
+                assert event.action == "manual:kick_pending"
+                assert "не подтверждён" in response["message"]
+                operation = await workers.operations.claim(7, ttl_seconds=1)
+                assert operation.operation.method == "messages.removeChatUser"
+        assert await workers.operations.claim(7, ttl_seconds=1) is None
+
+
 @pytest.mark.parametrize("action,separate_log", [
     ("keep", False), ("warn", True), ("whitelist", True),
-    ("delete", False), ("delete", True), ("kick", True),
+    ("delete", False), ("delete", True), ("kick", True), ("mute", True),
 ])
 async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, separate_log):
     dest_peer = PEER + separate_log
-    case = {"keep": 0, "warn": 1, "whitelist": 2, "delete": 3, "kick": 4}[action]
+    case = {"keep": 0, "warn": 1, "whitelist": 2, "delete": 3, "kick": 4, "mute": 4}[action]
     native = action in {"delete", "kick"}
     policy = RuntimePolicy(frozenset({PEER, dest_peer}), True, True)
     async with runtime(tmp_path, policy=policy) as (path, workers):
@@ -1232,8 +1290,9 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
             return SanctionExecutor(
                 workers.client, workers.store, workers.operations, directory=directory,
                 clock=workers.clock, capabilities=lambda ref: EffectCapabilities(
-                    delete_for_all=native and ref.native_peer_id == PEER,
+                    delete_for_all=(native or action == "mute") and ref.native_peer_id == PEER,
                     kick=native and ref.native_peer_id == PEER,
+                    full_message_stream=action == "mute" and ref.native_peer_id == PEER,
                 ),
             )
 
@@ -1318,6 +1377,9 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
         )
         _, confirmation = await send_one(workers, 901)
         assert confirmation["peer_id"] == dest_peer
+        if action == "mute":
+            assert await records.has_emulated_mute(source, 1, 15)
+            assert "права VK не изменены" in confirmation["message"]
         if native:
             assert "Результат ещё не подтверждён" in confirmation["message"]
             workers.sanctions = executor()

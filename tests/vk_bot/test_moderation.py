@@ -20,6 +20,7 @@ from app.vk.domain.effects import (
 from app.vk.domain.membership import Directory as VkDirectory
 from app.vk.domain.membership import Member
 from app.vk.domain.moderation import Moderator
+from app.vk.transport.errors import VkTransientApiError
 from app.vk.transport.events import Delivery, IncomingEdit, IncomingMessage, MediaRef
 from app.vk.transport.inbox import CommitResult, PollCommit
 
@@ -245,7 +246,10 @@ async def test_first_observed_is_scoped_and_committed_with_review(setup, tmp_pat
     assert await records.first_observed(third, peer2)
 
 
-@pytest.mark.parametrize("outcome", ["ok", "crash", "expiry", "rollback", "scope_race"])
+@pytest.mark.parametrize("outcome", [
+    "ok", "crash", "expiry", "rollback", "scope_race", "mute", "unmuted", "reconciled",
+    "retry_exhaustion",
+])
 async def test_fenced_delete_is_recovered_and_audited(setup, tmp_path, outcome):
     store, chat = setup
     now = float(NOW)
@@ -277,8 +281,10 @@ async def test_fenced_delete_is_recovered_and_audited(setup, tmp_path, outcome):
                     "from_id": ACTOR.user_id,
                 }]}
             writes.append((method, params))
-            if outcome == "crash":
+            if outcome in {"crash", "reconciled"}:
                 raise asyncio.CancelledError
+            if outcome == "retry_exhaustion":
+                raise VkTransientApiError(6)
             return [{"conversation_message_id": MESSAGE.cmid, "response": 1}]
 
     def executor():
@@ -291,7 +297,17 @@ async def test_fenced_delete_is_recovered_and_audited(setup, tmp_path, outcome):
             ),
         )
 
-    moderator = Moderator(store, Analyzer(BLOCK), directory=Directory(), records=records,
+    local_mute = outcome in {"mute", "unmuted"}
+    if local_mute:
+        await store.update_chat(chat, mode="off")
+        await records._run(lambda conn, _: conn.execute(
+            """INSERT INTO punishments(platform, chat_id, org_id, user_id, kind, source, effect,
+                                       created_at)
+               VALUES ('vk', ?, 1, ?, 'mute', 'manual', 'emulated', 1)""",
+            (chat.chat_id, ACTOR.user_id),
+        ))
+    moderator = Moderator(store, Analyzer(*(() if local_mute else (BLOCK,))),
+                          directory=Directory(), records=records,
                           executor=executor(), clock=clock)
 
     async def analyze():
@@ -315,18 +331,38 @@ async def test_fenced_delete_is_recovered_and_audited(setup, tmp_path, outcome):
     key = result.delete.intent.key
     assert delivery.delivery_key not in key
     assert not await inbox.owns_claim(inbound)
-    assert (await store.get_event(chat, result.event_id)).action == "auto:delete_pending"
+    base = "mute:delete" if local_mute else "auto:delete"
+    assert (await store.get_event(chat, result.event_id)).action == f"{base}_pending"
     restarted = executor()
     pending = await operations.claim(chat.bot_id, ttl_seconds=5, method="messages.delete")
-    if outcome == "crash":
+    if outcome in {"crash", "reconciled"}:
         with pytest.raises(asyncio.CancelledError):
             await restarted.dispatch_claim(pending)
         now += 6
         await operations.reap(chat.bot_id)
+        assert (await operations.get(chat.bot_id, key)).status is OperationStatus.UNKNOWN
+        if outcome == "reconciled":
+            await operations.reconcile(chat.bot_id, key, outcome=OperationStatus.SUCCEEDED)
     elif outcome == "expiry":
         now = pending.operation.deadline
         await operations.reap(chat.bot_id)
+    elif outcome == "retry_exhaustion":
+        attempts = pending.operation.max_attempts
+        for attempt in range(attempts):
+            assert pending is not None
+            await restarted.dispatch_claim(pending)
+            op = await operations.get(chat.bot_id, key)
+            if attempt + 1 < attempts:
+                assert op.status is OperationStatus.QUEUED
+                now = op.not_before
+                pending = await operations.claim(chat.bot_id, ttl_seconds=5)
+        assert len(writes) == attempts
     else:
+        if outcome == "unmuted":
+            await records._run(lambda conn, _: conn.execute(
+                "UPDATE punishments SET revoked_at = ? WHERE chat_id = ? AND platform = 'vk'",
+                (int(now), chat.chat_id),
+            ))
         if outcome == "scope_race":
             begin = operations.begin_dispatch
 
@@ -344,10 +380,15 @@ async def test_fenced_delete_is_recovered_and_audited(setup, tmp_path, outcome):
         "crash": (OperationStatus.UNKNOWN, "auto:delete_unknown"),
         "expiry": (OperationStatus.FAILED, "auto:delete_failed"),
         "scope_race": (OperationStatus.FAILED, "auto:delete_failed"),
+        "mute": (OperationStatus.SUCCEEDED, "mute:delete"),
+        "unmuted": (OperationStatus.FAILED, "mute:delete_failed"),
+        "reconciled": (OperationStatus.SUCCEEDED, "auto:delete"),
+        "retry_exhaustion": (OperationStatus.FAILED, "auto:delete_failed"),
     }[outcome]
     assert (await operations.get(chat.bot_id, key)).status is status
     assert await operations.claim(chat.bot_id, ttl_seconds=5, method="messages.delete") is None
-    assert len(writes) == int(outcome in {"ok", "crash"})
+    if outcome != "retry_exhaustion":
+        assert len(writes) == int(outcome in {"ok", "crash", "mute", "reconciled"})
     assert await records._run(lambda conn, _: conn.execute(
         "SELECT action FROM events WHERE id = ?", (result.event_id,),
     ).fetchone()[0], write=False) == action

@@ -15,6 +15,7 @@ from typing import Literal
 import aiosqlite
 
 from app.db.contract.models import Chat
+from app.db.vk_storage.moderation import active_mute
 from app.db.vk_storage.operations import (
     Operation,
     OperationClaim,
@@ -46,6 +47,7 @@ _KEY_PREFIX = "vk-sanction-v1"
 _DIGEST = re.compile(r"[a-f0-9]{64}").fullmatch
 _LINKS = {
     "auto_delete": (_DELETE, "auto:delete"),
+    "mute_delete": (_DELETE, "mute:delete"),
     "manual_kick": (_KICK, "manual:kick"),
     "review_delete": (_DELETE, "manual:delete"),
     "review_kick": (_KICK, "manual:kick"),
@@ -98,13 +100,16 @@ class SanctionIntent:
             )
             or self.message is not None and self.message.chat != self.chat
             or self.actor is None and (
-                self.message is None or self.automatic_mode not in {"auto", "review"}
+                self.message is None or (
+                    self.automatic_mode not in {"auto", "review"}
+                    and not (self.mute and self.automatic_mode == "off")
+                )
             )
             or self.actor is not None and self.automatic_mode is not None
             or self.audit is not None and (
                 type(self.audit[0]) is not int or not 0 < self.audit[0] < 2**63
                 or self.audit[1] not in _LINKS or _LINKS[self.audit[1]][0] != self.method
-                or (self.audit[1] == "auto_delete") != (self.actor is None)
+                or (self.audit[1] in {"auto_delete", "mute_delete"}) != (self.actor is None)
             )
         ):
             raise ScopeError("Invalid VK sanction scope")
@@ -112,6 +117,10 @@ class SanctionIntent:
     @property
     def method(self) -> str:
         return _DELETE if self.message is not None else _KICK
+
+    @property
+    def mute(self) -> bool:
+        return self.audit is not None and self.audit[1] == "mute_delete"
 
     @property
     def key(self) -> str:
@@ -232,6 +241,9 @@ class SanctionExecutor:
         return (chat.platform == "vk" and chat.peer_kind == "conversation"
                 and chat.bot_id == self._store.bot_id
                 and self._enabled(chat, deletes=deletes, automatic=automatic))
+
+    def supports_mute(self, chat: ChatRef) -> bool:
+        return self.supports_action(chat, deletes=True, automatic=True)
 
     async def enqueue_delete(
         self, message: MessageRef, target: UserRef, *, source_id: str, actor: UserRef | None = None,
@@ -411,6 +423,8 @@ def _durable_scope(conn: sqlite3.Connection, now: float, intent: SanctionIntent)
         """SELECT 1 FROM immunities WHERE platform = 'vk' AND chat_id = ? AND user_id = ?
            AND "until" > ?""", (chat.chat_id, intent.target.user_id, int(now)),
     ).fetchone() is not None:
+        return False
+    if intent.mute and not active_mute(conn, now, chat, intent.org_id, intent.target.user_id):
         return False
     if intent.audit is None:
         return True

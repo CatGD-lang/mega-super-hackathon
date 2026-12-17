@@ -71,6 +71,7 @@ from app.vk.domain.reports import Reports
 from app.vk.domain.review import Reviews
 from app.vk.domain.roster import Roster
 from app.vk.domain.router import Response, Router
+from app.vk.domain.sanctions import ManualSanctions
 from app.vk.domain.settings import ChatSettings
 from app.vk.domain.warnings import Warnings
 from app.vk.transport.capabilities import probe_readiness
@@ -735,6 +736,9 @@ async def run_vk(
                         relief=Relief(config.database_path, directory),
                         history=history,
                         local_modes=local_modes,
+                        manual_sanctions=ManualSanctions(
+                            config.database_path, directory, sanctions,
+                        ),
                     )
                 workers = Workers(
                     store=store, inbox=inbox, operations=operations,

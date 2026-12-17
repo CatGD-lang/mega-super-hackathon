@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
-from app.db.vk_storage.moderation import _chat
+from app.db.vk_storage.moderation import MUTE_APPLIED, _chat, write_mute
 from app.db.vk_storage.operations import SQLiteOperations, operation_key
 from app.db.vk_storage.scoped import ChatRef
 from app.services.review import DEFAULT_REVIEW_TTL
@@ -25,6 +25,7 @@ NATIVE_CHOICES = {
     "delete": "Удаление поставлено в очередь. Результат ещё не подтверждён.",
     "kick": "Исключение поставлено в очередь. Результат ещё не подтверждён.",
 }
+REVIEW_CHOICES = LOCAL_CHOICES | NATIVE_CHOICES | {"mute": MUTE_APPLIED}
 REVIEW_REPLY_TTL = 90
 
 
@@ -74,9 +75,9 @@ class ReviewRecords(_SQLiteStore):
         effect: ReviewEffect | None = None,
     ) -> bool:
         event = claim.event
-        replies = NATIVE_CHOICES if effect is not None else LOCAL_CHOICES
         if (
-            decision not in replies or not 0 < actor < CHAT_BASE
+            decision not in REVIEW_CHOICES or (effect is not None) != (decision in NATIVE_CHOICES)
+            or not 0 < actor < CHAT_BASE
             or not isinstance(event, (ButtonPress, IncomingMessage))
             or event.native_author_id != actor or actor == target
             or claim.group_id != destination.bot_id or event.bot_id != claim.group_id
@@ -99,7 +100,7 @@ class ReviewRecords(_SQLiteStore):
                 return False
             if effect is not None and effect.subject != ReviewSubject(target, row["message_id"]):
                 return False
-            if (decision == "warn" or effect is not None) and conn.execute(
+            if (decision in {"warn", "mute"} or effect is not None) and conn.execute(
                 """SELECT 1 FROM immunities WHERE platform = 'vk' AND chat_id = ?
                    AND user_id = ? AND "until" > ?""", (source.chat_id, target, int(now)),
             ).fetchone() is not None:
@@ -115,6 +116,10 @@ class ReviewRecords(_SQLiteStore):
             )
             if effect is not None:
                 effect.persist(conn, now, deadline)
+            elif decision == "mute":
+                settings = _chat(conn, source)
+                write_mute(conn, now, source, org_id, target=target, actor=actor,
+                           event_id=event_id, duration=settings["mute_duration"])
             elif decision == "warn":
                 conn.execute(
                     """INSERT INTO warnings(platform, chat_id, org_id, user_id, moderator_id,
@@ -142,7 +147,7 @@ class ReviewRecords(_SQLiteStore):
                 conn, now, claim.group_id,
                 operation_key("vk-review-reply", claim.delivery_key, decision, claim.peer_id),
                 peer_id=claim.peer_id, method="messages.send", deadline=deadline, max_attempts=1,
-                params={"peer_id": claim.peer_id, "message": replies[decision],
+                params={"peer_id": claim.peer_id, "message": REVIEW_CHOICES[decision],
                         "disable_mentions": 1, "dont_parse_links": 1},
             )
             return True

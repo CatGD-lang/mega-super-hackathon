@@ -37,6 +37,8 @@ from app.vk.domain.relief import Relief
 from app.vk.domain.reports import Reports
 from app.vk.domain.review import Reviews
 from app.vk.domain.roster import Roster
+from app.vk.domain.sanctions import COMMANDS as SANCTION_COMMANDS
+from app.vk.domain.sanctions import ManualSanctions
 from app.vk.domain.settings import ChatSettings, SettingsChange, StopwordArgs
 from app.vk.domain.warnings import Warnings
 from app.vk.transport.events import ButtonPress, IncomingMessage, MemberChange, ServiceAction
@@ -62,6 +64,7 @@ class Router:
         relief: Relief | None = None,
         history: History | None = None,
         local_modes: LocalModes | None = None,
+        manual_sanctions: ManualSanctions | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
@@ -82,6 +85,7 @@ class Router:
         self._relief = relief
         self._history = history
         self._local_modes = local_modes
+        self._manual_sanctions = manual_sanctions
 
     def _prompt(self, event: IncomingMessage | ButtonPress, reply: PortalReply) -> Response:
         if reply.peer_id != event.native_peer_id:
@@ -214,6 +218,10 @@ class Router:
                 )
             if self._relief is not None and parsed.name in RELIEF_COMMANDS:
                 return await self._relief.apply(
+                    claim, source, parsed.name, parsed.args, expected_org=settings.org_id,
+                )
+            if self._manual_sanctions is not None and parsed.name in SANCTION_COMMANDS:
+                return await self._manual_sanctions.apply(
                     claim, source, parsed.name, parsed.args, expected_org=settings.org_id,
                 )
             if self._local_modes is not None and parsed.name in MODE_COMMANDS:

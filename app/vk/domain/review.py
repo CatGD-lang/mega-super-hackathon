@@ -7,8 +7,8 @@ from dataclasses import replace
 from app.commands import Access
 from app.db.vk_storage.ingress import InboxClaim
 from app.db.vk_storage.review import (
-    LOCAL_CHOICES,
     NATIVE_CHOICES,
+    REVIEW_CHOICES,
     ReviewEffect,
     ReviewRecords,
     ReviewSubject,
@@ -23,6 +23,7 @@ from app.vk.transport.events import CHAT_BASE, ButtonPress, IncomingMessage
 _KEEP = Choice("Оставить", "keep")
 _WARN = Choice("Предупредить без удаления", "warn")
 _WHITELIST = Choice("В белый список", "whitelist")
+_MUTE = Choice("Локальный мут", "mute")
 _NATIVE = (Choice("Удалить", "delete"), Choice("Исключить", "kick"))
 
 
@@ -96,6 +97,8 @@ class Reviews:
                 choices += tuple(choice for choice in _NATIVE if self._executor.supports_action(
                     source, deletes=choice.action == "delete",
                 ) and (choice.action != "delete" or subject.cmid is not None))
+                if self._executor.supports_mute(source):
+                    choices += (_MUTE,)
         try:
             menu = self.buttons.prepare(
                 display, choices, review=target, shared_review=True, allow_callback=same_peer,
@@ -112,7 +115,7 @@ class Reviews:
     ) -> bool:
         review, action = selection.review, selection.choice.action
         if (
-            review is None or action not in (LOCAL_CHOICES | NATIVE_CHOICES)
+            review is None or action not in REVIEW_CHOICES
             or event.bot_id != self._store.bot_id
             or event.native_peer_id not in self._peers
             or review.source.native_peer_id not in self._peers
@@ -136,7 +139,10 @@ class Reviews:
         if (action in NATIVE_CHOICES
                 and self._intent(review, subject, action, actor.user_id) is None):
             return False
-        if action == "warn" or action in NATIVE_CHOICES:
+        if action == "mute" and (self._executor is None
+                                 or not self._executor.supports_mute(review.source)):
+            return False
+        if action in {"warn", "mute"} or action in NATIVE_CHOICES:
             return await self._directory.guard_target(
                 review.source, UserRef("vk", subject.author), actor=actor, kick=action == "kick",
             ) is Guard.ALLOWED
@@ -158,6 +164,9 @@ class Reviews:
                 return False
             action = choice.choice.action
             effect = None
+            if action == "mute" and (self._executor is None
+                                     or not self._executor.supports_mute(review.source)):
+                return False
             if action in NATIVE_CHOICES:
                 intent = self._intent(review, subject, action, event.native_author_id)
                 if intent is None:

@@ -92,6 +92,10 @@ class ModerationRecords(_SQLiteStore):
             and _first(conn, chat, claim.event.native_author_id), write=False,
         )
 
+    async def has_emulated_mute(self, chat: ChatRef, org_id: int, user_id: int) -> bool:
+        return await self._run(lambda conn, now: active_mute(conn, now, chat, org_id, user_id),
+                               write=False)
+
     async def observe(self, claim: InboxClaim, chat: ChatRef, *, complete: bool) -> bool:
         """Remember an original author before a command or finish a non-incident atomically."""
         if not _check_message(claim, chat):
@@ -108,6 +112,7 @@ class ModerationRecords(_SQLiteStore):
             return True
 
         return await self._run(write)
+
 
     async def record(
         self, claim: InboxClaim, chat: ChatRef, expected: Chat, verdict: Verdict, *,
@@ -156,3 +161,33 @@ class ModerationRecords(_SQLiteStore):
             return event_id
 
         return await self._run(write)
+
+
+def active_mute(
+    conn: sqlite3.Connection, now: float, chat: ChatRef, org_id: int, target: int,
+) -> bool:
+    return conn.execute(
+        """SELECT 1 FROM punishments WHERE platform = 'vk' AND chat_id = ? AND org_id = ?
+           AND user_id = ? AND kind = 'mute' AND effect = 'emulated' AND revoked_at IS NULL
+           AND ("until" IS NULL OR "until" > ?)""", (chat.chat_id, org_id, target, int(now)),
+    ).fetchone() is not None
+
+
+MUTE_APPLIED = (
+    "Локальный мут записан. Бот может удалять новые наблюдаемые сообщения после публикации; "
+    "права VK не изменены."
+)
+
+
+def write_mute(
+    conn: sqlite3.Connection, now: float, chat: ChatRef, org_id: int,
+    *, target: int, actor: int, event_id: int, duration: int,
+) -> None:
+    stamp = int(now)
+    conn.execute(
+        """INSERT INTO punishments(platform, chat_id, org_id, user_id, kind, source,
+                                  moderator_id, reason, event_id, created_at, "until", effect)
+           VALUES ('vk', ?, ?, ?, 'mute', 'manual', ?, 'manual', ?, ?, ?, 'emulated')""",
+        (chat.chat_id, org_id, target, actor, event_id, stamp,
+         stamp + duration if duration else None),
+    )
