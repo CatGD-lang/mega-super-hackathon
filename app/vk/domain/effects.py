@@ -37,12 +37,19 @@ from .membership import Directory, Guard, MethodClient, is_human
 
 _DELETE = "messages.delete"
 _KICK = "messages.removeChatUser"
+SANCTION_METHODS = (_DELETE, _KICK)
 _BACKOFF = {6: 2, 9: 16, 29: 61, 984: 16}
 _DENIED = frozenset({5, 7, 14, 15, 27, 917, 924, 925, 936, 945, 946, 983, 1017})
 _NOT_FOUND = frozenset({927, 935})
 _JOURNAL_WINDOW = 120
 _KEY_PREFIX = "vk-sanction-v1"
 _DIGEST = re.compile(r"[a-f0-9]{64}").fullmatch
+_LINKS = {
+    "auto_delete": (_DELETE, "auto:delete"),
+    "manual_kick": (_KICK, "manual:kick"),
+    "review_delete": (_DELETE, "manual:delete"),
+    "review_kick": (_KICK, "manual:kick"),
+}
 
 
 class EffectStatus(StrEnum):
@@ -75,6 +82,7 @@ class SanctionIntent:
     actor: UserRef | None = None
     message: MessageRef | None = None  # None selects kick, not ban
     automatic_mode: str | None = None
+    audit: tuple[int, str] | None = None
     _source_digest: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -83,7 +91,7 @@ class SanctionIntent:
             or not self.source_id.isprintable()
             or self.chat.platform != "vk" or self.chat.peer_kind != "conversation"
             or self.chat.native_peer_id is None or self.chat.native_peer_id <= CHAT_BASE
-            or type(self.org_id) is not int or self.org_id <= 0
+            or type(self.org_id) is not int or not 0 < self.org_id < 2**63
             or self.target.platform != "vk" or not is_human(self.target.user_id)
             or self.actor is not None and (
                 self.actor.platform != "vk" or not is_human(self.actor.user_id)
@@ -93,6 +101,11 @@ class SanctionIntent:
                 self.message is None or self.automatic_mode not in {"auto", "review"}
             )
             or self.actor is not None and self.automatic_mode is not None
+            or self.audit is not None and (
+                type(self.audit[0]) is not int or not 0 < self.audit[0] < 2**63
+                or self.audit[1] not in _LINKS or _LINKS[self.audit[1]][0] != self.method
+                or (self.audit[1] == "auto_delete") != (self.actor is None)
+            )
         ):
             raise ScopeError("Invalid VK sanction scope")
 
@@ -107,10 +120,11 @@ class SanctionIntent:
         digest = self._source_digest or make_key("vk-sanction-source", self.source_id, "", "")
         actor = self.actor.user_id if self.actor else 0
         cmid = self.message.message_id if self.message else 0
+        link = f"{self.audit[0]}:{self.audit[1]}:" if self.audit is not None else ""
         return (
             f"{_KEY_PREFIX}:{self.chat.bot_id}:{self.chat.native_peer_id}:{self.chat.chat_id}:"
             f"{self.org_id}:{actor}:{self.target.user_id}:{cmid}:{self.automatic_mode or '-'}:"
-            f"{digest}"
+            f"{link}{digest}"
         )
 
     @classmethod
@@ -120,7 +134,7 @@ class SanctionIntent:
         if len(key) > 256:
             return None
         fields = key.split(":")
-        if len(fields) != 10 or fields[0] != _KEY_PREFIX or not _DIGEST(fields[-1]):
+        if len(fields) not in {10, 12} or fields[0] != _KEY_PREFIX or not _DIGEST(fields[-1]):
             return None
         try:
             bot, peer, chat_id, org, actor, target, cmid = map(int, fields[1:8])
@@ -132,6 +146,7 @@ class SanctionIntent:
                 UserRef("vk", actor) if actor else None,
                 MessageRef(chat, cmid) if cmid else None,
                 None if fields[8] == "-" else fields[8],
+                (int(fields[9]), fields[10]) if len(fields) == 12 else None,
             )
         except (TypeError, ValueError):
             return None
@@ -151,6 +166,26 @@ class SanctionIntent:
             conn, now, self.chat.bot_id, self.key, peer_id=self.chat.native_peer_id,
             method=self.method, params=self.params, deadline=min(deadline, now + _JOURNAL_WINDOW),
         )
+
+    def update_audit(self, conn: sqlite3.Connection, status: OperationStatus) -> None:
+        if self.audit is None:
+            return
+        event_id, purpose = self.audit
+        base = _LINKS[purpose][1]
+        tag = base if status is OperationStatus.SUCCEEDED else f"{base}_{status.value}"
+        conn.execute(
+            "UPDATE events SET action = ? WHERE platform = 'vk' AND bot_id = ? AND chat_id = ? "
+            "AND org_id = ? AND id = ? AND user_id = ? AND action IN (?, ?)",
+            (tag, self.chat.bot_id, self.chat.chat_id, self.org_id, event_id, self.target.user_id,
+             f"{base}_pending", f"{base}_unknown"),
+        )
+
+
+def update_sanction_audit(conn: sqlite3.Connection, operation: Operation) -> None:
+    if operation.method in SANCTION_METHODS:
+        intent = SanctionIntent.recover(operation)
+        if intent is not None:
+            intent.update_audit(conn, operation.status)
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +222,16 @@ class SanctionExecutor:
         return (caps.delete_for_all if deletes else caps.kick) is True and (
             not automatic or caps.full_message_stream is True
         )
+
+    def supports(self, intent: SanctionIntent) -> bool:
+        return self.supports_action(
+            intent.chat, deletes=intent.message is not None, automatic=intent.actor is None,
+        )
+
+    def supports_action(self, chat: ChatRef, *, deletes: bool, automatic: bool = False) -> bool:
+        return (chat.platform == "vk" and chat.peer_kind == "conversation"
+                and chat.bot_id == self._store.bot_id
+                and self._enabled(chat, deletes=deletes, automatic=automatic))
 
     async def enqueue_delete(
         self, message: MessageRef, target: UserRef, *, source_id: str, actor: UserRef | None = None,
@@ -279,7 +324,8 @@ class SanctionExecutor:
         return None
 
     async def dispatch_claim(
-        self, claim: OperationClaim, intent: SanctionIntent | None = None,
+        self, claim: OperationClaim, intent: SanctionIntent | None = None, *,
+        stopping: Callable[[], bool] | None = None,
     ) -> EffectResult:
         op = claim.operation
         if intent is None:
@@ -296,9 +342,22 @@ class SanctionExecutor:
             decision = EffectStatus.RETRYABLE
         except ScopeError:
             decision = EffectStatus.DENIED
-        request = await self._operations.begin_dispatch(claim)
+        if stopping is not None and stopping():
+            await self._operations.release_claim(claim)
+            return EffectResult(EffectStatus.RETRYABLE, intent)
+        if decision not in (None, EffectStatus.RETRYABLE):
+            rejected = await self._operations.reject_claim(claim)
+            return EffectResult(decision if rejected else EffectStatus.UNKNOWN, intent)
+        authorized = True
+
+        def verify_scope(conn: sqlite3.Connection, now: float) -> bool:
+            nonlocal authorized
+            authorized = _durable_scope(conn, now, intent)
+            return authorized
+
+        request = await self._operations.begin_dispatch(claim, authorize=verify_scope)
         if request is None:
-            return EffectResult(EffectStatus.UNKNOWN, intent)
+            return EffectResult(EffectStatus.UNKNOWN if authorized else EffectStatus.DENIED, intent)
         wire = request.params
         if (
             request.claim.operation.method != intent.method
@@ -332,6 +391,38 @@ class SanctionExecutor:
             if not await self._operations.finish(request.claim, outcome=outcome):
                 decision = EffectStatus.UNKNOWN
         return EffectResult(decision, intent)
+
+    async def reject_claim(self, claim: OperationClaim) -> None:
+        op = claim.operation
+        if op.group_id == self._store.bot_id and op.method in SANCTION_METHODS:
+            await self._operations.reject_claim(claim)
+
+
+def _durable_scope(conn: sqlite3.Connection, now: float, intent: SanctionIntent) -> bool:
+    chat = intent.chat
+    row = conn.execute(
+        """SELECT mode FROM chats WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
+           AND native_peer_id = ? AND org_id = ? AND peer_kind = 'conversation' AND enabled = 1""",
+        (chat.bot_id, chat.chat_id, chat.native_peer_id, intent.org_id),
+    ).fetchone()
+    if row is None or intent.automatic_mode is not None and row["mode"] != intent.automatic_mode:
+        return False
+    if conn.execute(
+        """SELECT 1 FROM immunities WHERE platform = 'vk' AND chat_id = ? AND user_id = ?
+           AND "until" > ?""", (chat.chat_id, intent.target.user_id, int(now)),
+    ).fetchone() is not None:
+        return False
+    if intent.audit is None:
+        return True
+    event_id, purpose = intent.audit
+    cmid = intent.message.message_id if intent.message is not None else None
+    return conn.execute(
+        """SELECT 1 FROM events WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
+           AND org_id = ? AND id = ? AND user_id = ? AND action = ?
+           AND (? IS NULL OR message_id = ?)""",
+        (chat.bot_id, chat.chat_id, intent.org_id, event_id, intent.target.user_id,
+         f"{_LINKS[purpose][1]}_pending", cmid, cmid),
+    ).fetchone() is not None
 
 
 def _current_scope(current: Chat | None, intent: SanctionIntent) -> bool:

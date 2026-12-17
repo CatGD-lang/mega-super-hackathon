@@ -20,9 +20,10 @@ from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, ScopeErro
 from app.services.dedup import DedupCache
 from app.services.stopwords import StopwordService
 from app.services.strikes import DEFAULT_WARN_TTL, Punishment, StrikeDecision, StrikePolicy
+from app.vk.domain.delivery import REPLY_TTL
 from app.vk.transport.events import CHAT_BASE, Event, IncomingMessage
 
-from .effects import EffectResult, EffectStatus, SanctionExecutor
+from .effects import EffectResult, EffectStatus, SanctionExecutor, SanctionIntent
 from .membership import Directory, is_human, matches_event
 
 _DELIVERY_CACHE_LIMIT = 4096
@@ -264,14 +265,45 @@ class Moderator:
                     for f in verdict.findings]
         action = "review_no_punish" if verdict.no_punish else "review" if plan.review else "none"
         warning_recorded = plan.strike.punishment is not Punishment.NONE
+        deletion = EffectResult(EffectStatus.UNSUPPORTED) if plan.delete else None
         if self._records is not None and claim is not None:
+            intent = None
+            # A review owns the disposition of its original; do not race a reviewer
+            # with a second journal entry that can delete the same message.
+            if (plan.delete and not plan.review and message is not None
+                    and settings.org_id and self._executor):
+                candidate = SanctionIntent(
+                    delivery_key, chat, settings.org_id, user, message=message,
+                    automatic_mode=settings.mode,
+                )
+                if self._executor.supports(candidate):
+                    intent = candidate
+
+            queued = None
+
+            def write_intent(conn, stamp, event_id):
+                nonlocal queued
+                if intent is not None and stamp < claim.received_at + REPLY_TTL:
+                    linked = replace(intent, audit=(event_id, "auto_delete"))
+                    linked.persist(conn, stamp, deadline=claim.received_at + REPLY_TTL)
+                    conn.execute(
+                        "UPDATE events SET action = 'auto:delete_pending' "
+                        "WHERE platform = 'vk' AND bot_id = ? AND chat_id = ? "
+                        "AND org_id = ? AND id = ?",
+                        (chat.bot_id, chat.chat_id, settings.org_id, event_id),
+                    )
+                    queued = linked
+
             event_id = await self._records.record(
                 claim, chat, settings, verdict, findings=findings, action=action,
                 first_observed=first_observed,
                 warning=(plan.strike.reason, self._warn_ttl) if warning_recorded else None,
+                after_record=write_intent if intent is not None else None,
             )
             if event_id is None:
                 return ModerationOutcome(skipped="fenced")
+            if queued is not None:
+                deletion = EffectResult(EffectStatus.QUEUED, queued)
         else:
             event_id = await self._store.add_event(
                 chat, message=message, user=user, verdict=verdict.action.value, score=verdict.score,
@@ -283,12 +315,7 @@ class Moderator:
                     chat, user, rule_id=rule.rule_id if rule else None, reason=plan.strike.reason,
                     ttl_seconds=self._warn_ttl, now=now,
                 )
-        deletion = None
-        if plan.delete:
-            deletion = EffectResult(EffectStatus.UNSUPPORTED)
-            # The live runtime only uses the transactional path. An external intent
-            # cannot be added after fenced completion until both share the transaction.
-            if message is not None and self._executor is not None and self._records is None:
+            if plan.delete and message is not None and self._executor is not None:
                 deletion = await self._executor.enqueue_delete(
                     message, user, source_id=delivery_key, expected_org_id=settings.org_id,
                     expected_mode=settings.mode,

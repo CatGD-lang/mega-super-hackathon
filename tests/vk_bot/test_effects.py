@@ -148,8 +148,8 @@ async def test_claim_wire_requires_exact_types(setup):
     # Simulate a mismatched dispatch request returned by the operation port.
     original = ops.begin_dispatch
 
-    async def wrong_wire(claim):
-        request = await original(claim)
+    async def wrong_wire(claim, **kwargs):
+        request = await original(claim, **kwargs)
         return replace(request, params_json=request.params_json.replace(
             '"delete_for_all":1', '"delete_for_all":true',
         ))

@@ -6,28 +6,55 @@ from dataclasses import replace
 
 from app.commands import Access
 from app.db.vk_storage.ingress import InboxClaim
-from app.db.vk_storage.review import LOCAL_CHOICES, ReviewRecords
-from app.db.vk_storage.scoped import ChatRef, ScopedStore, UserRef
+from app.db.vk_storage.review import (
+    LOCAL_CHOICES,
+    NATIVE_CHOICES,
+    ReviewEffect,
+    ReviewRecords,
+    ReviewSubject,
+)
+from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, UserRef
 from app.vk.domain.buttons import ButtonRegistry, ButtonSelection, Choice, ReviewTarget
 from app.vk.domain.delivery import MenuReply, ReviewNotice
-from app.vk.domain.membership import Directory, Guard
+from app.vk.domain.effects import SanctionExecutor, SanctionIntent
+from app.vk.domain.membership import Directory, Guard, is_human
 from app.vk.transport.events import CHAT_BASE, ButtonPress, IncomingMessage
 
 _KEEP = Choice("Оставить", "keep")
 _WARN = Choice("Предупредить без удаления", "warn")
 _WHITELIST = Choice("В белый список", "whitelist")
+_NATIVE = (Choice("Удалить", "delete"), Choice("Исключить", "kick"))
 
 
 class Reviews:
     def __init__(
         self, store: ScopedStore, directory: Directory, records: ReviewRecords,
-        *, peers: frozenset[int],
+        *, peers: frozenset[int], executor: SanctionExecutor | None = None,
     ) -> None:
         self._store = store
         self._directory = directory
         self._records = records
         self._peers = peers
+        self._executor = executor
         self.buttons = ButtonRegistry(bot_id=store.bot_id, authorize_review=self.authorize)
+
+    def _intent(
+        self, review: ReviewTarget, subject: ReviewSubject, action: str,
+        actor: int,
+    ) -> SanctionIntent | None:
+        if self._executor is None or not is_human(subject.author) or not is_human(actor):
+            return None
+        original = None
+        if action == "delete":
+            if type(subject.cmid) is not int or not 0 < subject.cmid < 2**63:
+                return None
+            original = MessageRef(review.source, subject.cmid)
+        intent = SanctionIntent(
+            f"review:{review.event_id}", review.source, review.org_id,
+            UserRef("vk", subject.author), actor=UserRef("vk", actor), message=original,
+            audit=(review.event_id, f"review_{action}"),
+        )
+        return intent if self._executor.supports(intent) else None
 
     async def notice(
         self, event: IncomingMessage, source: ChatRef, event_id: int,
@@ -44,17 +71,17 @@ class Reviews:
         if recover and await self._directory.access(event, source) < Access.MODERATOR:
             return None
 
-        async def current_author() -> int | None:
-            return await self._records.open_author(
+        async def current_subject() -> ReviewSubject | None:
+            return await self._records.open_subject(
                 source, destination, target.org_id, event_id,
             )
 
-        author = await current_author()
-        if author is None or recover and self.buttons.has_review(target):
+        subject = await current_subject()
+        if subject is None or recover and self.buttons.has_review(target):
             return None
 
         async def open_review() -> bool:
-            return await current_author() == author and (
+            return await current_subject() == subject and (
                 not recover or await self._directory.access(event, source) >= Access.MODERATOR
             )
 
@@ -62,9 +89,13 @@ class Reviews:
         display = event if same_peer else replace(
             event, native_peer_id=destination.native_peer_id, cmid=None,
         )
-        choices = (_KEEP, _WARN, _WHITELIST) if 0 < author < CHAT_BASE else (
-            _KEEP,
-        )
+        choices = (_KEEP,)
+        if 0 < subject.author < CHAT_BASE:
+            choices += (_WARN, _WHITELIST)
+            if self._executor is not None:
+                choices += tuple(choice for choice in _NATIVE if self._executor.supports_action(
+                    source, deletes=choice.action == "delete",
+                ) and (choice.action != "delete" or subject.cmid is not None))
         try:
             menu = self.buttons.prepare(
                 display, choices, review=target, shared_review=True, allow_callback=same_peer,
@@ -81,7 +112,8 @@ class Reviews:
     ) -> bool:
         review, action = selection.review, selection.choice.action
         if (
-            review is None or action not in LOCAL_CHOICES or event.bot_id != self._store.bot_id
+            review is None or action not in (LOCAL_CHOICES | NATIVE_CHOICES)
+            or event.bot_id != self._store.bot_id
             or event.native_peer_id not in self._peers
             or review.source.native_peer_id not in self._peers
         ):
@@ -95,15 +127,18 @@ class Reviews:
         destination = await self._store.resolve_chat(event.native_peer_id)
         if destination is None:
             return False
-        target = await self._records.open_author(
+        subject = await self._records.open_subject(
             review.source, destination, review.org_id, review.event_id,
         )
         actor = UserRef("vk", event.native_author_id)
-        if target is None or target == actor.user_id:
+        if subject is None or subject.author == actor.user_id:
             return False
-        if action == "warn":
+        if (action in NATIVE_CHOICES
+                and self._intent(review, subject, action, actor.user_id) is None):
+            return False
+        if action == "warn" or action in NATIVE_CHOICES:
             return await self._directory.guard_target(
-                review.source, UserRef("vk", target), actor=actor,
+                review.source, UserRef("vk", subject.author), actor=actor, kick=action == "kick",
             ) is Guard.ALLOWED
         return await self._directory.conversation_access(review.source, actor) >= Access.MODERATOR
 
@@ -116,15 +151,26 @@ class Reviews:
             return False
         committed = False
         try:
-            target = await self._records.open_author(
+            subject = await self._records.open_subject(
                 review.source, destination, review.org_id, review.event_id,
             )
-            if target is None:
+            if subject is None:
                 return False
+            action = choice.choice.action
+            effect = None
+            if action in NATIVE_CHOICES:
+                intent = self._intent(review, subject, action, event.native_author_id)
+                if intent is None:
+                    return False
+
+                def persist(conn, now, deadline):
+                    intent.persist(conn, now, deadline=deadline)
+
+                effect = ReviewEffect(subject, persist)
             committed = await self._records.settle(
                 claim, review.source, destination, org_id=review.org_id, event_id=review.event_id,
-                actor=event.native_author_id, target=target, decision=choice.choice.action,
-                menu_cmid=choice.menu_cmid,
+                actor=event.native_author_id, target=subject.author, decision=action,
+                menu_cmid=choice.menu_cmid, effect=effect,
             )
             return committed
         finally:

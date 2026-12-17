@@ -22,6 +22,7 @@ from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.cases import PrivateCases
 from app.vk.domain.chat_rules import ChatRules
 from app.vk.domain.delivery import ReplyQueue, neutral_ack, split_text
+from app.vk.domain.effects import EffectCapabilities, SanctionExecutor, update_sanction_audit
 from app.vk.domain.exports import Exports
 from app.vk.domain.feed import FeedCapture
 from app.vk.domain.logs import LogRoutes
@@ -1214,16 +1215,31 @@ async def test_replies_do_not_claim_sanctions_and_commands_obey_peer_scope(tmp_p
 
 @pytest.mark.parametrize("action,separate_log", [
     ("keep", False), ("warn", True), ("whitelist", True),
+    ("delete", False), ("delete", True), ("kick", True),
 ])
 async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, separate_log):
     dest_peer = PEER + separate_log
-    case = {"keep": 0, "warn": 1, "whitelist": 2}[action]
+    case = {"keep": 0, "warn": 1, "whitelist": 2, "delete": 3, "kick": 4}[action]
+    native = action in {"delete", "kick"}
     policy = RuntimePolicy(frozenset({PEER, dest_peer}), True, True)
     async with runtime(tmp_path, policy=policy) as (path, workers):
         directory = Directory(workers.client, workers.store, clock=workers.clock)
+        workers.operations = SQLiteOperations(
+            path, clock=workers.clock, on_terminal=update_sanction_audit,
+        )
+
+        def executor():
+            return SanctionExecutor(
+                workers.client, workers.store, workers.operations, directory=directory,
+                clock=workers.clock, capabilities=lambda ref: EffectCapabilities(
+                    delete_for_all=native and ref.native_peer_id == PEER,
+                    kick=native and ref.native_peer_id == PEER,
+                ),
+            )
+
         records = ModerationRecords(path, clock=workers.clock)
         reviews = Reviews(workers.store, directory, ReviewRecords(path, clock=workers.clock),
-                          peers=workers.policy.peers)
+                          peers=workers.policy.peers, executor=executor())
         workers.handler = Router(
             workers.store, directory, Moderator(workers.store, directory=directory, records=records,
                                                 clock=workers.clock),
@@ -1244,15 +1260,26 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
         await workers.store.update_chat(source, mode="review", first_message_action="review")
         source_admin = False
         provider_call = workers.client.call
+        writes = []
+        sanction_stop = asyncio.Event()
 
         async def call(method, params):
             if method == "messages.getConversationMembers":
                 admin = source_admin if params["peer_id"] == PEER else True
                 return {"count": 3, "items": [
-                    {"member_id": 15, "is_admin": False, "is_owner": False},
+                    {"member_id": 15, "is_admin": False, "is_owner": False, "can_kick": True},
                     {"member_id": 17, "is_admin": admin, "is_owner": False},
                     {"member_id": -7, "is_admin": True, "is_owner": False},
                 ]}
+            if method == "messages.getByConversationMessageId":
+                assert params == {"peer_id": PEER, "conversation_message_ids": [5]}
+                return {"count": 1, "items": [{
+                    "peer_id": PEER, "conversation_message_id": 5, "from_id": 15,
+                }]}
+            if method in {"messages.delete", "messages.removeChatUser"}:
+                writes.append((method, params))
+                sanction_stop.set()
+                return [{"conversation_message_id": 5, "response": 1}] if action == "delete" else 1
             return await provider_call(method, params)
 
         workers.client.call = call
@@ -1269,7 +1296,8 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
             if separate_log:
                 return message(native_peer_id=dest_peer, native_author_id=17, cmid=21,
                                text=str(case + 1), reply=Quote(-7, "notice", dest_peer, 20))
-            button = json.loads(prompt["keyboard"])["buttons"][0][case]["action"]
+            buttons = json.loads(prompt["keyboard"])["buttons"]
+            button = [button for row in buttons for button in row][case]["action"]
             return ButtonPress(bot_id=7, native_peer_id=PEER, native_author_id=17, cmid=20,
                                event_id=key, payload_json=button["payload"])
 
@@ -1279,7 +1307,9 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
         source_admin = True
         await workers.handle(await ingest(workers, click("allowed"), "allowed"))
         await workers.handle(await ingest(workers, click("replayed"), "replayed"))
-        assert (await workers.store.get_event(source, incident.id)).action == f"manual:{action}"
+        pending = "_pending" if native else ""
+        stored = await workers.store.get_event(source, incident.id)
+        assert stored.action == f"manual:{action}{pending}"
         assert await workers.store.count_warnings(source, UserRef("vk", 15), now=100) == (
             action == "warn"
         )
@@ -1288,6 +1318,16 @@ async def test_review_uses_source_role_and_settles_only_once(tmp_path, action, s
         )
         _, confirmation = await send_one(workers, 901)
         assert confirmation["peer_id"] == dest_peer
+        if native:
+            assert "Результат ещё не подтверждён" in confirmation["message"]
+            workers.sanctions = executor()
+            await asyncio.wait_for(workers.dispatch_sanctions(sanction_stop), timeout=1)
+            assert writes == ([
+                ("messages.delete", {"peer_id": PEER, "cmids": [5], "delete_for_all": 1}),
+            ] if action == "delete" else [
+                ("messages.removeChatUser", {"chat_id": PEER - CHAT_BASE, "member_id": 15}),
+            ])
+            assert (await workers.store.get_event(source, incident.id)).action == f"manual:{action}"
         assert await workers.operations.claim(7, ttl_seconds=1) is None
 
 

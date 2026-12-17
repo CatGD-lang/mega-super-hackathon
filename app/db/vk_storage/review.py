@@ -1,10 +1,11 @@
-"""Scoped, fenced SQLite transitions for local-only VK review decisions."""
+"""Scoped, fenced SQLite transitions for VK review decisions."""
 
 from __future__ import annotations
 
 import sqlite3
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.db.vk_storage.ingress import InboxClaim, SQLiteInbox, _SQLiteStore
@@ -20,7 +21,23 @@ LOCAL_CHOICES = {
     "warn": "Предупреждение записано. Сообщение не удалено.",
     "whitelist": "Участник добавлен в белый список исходной беседы.",
 }
+NATIVE_CHOICES = {
+    "delete": "Удаление поставлено в очередь. Результат ещё не подтверждён.",
+    "kick": "Исключение поставлено в очередь. Результат ещё не подтверждён.",
+}
 REVIEW_REPLY_TTL = 90
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewSubject:
+    author: int
+    cmid: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewEffect:
+    subject: ReviewSubject
+    persist: Callable[[sqlite3.Connection, float, float], None]
 
 
 class ReviewRecords(_SQLiteStore):
@@ -42,22 +59,24 @@ class ReviewRecords(_SQLiteStore):
             (source.bot_id, source.chat_id, org_id, event_id, now - DEFAULT_REVIEW_TTL),
         ).fetchone()
 
-    async def open_author(
+    async def open_subject(
         self, source: ChatRef, destination: ChatRef, org_id: int, event_id: int,
-    ) -> int | None:
+    ) -> ReviewSubject | None:
         def read(conn, now):
             row = self._open(conn, now, source, destination, org_id, event_id)
-            return None if row is None else row["user_id"]
+            return None if row is None else ReviewSubject(row["user_id"], row["message_id"])
 
         return await self._run(read, write=False)
 
     async def settle(
         self, claim: InboxClaim, source: ChatRef, destination: ChatRef, *,
         org_id: int, event_id: int, actor: int, target: int, decision: str, menu_cmid: int,
+        effect: ReviewEffect | None = None,
     ) -> bool:
         event = claim.event
+        replies = NATIVE_CHOICES if effect is not None else LOCAL_CHOICES
         if (
-            decision not in LOCAL_CHOICES or not 0 < actor < CHAT_BASE
+            decision not in replies or not 0 < actor < CHAT_BASE
             or not isinstance(event, (ButtonPress, IncomingMessage))
             or event.native_author_id != actor or actor == target
             or claim.group_id != destination.bot_id or event.bot_id != claim.group_id
@@ -76,9 +95,11 @@ class ReviewRecords(_SQLiteStore):
             deadline = claim.received_at + REVIEW_REPLY_TTL
             if row is None or row["user_id"] != target or now >= deadline:
                 return False
-            if decision in {"warn", "whitelist"} and not 0 < target < CHAT_BASE:
+            if decision != "keep" and not 0 < target < CHAT_BASE:
                 return False
-            if decision == "warn" and conn.execute(
+            if effect is not None and effect.subject != ReviewSubject(target, row["message_id"]):
+                return False
+            if (decision == "warn" or effect is not None) and conn.execute(
                 """SELECT 1 FROM immunities WHERE platform = 'vk' AND chat_id = ?
                    AND user_id = ? AND "until" > ?""", (source.chat_id, target, int(now)),
             ).fetchone() is not None:
@@ -89,9 +110,12 @@ class ReviewRecords(_SQLiteStore):
             conn.execute(
                 "UPDATE events SET action = ? WHERE platform = 'vk' AND bot_id = ? "
                 "AND chat_id = ? AND org_id = ? AND id = ? AND action = 'review'",
-                (f"manual:{decision}", source.bot_id, source.chat_id, org_id, event_id),
+                (f"manual:{decision}" + ("_pending" if effect else ""),
+                 source.bot_id, source.chat_id, org_id, event_id),
             )
-            if decision == "warn":
+            if effect is not None:
+                effect.persist(conn, now, deadline)
+            elif decision == "warn":
                 conn.execute(
                     """INSERT INTO warnings(platform, chat_id, org_id, user_id, moderator_id,
                                             rule_id, reason, created_at, expires_at)
@@ -118,7 +142,7 @@ class ReviewRecords(_SQLiteStore):
                 conn, now, claim.group_id,
                 operation_key("vk-review-reply", claim.delivery_key, decision, claim.peer_id),
                 peer_id=claim.peer_id, method="messages.send", deadline=deadline, max_attempts=1,
-                params={"peer_id": claim.peer_id, "message": LOCAL_CHOICES[decision],
+                params={"peer_id": claim.peer_id, "message": replies[decision],
                         "disable_mentions": 1, "dont_parse_links": 1},
             )
             return True

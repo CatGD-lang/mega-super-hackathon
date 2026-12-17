@@ -1,3 +1,5 @@
+import asyncio
+import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -6,9 +8,16 @@ from app.analysis.base import ActionHint, Category, Finding, Severity, VerdictAc
 from app.db.database import connect, init_db
 from app.db.vk_storage.ingress import SQLiteInbox
 from app.db.vk_storage.moderation import ModerationRecords
+from app.db.vk_storage.operations import OperationStatus, SQLiteOperations
 from app.db.vk_storage.scoped import ScopedStore, UserRef
 from app.services.strikes import Punishment
-from app.vk.domain.effects import EffectStatus
+from app.vk.domain.effects import (
+    EffectCapabilities,
+    EffectStatus,
+    SanctionExecutor,
+    update_sanction_audit,
+)
+from app.vk.domain.membership import Directory as VkDirectory
 from app.vk.domain.membership import Member
 from app.vk.domain.moderation import Moderator
 from app.vk.transport.events import Delivery, IncomingEdit, IncomingMessage, MediaRef
@@ -234,3 +243,111 @@ async def test_first_observed_is_scoped_and_committed_with_review(setup, tmp_pat
     assert await records.observe(second, chat, complete=True)
     third = await inbox.claim(chat.bot_id, ttl_seconds=10)
     assert await records.first_observed(third, peer2)
+
+
+@pytest.mark.parametrize("outcome", ["ok", "crash", "expiry", "rollback", "scope_race"])
+async def test_fenced_delete_is_recovered_and_audited(setup, tmp_path, outcome):
+    store, chat = setup
+    now = float(NOW)
+
+    def clock():
+        return now
+
+    path = tmp_path / "vk.db"
+    inbox = SQLiteInbox(path, clock=clock)
+    operations = SQLiteOperations(path, clock=clock, on_terminal=update_sanction_audit)
+    records = ModerationRecords(path, clock=clock)
+    lease = await inbox.acquire(chat.bot_id, ttl_seconds=100)
+    cursor = (await inbox.poll_state(lease)).cursor
+    delivery = Delivery("unlogged-delivery", PEER, MESSAGE)
+    assert await inbox.commit(lease, PollCommit(cursor, "1", (delivery,))) is CommitResult.COMMITTED
+    inbound = await inbox.claim(chat.bot_id, ttl_seconds=5)
+    writes = []
+
+    class Client:
+        async def call(self, method, params):
+            if method == "messages.getConversationMembers":
+                return {"count": 2, "items": [
+                    {"member_id": -chat.bot_id, "is_admin": True},
+                    {"member_id": ACTOR.user_id, "is_admin": False, "is_owner": False},
+                ]}
+            if method == "messages.getByConversationMessageId":
+                return {"count": 1, "items": [{
+                    "peer_id": PEER, "conversation_message_id": MESSAGE.cmid,
+                    "from_id": ACTOR.user_id,
+                }]}
+            writes.append((method, params))
+            if outcome == "crash":
+                raise asyncio.CancelledError
+            return [{"conversation_message_id": MESSAGE.cmid, "response": 1}]
+
+    def executor():
+        client = Client()
+        return SanctionExecutor(
+            client, store, operations, clock=clock,
+            directory=VkDirectory(client, store, clock=clock),
+            capabilities=lambda ref: EffectCapabilities(
+                delete_for_all=ref == chat, full_message_stream=ref == chat,
+            ),
+        )
+
+    moderator = Moderator(store, Analyzer(BLOCK), directory=Directory(), records=records,
+                          executor=executor(), clock=clock)
+
+    async def analyze():
+        return await moderator.handle(inbound.event, chat, delivery_key=inbound.delivery_key,
+                                      claim=inbound)
+
+    if outcome == "rollback":
+        await records._run(lambda conn, _: conn.execute(
+            "CREATE TRIGGER bad_intent BEFORE INSERT ON vk_operations "
+            "BEGIN SELECT RAISE(ABORT, 'fixture'); END",
+        ))
+        with pytest.raises(sqlite3.IntegrityError, match="fixture"):
+            await analyze()
+        assert await inbox.owns_claim(inbound)
+        assert await store.recent_events(chat) == []
+        assert not await store.count_warnings(chat, ACTOR, now=NOW)
+        return
+
+    result = await analyze()
+    assert result.delete.status is EffectStatus.QUEUED
+    key = result.delete.intent.key
+    assert delivery.delivery_key not in key
+    assert not await inbox.owns_claim(inbound)
+    assert (await store.get_event(chat, result.event_id)).action == "auto:delete_pending"
+    restarted = executor()
+    pending = await operations.claim(chat.bot_id, ttl_seconds=5, method="messages.delete")
+    if outcome == "crash":
+        with pytest.raises(asyncio.CancelledError):
+            await restarted.dispatch_claim(pending)
+        now += 6
+        await operations.reap(chat.bot_id)
+    elif outcome == "expiry":
+        now = pending.operation.deadline
+        await operations.reap(chat.bot_id)
+    else:
+        if outcome == "scope_race":
+            begin = operations.begin_dispatch
+
+            async def begin_after_rebind(claim, **kwargs):
+                await records._run(lambda conn, _: conn.execute(
+                    "UPDATE chats SET org_id = NULL WHERE chat_id = ?", (chat.chat_id,),
+                ))
+                return await begin(claim, **kwargs)
+
+            operations.begin_dispatch = begin_after_rebind
+        await restarted.dispatch_claim(pending)
+
+    status, action = {
+        "ok": (OperationStatus.SUCCEEDED, "auto:delete"),
+        "crash": (OperationStatus.UNKNOWN, "auto:delete_unknown"),
+        "expiry": (OperationStatus.FAILED, "auto:delete_failed"),
+        "scope_race": (OperationStatus.FAILED, "auto:delete_failed"),
+    }[outcome]
+    assert (await operations.get(chat.bot_id, key)).status is status
+    assert await operations.claim(chat.bot_id, ttl_seconds=5, method="messages.delete") is None
+    assert len(writes) == int(outcome in {"ok", "crash"})
+    assert await records._run(lambda conn, _: conn.execute(
+        "SELECT action FROM events WHERE id = ?", (result.event_id,),
+    ).fetchone()[0], write=False) == action

@@ -143,12 +143,18 @@ class SQLiteOperations(_SQLiteStore):
     def __init__(
         self, path: str | Path, *, retention_seconds: float = MIN_RETENTION_SECONDS,
         clock: Callable[[], float] = time.time, busy_timeout_ms: int = 5000,
+        on_terminal: Callable[[sqlite3.Connection, Operation], None] | None = None,
     ) -> None:
         super().__init__(path, clock=clock, busy_timeout_ms=busy_timeout_ms)
         _positive(retention_seconds)
         if retention_seconds < MIN_RETENTION_SECONDS:
             raise ValueError("VK operation retention is shorter than the replay window")
         self._retention = retention_seconds
+        self._on_terminal = on_terminal
+
+    def _notify_terminal(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+        if self._on_terminal is not None:
+            self._on_terminal(conn, _operation(row))
 
     @staticmethod
     def _find(conn: sqlite3.Connection, group_id: int, key: str) -> sqlite3.Row | None:
@@ -232,26 +238,31 @@ class SQLiteOperations(_SQLiteStore):
 
         return await self._run(work, write=False)
 
-    @staticmethod
-    def _reap(conn: sqlite3.Connection, now: float, group_id: int) -> int:
+    def _reap(self, conn: sqlite3.Connection, now: float, group_id: int) -> int:
         # A running request can never be made ready again by timeout or restart.
-        count = conn.execute(
+        recovered = conn.execute(
             """UPDATE vk_operations SET status = CASE status WHEN 'running' THEN 'unknown'
                                                                      ELSE 'queued' END,
                    finished_at = CASE status WHEN 'running' THEN ? END,
                    claim_token = NULL, claim_expires_at = NULL
                WHERE rowid IN (SELECT rowid FROM vk_operations
                    WHERE group_id = ? AND status IN ('claimed', 'running')
-                   AND claim_expires_at <= ? LIMIT ?)""", (now, group_id, now, _RECOVERY_LIMIT),
-        ).rowcount
-        count += conn.execute(
+                    AND claim_expires_at <= ? LIMIT ?) RETURNING *""",
+            (now, group_id, now, _RECOVERY_LIMIT),
+        ).fetchall()
+        expired = conn.execute(
             """UPDATE vk_operations SET status = 'failed', finished_at = ?, params_json = NULL,
                    claim_token = NULL, claim_expires_at = NULL
                WHERE rowid IN (SELECT rowid FROM vk_operations
                    WHERE group_id = ? AND status IN ('queued', 'claimed')
-                   AND deadline <= ? LIMIT ?)""", (now, group_id, now, _RECOVERY_LIMIT),
-        ).rowcount
-        return count
+                    AND deadline <= ? LIMIT ?) RETURNING *""",
+            (now, group_id, now, _RECOVERY_LIMIT),
+        ).fetchall()
+        if self._on_terminal is not None:
+            for row in (*recovered, *expired):
+                if row["status"] != "queued":
+                    self._notify_terminal(conn, row)
+        return len(recovered) + len(expired)
 
     async def reap(self, group_id: int) -> int:
         """Recover a bounded batch of expired claims/deadlines, including after restart."""
@@ -294,9 +305,15 @@ class SQLiteOperations(_SQLiteStore):
              *extra_params),
         ).fetchone()
 
-    async def begin_dispatch(self, claim: OperationClaim) -> OperationDispatch | None:
+    async def begin_dispatch(
+        self, claim: OperationClaim, *,
+        authorize: Callable[[sqlite3.Connection, float], bool] | None = None,
+    ) -> OperationDispatch | None:
         """Acknowledge dispatch durably once; never pass the returned request around for replay."""
         def work(conn: sqlite3.Connection, now: float) -> OperationDispatch | None:
+            if authorize is not None and not authorize(conn, now):
+                self._reject(conn, now, claim)
+                return None
             row = self._update(
                 conn, now, claim, "claimed", "status = 'running', attempts = attempts + 1", (),
                 extra_sql="AND deadline > ? AND attempts < max_attempts", extra_params=(now,),
@@ -307,6 +324,19 @@ class SQLiteOperations(_SQLiteStore):
                                                     row["claim_expires_at"]), row["params_json"])
 
         return await self._run(work)
+
+    def _reject(self, conn: sqlite3.Connection, now: float, claim: OperationClaim) -> bool:
+        row = self._update(
+            conn, now, claim, "claimed", "status = 'failed', finished_at = ?, params_json = NULL, "
+            "claim_token = NULL, claim_expires_at = NULL", (now,),
+        )
+        if row is not None:
+            self._notify_terminal(conn, row)
+        return row is not None
+
+    async def reject_claim(self, claim: OperationClaim) -> bool:
+        """Record a definitive denial without ever marking the request as dispatched."""
+        return await self._run(lambda conn, now: self._reject(conn, now, claim))
 
     async def release_claim(self, claim: OperationClaim) -> bool:
         """Return a proven unstarted operation. Does not accept a running claim."""
@@ -334,9 +364,15 @@ class SQLiteOperations(_SQLiteStore):
         ) is not None
 
     async def finish(self, claim: OperationClaim, *, outcome: OperationStatus) -> bool:
-        return await self._run(lambda conn, now: self.finish_in_transaction(
-            conn, now, claim, outcome=outcome,
-        ))
+        def work(conn: sqlite3.Connection, now: float) -> bool:
+            if not self.finish_in_transaction(conn, now, claim, outcome=outcome):
+                return False
+            if self._on_terminal is not None:
+                op = claim.operation
+                self._notify_terminal(conn, self._find(conn, op.group_id, op.operation_key))
+            return True
+
+        return await self._run(work)
 
     async def retry_not_accepted(self, claim: OperationClaim, *, delay_seconds: float) -> bool:
         """Only for a documented non-acceptance, NEVER for timeout or ambiguous mutation.
@@ -349,7 +385,7 @@ class SQLiteOperations(_SQLiteStore):
         def work(conn: sqlite3.Connection, now: float) -> bool:
             restart_at = now + delay_seconds
             retry = "attempts < max_attempts AND ? < deadline"
-            return self._update(
+            row = self._update(
                 conn, now, claim, "running",
                 f"status = CASE WHEN {retry} THEN 'queued' ELSE 'failed' END, "
                 f"not_before = CASE WHEN {retry} THEN ? ELSE not_before END, "
@@ -357,7 +393,10 @@ class SQLiteOperations(_SQLiteStore):
                 f"params_json = CASE WHEN {retry} THEN params_json END, "
                 "claim_token = NULL, claim_expires_at = NULL",
                 (restart_at, restart_at, restart_at, restart_at, now, restart_at),
-            ) is not None
+            )
+            if row is not None and row["status"] == "failed":
+                self._notify_terminal(conn, row)
+            return row is not None
 
         return await self._run(work)
 
@@ -367,11 +406,17 @@ class SQLiteOperations(_SQLiteStore):
         _key(key)
         if outcome is not OperationStatus.SUCCEEDED and outcome is not OperationStatus.FAILED:
             raise ValueError("Invalid reconciled VK operation outcome")
-        return await self._run(lambda conn, now: bool(conn.execute(
-            """UPDATE vk_operations SET status = ?, params_json = NULL, finished_at = ?
-               WHERE group_id = ? AND operation_key = ? AND status = 'unknown'""",
-            (outcome.value, now, group_id, key),
-        ).rowcount))
+        def work(conn: sqlite3.Connection, now: float) -> bool:
+            row = conn.execute(
+                """UPDATE vk_operations SET status = ?, params_json = NULL, finished_at = ?
+                   WHERE group_id = ? AND operation_key = ? AND status = 'unknown' RETURNING *""",
+                (outcome.value, now, group_id, key),
+            ).fetchone()
+            if row is not None:
+                self._notify_terminal(conn, row)
+            return row is not None
+
+        return await self._run(work)
 
     async def prune(self, group_id: int, *, limit: int = 1000) -> int:
         """Release expired terminal dedup keys/random_ids; never delete open/unknown intents."""

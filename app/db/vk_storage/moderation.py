@@ -113,6 +113,7 @@ class ModerationRecords(_SQLiteStore):
         self, claim: InboxClaim, chat: ChatRef, expected: Chat, verdict: Verdict, *,
         findings: list[dict], action: str, first_observed: bool,
         warning: tuple[str, int] | None = None,
+        after_record: Callable[[sqlite3.Connection, float, int], None] | None = None,
     ) -> int | None:
         event = claim.event
         if not _check_message(claim, chat):
@@ -150,6 +151,8 @@ class ModerationRecords(_SQLiteStore):
                     (chat.chat_id, row["org_id"], event.native_author_id, rule, warning[0],
                      timestamp, timestamp + warning[1]),
                 )
+            if after_record is not None:
+                after_record(conn, now, event_id)
             return event_id
 
         return await self._run(write)

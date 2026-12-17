@@ -41,6 +41,12 @@ from app.vk.domain.delivery import (
     neutral_ack,
     reply_key,
 )
+from app.vk.domain.effects import (
+    SANCTION_METHODS,
+    EffectStatus,
+    SanctionExecutor,
+    update_sanction_audit,
+)
 from app.vk.domain.exports import (
     CSV_TITLE,
     EXPORT_UNAVAILABLE,
@@ -174,6 +180,7 @@ class Workers:
         upload_csv: Callable[[object, bytes], Awaitable[str]] | None = None,
         history: History | None = None,
         local_modes: LocalModes | None = None,
+        sanctions: SanctionExecutor | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
@@ -190,6 +197,7 @@ class Workers:
         self.upload_csv = upload_csv
         self.history = history
         self.local_modes = local_modes
+        self.sanctions = sanctions
         self.clock = clock
         self._menus: dict[str, tuple[float, MenuReply]] = {}
         self._dm_denials: OrderedDict[int, float] = OrderedDict()
@@ -585,6 +593,33 @@ class Workers:
             startup = False
             await _pause(stop, 60)
 
+    async def dispatch_sanctions(self, stop: asyncio.Event) -> None:
+        if self.sanctions is None or not self.policy.commands:
+            return
+        while not stop.is_set():
+            if self.client.auth_code is not None:
+                raise VkAuthError(self.client.auth_code)
+            idle = True
+            for method in SANCTION_METHODS:
+                if stop.is_set():
+                    return
+                claim = await self.operations.claim(self.group_id, ttl_seconds=_CLAIM_TTL,
+                                                    method=method)
+                if claim is None:
+                    continue
+                if stop.is_set():
+                    await self.operations.release_claim(claim)
+                    return
+                idle = False
+                if claim.operation.peer_id in self.policy.peers:
+                    result = await self.sanctions.dispatch_claim(claim, stopping=stop.is_set)
+                    if result.status is EffectStatus.DENIED and result.intent is None:
+                        await self.sanctions.reject_claim(claim)
+                else:
+                    await self.sanctions.reject_claim(claim)
+            if idle:
+                await _pause(stop, _IDLE_INTERVAL)
+
     async def consume_feed_actions(self, stop: asyncio.Event) -> None:
         if self.feed_actions is None:
             return
@@ -603,6 +638,8 @@ async def _supervise(
     jobs = {asyncio.create_task(workers.process(stop)), asyncio.create_task(workers.maintain(stop))}
     if workers.policy.commands:
         jobs.add(asyncio.create_task(workers.send(stop)))
+        if workers.sanctions is not None:
+            jobs.add(asyncio.create_task(workers.dispatch_sanctions(stop)))
     if workers.feed_actions is not None:
         jobs.add(asyncio.create_task(workers.consume_feed_actions(stop)))
     signal = asyncio.create_task(stop.wait())
@@ -655,26 +692,34 @@ async def run_vk(
                 logger.error("VK: another Long Poll leader is active")
                 return 1
             try:
-                operations = SQLiteOperations(config.database_path)
+                operations = SQLiteOperations(
+                    config.database_path, on_terminal=update_sanction_audit,
+                )
                 handler = None
                 private_cases = None
                 exports = None
                 upload_csv = None
                 history = None
+                sanctions = None
                 directory = Directory(client, store)
                 local_modes = LocalModes(config.database_path, directory, bot_id=group_id,
                                          peers=policy.peers)
                 if policy.commands:
                     history = History(config.database_path)
+                    # Readiness is not a grant. Production cannot acquire effect capabilities
+                    # until per-peer pilot approvals exist.
+                    sanctions = SanctionExecutor(client, store, operations, directory=directory)
                     private_cases = PrivateCases(config.database_path, directory)
                     if policy.direct_messages and policy.csv_upload_host:
                         exports = Exports(config.database_path, directory)
                         upload_csv = CsvUpload(http, policy.csv_upload_host)
                     records = ModerationRecords(config.database_path)
                     reviews = Reviews(store, directory, ReviewRecords(config.database_path),
-                                      peers=policy.peers)
+                                      peers=policy.peers, executor=sanctions)
                     handler = Router(
-                        store, directory, Moderator(store, directory=directory, records=records),
+                        store, directory, Moderator(
+                            store, directory=directory, records=records, executor=sanctions,
+                        ),
                         PortalStore(config.database_path, bot_id=group_id,
                                     site_url=os.getenv("SITE_URL") or DEFAULT_SITE_URL),
                         reviews.buttons, shortname=policy.shortname, records=records,
@@ -703,6 +748,7 @@ async def run_vk(
                     exports=exports, upload_csv=upload_csv,
                     history=history,
                     local_modes=local_modes,
+                    sanctions=sanctions,
                 )
                 async with LongPoll(client, inbox, lease) as poller:
                     await _supervise(workers, poller, lease, stop)
