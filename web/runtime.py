@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from hmac import compare_digest
 from typing import Any
+
+from fastapi import Depends, HTTPException, Request
 
 from app.observability import (
     bind_request_id,
@@ -241,6 +244,7 @@ def install(
     allowed_origins: set[str] | None = None,
     csrf_paths: set[str] | frozenset[str] | None = None,
     require_origin: bool = False,
+    metrics_token: str = "",
 ) -> None:
     """Подключить инфраструктурные middleware и служебные роуты.
 
@@ -261,7 +265,20 @@ def install(
         require_origin=require_origin,
     )
     if with_metrics:
-        app.include_router(metrics_router())
+        router = metrics_router()
+        if metrics_token:
+            expected = b"Bearer " + metrics_token.encode()
+
+            async def require_metrics_token(request: Request) -> None:
+                actual = request.headers.get("authorization", "").encode("latin-1")
+                if not compare_digest(actual, expected):
+                    raise HTTPException(401, "нужен доступ к метрикам", headers={
+                        "WWW-Authenticate": "Bearer", "Cache-Control": "no-store",
+                    })
+
+            app.include_router(router, dependencies=[Depends(require_metrics_token)])
+        else:
+            app.include_router(router)
     if with_ready:
         app.include_router(ready_router(probe or (lambda: None)))
 

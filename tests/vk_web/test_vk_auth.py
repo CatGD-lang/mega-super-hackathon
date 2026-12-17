@@ -310,3 +310,16 @@ async def test_readiness_checks_schema_and_health_does_not_expose_path(state, tm
     empty.touch()
     async with client(create_app(empty, serve_site=False)) as web:
         assert (await web.get("/api/ready")).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_metrics_use_separate_operational_token_when_configured(state, monkeypatch):
+    path, _, _ = state
+    monkeypatch.setenv("SHIELD_WEB_METRICS_TOKEN", "example-ops-token")
+    async with client(create_app(path, serve_site=False)) as web:
+        for value in (None, "Bearer wrong"):
+            res = await web.get("/metrics", headers={"authorization": value} if value else {})
+            assert res.status_code == 401 and res.headers["www-authenticate"] == "Bearer"
+        assert (await web.get("/api/ready")).status_code == 200
+        res = await web.get("/metrics", headers={"authorization": "Bearer example-ops-token"})
+        assert res.status_code == 200 and "example-ops-token" not in res.text

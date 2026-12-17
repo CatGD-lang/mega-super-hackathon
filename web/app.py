@@ -329,6 +329,7 @@ def create_app(
         require_origin=bool(secure) and not contract_mode,
         allowed_origins=_allowed_origins_from_env(),
         csrf_paths=CSRF_ISSUE_PATHS,
+        metrics_token="" if contract_mode else os.getenv("SHIELD_WEB_METRICS_TOKEN", "").strip(),
     )
 
     if contract_mode:
