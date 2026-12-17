@@ -6,7 +6,9 @@ from vk_bot.test_review_matrix import rows
 from vk_bot.test_runner import PEER, ingest, runtime, send_one, wire_message
 
 from app.db.database import connect
+from app.db.repositories import Repositories
 from app.db.vk_storage.moderation import ModerationRecords
+from app.db.vk_storage.scoped import ScopedStore, UserRef
 from app.vk.domain import commands
 from app.vk.domain.buttons import ButtonRegistry
 from app.vk.domain.membership import Directory
@@ -94,3 +96,40 @@ async def test_gate_and_detection_follow_original_capture(tmp_path, monkeypatch,
                          ids=["E39", "E48-channel", "E48-business"])
 def test_unsupported_ingress_cannot_claim_a_delete_or_invent_scope(kind):
     assert wire_message(kind, peer_id=PEER, conversation_message_id=5) == ()
+
+
+async def test_T17_deadlines_and_cleanup_do_not_change_other_scopes(tmp_path):
+    async with runtime(tmp_path) as (path, workers):
+        store = workers.store
+        chat = await store.allocate_chat(PEER, "conversation")
+        user = UserRef("vk", 15)
+        conn = await connect(path)
+        other = await ScopedStore.open(path, bot_id=8)
+        try:
+            other_chat = await other.allocate_chat(PEER, "conversation")
+            tg = Repositories.from_connection(conn, platform="telegram")
+            tg_chat = (await tg.chats.get_or_create(-100)).chat_id
+            for scope, ref in ((store, chat), (other, other_chat)):
+                await scope.add_warning(ref, user, now=100, ttl_seconds=20)
+                await scope.grant_immunity(ref, user, until=120, now=100)
+                assert await scope.count_warnings(ref, user, now=119) == 1
+                assert await scope.count_warnings(ref, user, now=120) == 0
+                assert await scope.immunity_until(ref, user, now=119) == 120
+                assert await scope.immunity_until(ref, user, now=120) is None
+            await tg.warnings.add(tg_chat, user.user_id, now=100, ttl_seconds=20)
+            await tg.immunities.grant(tg_chat, user.user_id, until=120, now=100)
+
+            await store.grant_immunity(chat, UserRef("vk", 16), until=130, now=120)
+            immunities = await rows(path, 'SELECT platform,chat_id,user_id,"until" FROM immunities')
+            assert set(immunities) == {
+                ("vk", chat.chat_id, 16, 130),
+                ("vk", other_chat.chat_id, 15, 120),
+                ("telegram", tg_chat, 15, 120),
+            }
+            assert await tg.warnings.purge_expired(now=120) == 1
+            assert set(await rows(path, "SELECT platform,chat_id,expires_at FROM warnings")) == {
+                ("vk", chat.chat_id, 120), ("vk", other_chat.chat_id, 120),
+            }
+        finally:
+            await other.close()
+            await conn.close()
