@@ -120,9 +120,24 @@ class Directory:
 
     async def verify_join(self, event: MemberChange, chat: ChatRef) -> bool:
         """Corroborate a join hint without taking its actor to be a verified adder."""
+        if event.action not in {"chat_invite_user", "chat_invite_user_by_link"}:
+            return False
+        return await self._verify_member_action(event, chat)
+
+    async def verify_departure(self, event: MemberChange, chat: ChatRef) -> bool:
+        """Require a matching service message and a complete fresh member snapshot."""
+        if event.action != "chat_kick_user" or not await self._verify_member_action(event, chat):
+            return False
+        try:
+            return event.member_id not in await self._snapshot(chat)
+        except VkAuthError:
+            raise
+        except (_InvalidMembership, ScopeError, aiosqlite.Error, VkError):
+            return False
+
+    async def _verify_member_action(self, event: MemberChange, chat: ChatRef) -> bool:
         if (
             not matches_event(event, chat, self._store.bot_id) or chat.peer_kind != "conversation"
-            or event.action not in {"chat_invite_user", "chat_invite_user_by_link"}
             or not is_human(event.member_id) or type(event.cmid) is not int or event.cmid <= 0
             or type(event.occurred_at) is not int or event.occurred_at <= 0
         ):

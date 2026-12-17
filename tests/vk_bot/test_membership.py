@@ -80,6 +80,40 @@ async def test_roles_are_scoped_fresh_and_service_events_confer_nothing(director
     assert await subject.access(hint, chat) is Access.ALL
 
 
+@pytest.mark.parametrize("mode", ["left", "still-present", "unavailable", "partial", "wrong-cmid"])
+async def test_departure_requires_both_service_message_and_complete_snapshot(
+    directory, monkeypatch, mode,
+):
+    store, api, subject = directory
+    chat = await store.allocate_chat(PEER, "conversation")
+    event = MemberChange(bot_id=101, native_peer_id=PEER, native_author_id=18,
+                         action="chat_kick_user", member_id=18, cmid=9, occurred_at=100)
+    await store.set_staff_role(chat, ACTOR, "moderator")
+    api.rows = ({"member_id": 18, "is_admin": True},)
+    assert await subject.conversation_access(chat, ACTOR) is Access.ADMIN
+    api.rows = ({"member_id": 18},) if mode == "still-present" else ({"member_id": -101},)
+    if mode == "partial":
+        api.response = {"count": 2, "items": []}
+    elif mode == "unavailable":
+        api.response = VkTransientApiError(6)
+    call_members = api.call
+
+    async def call(method, params):
+        if method == "messages.getByConversationMessageId":
+            assert params == {"peer_id": PEER, "conversation_message_ids": [9]}
+            return {"count": 1, "items": [{
+                "peer_id": PEER, "conversation_message_id": 10 if mode == "wrong-cmid" else 9,
+                "date": 100, "action": {"type": "chat_kick_user", "member_id": 18},
+            }]}
+        return await call_members(method, params)
+
+    monkeypatch.setattr(api, "call", call)
+    assert await subject.verify_departure(event, chat) is (mode == "left")
+    expect = Access.MODERATOR if mode == "still-present" else Access.ALL
+    assert await subject.conversation_access(chat, ACTOR) is expect
+    assert await store.get_staff_role(chat, ACTOR) == "moderator"
+
+
 @pytest.mark.parametrize("bad", [
     {"count": True, "items": [{"member_id": 18, "is_admin": True}]},
     {"count": 2, "items": [{"member_id": 18, "is_admin": True}]},

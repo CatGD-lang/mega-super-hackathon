@@ -301,6 +301,12 @@ class Router:
             if self._rating is not None:
                 await self._rating.observe_join(claim, chat, event)
             return
+        if isinstance(event, MemberChange) and not is_bot_hint and event.action == "chat_kick_user":
+            if await self._directory.verify_departure(event, chat):
+                # Provider roles are never cached or persisted. Preserve history and local
+                # staff assignments; subsequent authorization requires current membership.
+                await self._records.reconcile_chat(claim, chat, enabled=None, title=None)
+            return
         if not is_bot_hint and event.action != "chat_title_update":
             return  # Do not infer human joins, permissions or sanctions from service text.
         current = await self._directory.conversation(event, chat)
