@@ -110,6 +110,7 @@ async def test_quarantine_original_link_requires_separate_moderate_permission(tm
             web.cookies.set("portal_sid", token)
             res = await web.get("/api/quarantine")
             assert res.status_code == 200
+            assert res.headers["cache-control"] == "private, no-store"
             assert res.json()["open"] == expected
             if not expected:
                 assert res.json()["items"] == []

@@ -176,11 +176,16 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     запомнит HTTPS для домена и сломает локальную отладку.
     """
 
-    def __init__(self, app: Any, *, secure: bool = False) -> None:
+    def __init__(self, app: Any, *, secure: bool = False, private_api: bool = False) -> None:
         super().__init__(app)
         self.secure = secure
+        self.private_api = private_api
 
     async def dispatch(self, request: Any, call_next: Any) -> Response:
         response = await call_next(request)
         apply_security_headers(response, secure=self.secure)
+        if self.private_api:
+            path = request.scope["path"]
+            if path.startswith("/api/") and path not in {"/api/health", "/api/ready"}:
+                response.headers.setdefault("Cache-Control", "private, no-store")
         return response

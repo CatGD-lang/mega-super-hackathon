@@ -333,6 +333,7 @@ def create_app(
         allowed_origins=_allowed_origins_from_env(),
         csrf_paths=CSRF_ISSUE_PATHS,
         metrics_token="" if contract_mode else os.getenv("SHIELD_WEB_METRICS_TOKEN", "").strip(),
+        private_api=not contract_mode,
     )
 
     if contract_mode:

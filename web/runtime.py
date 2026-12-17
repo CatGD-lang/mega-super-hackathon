@@ -245,6 +245,7 @@ def install(
     csrf_paths: set[str] | frozenset[str] | None = None,
     require_origin: bool = False,
     metrics_token: str = "",
+    private_api: bool = False,
 ) -> None:
     """Подключить инфраструктурные middleware и служебные роуты.
 
@@ -253,7 +254,7 @@ def install(
     на этапе сборки приложения его ещё нет. ``csrf`` включает строгую
     double-submit проверку небезопасных методов (по умолчанию только ``Origin``).
     """
-    app.add_middleware(SecurityHeadersMiddleware, secure=secure)
+    app.add_middleware(SecurityHeadersMiddleware, secure=secure, private_api=private_api)
     if with_metrics:
         install_metrics(app)
     app.add_middleware(RequestIdMiddleware)
