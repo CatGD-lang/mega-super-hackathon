@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import random
+import re
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -13,7 +15,12 @@ from typing import Literal
 import aiosqlite
 
 from app.db.contract.models import Chat
-from app.db.vk_storage.operations import OperationClaim, OperationStatus, SQLiteOperations
+from app.db.vk_storage.operations import (
+    Operation,
+    OperationClaim,
+    OperationStatus,
+    SQLiteOperations,
+)
 from app.db.vk_storage.operations import operation_key as make_key
 from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, ScopeError, UserRef
 from app.vk.transport.errors import (
@@ -33,6 +40,9 @@ _KICK = "messages.removeChatUser"
 _BACKOFF = {6: 2, 9: 16, 29: 61, 984: 16}
 _DENIED = frozenset({5, 7, 14, 15, 27, 917, 924, 925, 936, 945, 946, 983, 1017})
 _NOT_FOUND = frozenset({927, 935})
+_JOURNAL_WINDOW = 120
+_KEY_PREFIX = "vk-sanction-v1"
+_DIGEST = re.compile(r"[a-f0-9]{64}").fullmatch
 
 
 class EffectStatus(StrEnum):
@@ -65,6 +75,7 @@ class SanctionIntent:
     actor: UserRef | None = None
     message: MessageRef | None = None  # None selects kick, not ban
     automatic_mode: str | None = None
+    _source_digest: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (
@@ -91,13 +102,41 @@ class SanctionIntent:
 
     @property
     def key(self) -> str:
-        actor = self.actor.user_id if self.actor else "auto"
-        cmid = self.message.message_id if self.message else "member"
-        return make_key(
-            "vk-sanction", self.source_id, self.method,
-            f"{self.chat.bot_id}:{self.chat.native_peer_id}:{self.chat.chat_id}:{self.org_id}:"
-            f"{actor}:{self.target.user_id}:{cmid}",
+        # The key doubles as versioned, server-written recovery context. Never
+        # store raw delivery identifiers, free text or access keys here.
+        digest = self._source_digest or make_key("vk-sanction-source", self.source_id, "", "")
+        actor = self.actor.user_id if self.actor else 0
+        cmid = self.message.message_id if self.message else 0
+        return (
+            f"{_KEY_PREFIX}:{self.chat.bot_id}:{self.chat.native_peer_id}:{self.chat.chat_id}:"
+            f"{self.org_id}:{actor}:{self.target.user_id}:{cmid}:{self.automatic_mode or '-'}:"
+            f"{digest}"
         )
+
+    @classmethod
+    def recover(cls, op: Operation) -> SanctionIntent | None:
+        """Accept only a canonical context from the local operation journal."""
+        key = op.operation_key
+        if len(key) > 256:
+            return None
+        fields = key.split(":")
+        if len(fields) != 10 or fields[0] != _KEY_PREFIX or not _DIGEST(fields[-1]):
+            return None
+        try:
+            bot, peer, chat_id, org, actor, target, cmid = map(int, fields[1:8])
+            if bot != op.group_id or peer != op.peer_id:
+                return None
+            chat = ChatRef("vk", chat_id, bot_id=bot, native_peer_id=peer, peer_kind="conversation")
+            intent = cls(
+                fields[-1], chat, org, UserRef("vk", target),
+                UserRef("vk", actor) if actor else None,
+                MessageRef(chat, cmid) if cmid else None,
+                None if fields[8] == "-" else fields[8],
+            )
+        except (TypeError, ValueError):
+            return None
+        object.__setattr__(intent, "_source_digest", fields[-1])
+        return intent if op.method == intent.method and key == intent.key else None
 
     @property
     def params(self) -> dict:
@@ -105,6 +144,13 @@ class SanctionIntent:
         if self.message is not None:
             return {"peer_id": peer, "cmids": [self.message.message_id], "delete_for_all": 1}
         return {"chat_id": peer - CHAT_BASE, "member_id": self.target.user_id}
+
+    def persist(self, conn: sqlite3.Connection, now: float, *, deadline: float) -> Operation:
+        """Write trusted context with a local transition, inside its write transaction."""
+        return SQLiteOperations.put_in_transaction(
+            conn, now, self.chat.bot_id, self.key, peer_id=self.chat.native_peer_id,
+            method=self.method, params=self.params, deadline=min(deadline, now + _JOURNAL_WINDOW),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,9 +163,8 @@ class EffectResult:
 class SanctionExecutor:
     """Enqueue scoped requests and dispatch only an exactly matching external claim.
 
-    SQLiteOperations.claim is group-wide, so the owner of the queue must route the
-    claim and recover the original trusted intent context. This class NEVER claims
-    the next row itself and never begins/releases a different worker's method.
+    The queue owner routes claims. This class never claims the next row itself
+    and never begins/releases a different worker's method.
     """
 
     def __init__(
@@ -183,7 +228,7 @@ class SanctionExecutor:
             return EffectResult(EffectStatus.UNSUPPORTED)
         operation = await self._operations.put(
             self._store.bot_id, intent.key, peer_id=chat.native_peer_id, method=intent.method,
-            params=intent.params, deadline=self._clock() + 120,
+            params=intent.params, deadline=self._clock() + _JOURNAL_WINDOW,
         )
         status = {
             OperationStatus.SUCCEEDED: EffectStatus.APPLIED,
@@ -233,10 +278,14 @@ class SanctionExecutor:
             return EffectStatus.DENIED
         return None
 
-    async def dispatch_claim(self, claim: OperationClaim, intent: SanctionIntent) -> EffectResult:
+    async def dispatch_claim(
+        self, claim: OperationClaim, intent: SanctionIntent | None = None,
+    ) -> EffectResult:
         op = claim.operation
+        if intent is None:
+            intent = SanctionIntent.recover(op)
         if (
-            op.status is not OperationStatus.CLAIMED or op.method != intent.method
+            intent is None or op.status is not OperationStatus.CLAIMED or op.method != intent.method
             or op.operation_key != intent.key or op.peer_id != intent.chat.native_peer_id
             or op.group_id != self._store.bot_id or op.group_id != intent.chat.bot_id
         ):

@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -6,7 +7,7 @@ import pytest
 from app.db.database import connect, init_db
 from app.db.vk_storage.operations import OperationStatus, SQLiteOperations
 from app.db.vk_storage.scoped import MessageRef, ScopedStore, UserRef
-from app.vk.domain.effects import EffectCapabilities, EffectStatus, SanctionExecutor
+from app.vk.domain.effects import EffectCapabilities, EffectStatus, SanctionExecutor, SanctionIntent
 from app.vk.transport.errors import VkFatalApiError, VkTransientApiError, VkUnknownOutcome
 
 PEER = 2_000_000_042
@@ -185,3 +186,57 @@ async def test_cancelled_dispatch_becomes_unknown_and_is_never_replayed(setup):
     assert await ops.claim(BOT, ttl_seconds=5) is None
     assert (await enqueue_delete(executor, chat)).status is EffectStatus.UNKNOWN
     assert len(vk.writes) == 1
+
+
+async def test_recovered_intent_keeps_local_commit_and_reclaims_only_before_dispatch(setup):
+    _, store, chat, ops, vk, _, now = setup
+    source = "delivery-held-out-of-journal"
+    intent = SanctionIntent(source, chat, 1, TARGET, ACTOR)
+
+    def record(conn, stamp, *, abort=False):
+        conn.execute("UPDATE chats SET title = 'changed' WHERE chat_id = ?", (chat.chat_id,))
+        operation = intent.persist(conn, stamp, deadline=1000)
+        if abort:
+            raise sqlite3.IntegrityError("fixture rollback")
+        return operation
+
+    with pytest.raises(sqlite3.IntegrityError):
+        await ops._run(lambda conn, stamp: record(conn, stamp, abort=True))
+    assert await ops.get(BOT, intent.key) is None
+    assert (await store.get_chat(chat)).title != "changed"
+
+    row = await ops._run(record)
+    assert row.deadline == now[0] + 120
+    assert source not in row.operation_key
+    assert (await store.get_chat(chat)).title == "changed"
+    original = await ops.claim(BOT, ttl_seconds=5, method=KICK)
+    now[0] += 6
+
+    # Fresh worker has no in-memory intent and cannot consume the expired reservation.
+    restarted = SanctionExecutor(
+        vk, store, ops, clock=lambda: now[0], capabilities=lambda _: EffectCapabilities(kick=True),
+    )
+    assert (await restarted.dispatch_claim(original)).status is EffectStatus.UNKNOWN
+    assert not vk.writes
+    current = await ops.claim(BOT, ttl_seconds=5, method=KICK)
+    assert current.token != original.token
+    vk.reply = 1
+    assert (await restarted.dispatch_claim(current)).status is EffectStatus.APPLIED
+    assert vk.writes == [(KICK, {"chat_id": 42, "member_id": 19})]
+
+
+@pytest.mark.parametrize("corrupt", ["group", "peer", "method", "noncanonical", "legacy"])
+async def test_recovery_rejects_mismatched_context(setup, corrupt):
+    _, _, chat, ops, vk, executor, _ = setup
+    await enqueue_delete(executor, chat)
+    claim = await ops.claim(BOT, ttl_seconds=30)
+    row = claim.operation
+    fields = row.operation_key.split(":")
+    fields[1] = "0" + fields[1]
+    changes = {
+        "group": {"group_id": BOT + 1}, "peer": {"peer_id": PEER + 1},
+        "method": {"method": KICK}, "noncanonical": {"operation_key": ":".join(fields)},
+        "legacy": {"operation_key": "a" * 64},
+    }
+    assert SanctionIntent.recover(replace(row, **changes[corrupt])) is None
+    assert not vk.writes
