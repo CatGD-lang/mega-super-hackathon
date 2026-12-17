@@ -79,6 +79,7 @@ class ReviewRecords(_SQLiteStore):
         self, claim: InboxClaim, source: ChatRef, destination: ChatRef, *,
         org_id: int, event_id: int, actor: int, target: int, decision: str, menu_cmid: int,
         effect: ReviewEffect | None = None,
+        after_warning: Callable[[sqlite3.Connection, float, int, float], str] | None = None,
     ) -> bool:
         event = claim.event
         if (
@@ -89,6 +90,7 @@ class ReviewRecords(_SQLiteStore):
             or claim.group_id != destination.bot_id or event.bot_id != claim.group_id
             or claim.peer_id != destination.native_peer_id or event.native_peer_id != claim.peer_id
             or not 0 < menu_cmid < 2**63
+            or after_warning is not None and decision != "warn"
             or isinstance(event, ButtonPress) and event.cmid != menu_cmid
             or isinstance(event, IncomingMessage) and (
                 event.reply is None or event.reply.native_peer_id != claim.peer_id
@@ -115,6 +117,7 @@ class ReviewRecords(_SQLiteStore):
             if not SQLiteInbox.finish_in_transaction(conn, now, claim):
                 return False
             timestamp = int(now)
+            reply = REVIEW_CHOICES[decision]
             conn.execute(
                 "UPDATE events SET action = ? WHERE platform = 'vk' AND bot_id = ? "
                 "AND chat_id = ? AND org_id = ? AND id = ? AND action = 'review'",
@@ -128,19 +131,22 @@ class ReviewRecords(_SQLiteStore):
                 write_mute(conn, now, source, org_id, target=target, actor=actor,
                            event_id=event_id, duration=settings["mute_duration"])
             elif decision == "warn":
-                conn.execute(
+                warning_id = conn.execute(
                     """INSERT INTO warnings(platform, chat_id, org_id, user_id, moderator_id,
                                             rule_id, reason, created_at, expires_at)
-                       VALUES ('vk', ?, ?, ?, ?, ?, 'review', ?, ?)""",
+                       VALUES ('vk', ?, ?, ?, ?, ?, 'review', ?, ?) RETURNING id""",
                     (source.chat_id, org_id, target, actor, row["rule_id"], timestamp,
                      timestamp + DEFAULT_WARN_TTL),
-                )
+                ).fetchone()[0]
                 conn.execute(
                     """INSERT INTO punishments(platform, chat_id, org_id, user_id, kind, source,
-                                               moderator_id, reason, event_id, created_at)
-                       VALUES ('vk', ?, ?, ?, 'warn', 'manual', ?, 'review', ?, ?)""",
-                    (source.chat_id, org_id, target, actor, event_id, timestamp),
+                                               moderator_id, reason, event_id, created_at, "until")
+                       VALUES ('vk', ?, ?, ?, 'warn', 'manual', ?, 'review', ?, ?, ?)""",
+                    (source.chat_id, org_id, target, actor, event_id, timestamp,
+                     timestamp + DEFAULT_WARN_TTL),
                 )
+                if after_warning is not None:
+                    reply += after_warning(conn, now, warning_id, deadline)
             elif decision == "whitelist":
                 conn.execute(
                     """INSERT INTO whitelist(platform, chat_id, user_id, added_by, reason,
@@ -154,7 +160,7 @@ class ReviewRecords(_SQLiteStore):
                 conn, now, claim.group_id,
                 operation_key("vk-review-reply", claim.delivery_key, decision, claim.peer_id),
                 peer_id=claim.peer_id, method="messages.send", deadline=deadline, max_attempts=1,
-                params={"peer_id": claim.peer_id, "message": REVIEW_CHOICES[decision],
+                params={"peer_id": claim.peer_id, "message": reply,
                         "disable_mentions": 1, "dont_parse_links": 1},
             )
             return True

@@ -15,7 +15,7 @@ from app.analysis.rules import load_ruleset
 from app.analysis.stopwords import DETECTOR_NAME
 from app.db.contract.models import Chat
 from app.db.vk_storage.ingress import InboxClaim
-from app.db.vk_storage.moderation import ModerationRecords, active_mute
+from app.db.vk_storage.moderation import ModerationRecords, active_mute, active_warning_count
 from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, ScopeError, UserRef
 from app.services.dedup import DedupCache
 from app.services.stopwords import StopwordService
@@ -25,7 +25,8 @@ from app.vk.transport.events import CHAT_BASE, Event, IncomingMessage
 
 from .effects import EffectResult, EffectStatus, SanctionExecutor, SanctionIntent, active_mode
 from .local_modes import LocalModes
-from .membership import Directory, is_human, matches_event
+from .membership import Directory, Guard, is_human, matches_event
+from .strike_effects import ESCALATIONS, apply_limit
 
 _DELIVERY_CACHE_LIMIT = 4096
 _Exemption = Literal["whitelisted", "immune"]
@@ -285,6 +286,7 @@ class Moderator:
         action = "review_no_punish" if verdict.no_punish else "review" if plan.review else "none"
         warning_recorded = plan.strike.punishment is not Punishment.NONE
         deletion = EffectResult(EffectStatus.UNSUPPORTED) if plan.delete else None
+        escalation = EffectStatus.UNSUPPORTED if plan.strike.punishment in ESCALATIONS else None
         if self._records is not None and claim is not None:
             intent = None
             # A review owns the disposition of its original; do not race a reviewer
@@ -295,6 +297,24 @@ class Moderator:
                 intent = "mute_delete" if mute else "ro_delete" if ro is not None else "auto_delete"
 
             queued = None
+            mute_authorized = bool(
+                warning_recorded and self._executor is not None
+                and self._executor.supports_mute(chat) and self._directory is not None
+                and await self._directory.guard_target(chat, user) is Guard.ALLOWED
+            )
+
+            def escalate(conn, stamp, _, warning_id):
+                nonlocal escalation
+                count = active_warning_count(conn, stamp, chat, settings.org_id, user.user_id)
+                decision = StrikePolicy.from_chat(settings, warn_ttl=self._warn_ttl).decide(
+                    verdict, count - 1,
+                )
+                escalation = apply_limit(
+                    conn, stamp, chat, settings.org_id, decision=decision, warning_id=warning_id,
+                    target=user, actor=None, mode=settings.mode, source_id=delivery_key,
+                    deadline=claim.received_at + REPLY_TTL, executor=self._executor,
+                    mute_authorized=mute_authorized,
+                )
 
             def write_intent(conn, stamp, event_id):
                 nonlocal queued
@@ -328,6 +348,7 @@ class Moderator:
                 first_observed=first_observed,
                 warning=(plan.strike.reason, self._warn_ttl) if warning_recorded else None,
                 after_record=write_intent if intent is not None else None,
+                after_warning=escalate if warning_recorded else None,
             )
             if event_id is None:
                 return ModerationOutcome(skipped="fenced")
@@ -349,9 +370,6 @@ class Moderator:
                     message, user, source_id=delivery_key, expected_org_id=settings.org_id,
                     expected_mode=settings.mode,
                 )
-        escalation = EffectStatus.UNSUPPORTED if plan.strike.punishment in {
-            Punishment.MUTE, Punishment.KICK, Punishment.BAN,
-        } else None
         review_event_id = event_id if plan.review and not verdict.no_punish else None
         return ModerationOutcome(plan, event_id, review_event_id,
                                  warning_recorded, deletion, escalation, plan.skipped)

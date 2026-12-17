@@ -35,6 +35,24 @@ def _check_message(claim: InboxClaim, chat: ChatRef) -> bool:
     )
 
 
+def active_warning_count(conn, now, chat, org_id, target) -> int:
+    return conn.execute(
+        """SELECT count(*) FROM warnings WHERE platform = 'vk' AND chat_id = ? AND org_id IS ?
+           AND user_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)""",
+        (chat.chat_id, org_id, target, int(now)),
+    ).fetchone()[0]
+
+
+def reset_warnings(conn, now, chat, org_id, target, through_id) -> None:
+    # Do not revoke a newer warning issued while the provider request was in flight.
+    conn.execute(
+        """UPDATE warnings SET revoked_at = ? WHERE platform = 'vk' AND chat_id = ?
+           AND org_id = ? AND user_id = ? AND id <= ? AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)""",
+        (int(now), chat.chat_id, org_id, target, through_id, int(now)),
+    )
+
+
 def _first(conn: sqlite3.Connection, chat: ChatRef, author: int) -> bool:
     return 0 < author < CHAT_BASE and conn.execute(
         "SELECT 1 FROM seen_users WHERE platform = 'vk' AND chat_id = ? AND user_id = ?",
@@ -119,6 +137,7 @@ class ModerationRecords(_SQLiteStore):
         findings: list[dict], action: str, first_observed: bool,
         warning: tuple[str, int] | None = None,
         after_record: Callable[[sqlite3.Connection, float, int], None] | None = None,
+        after_warning: Callable[[sqlite3.Connection, float, int, int], None] | None = None,
     ) -> int | None:
         event = claim.event
         if not _check_message(claim, chat):
@@ -149,13 +168,15 @@ class ModerationRecords(_SQLiteStore):
                        VALUES ('vk', ?, ?, ?, ?)""", (event_id, chat.chat_id, text, timestamp),
                 )
             if warning is not None and not verdict.no_punish:
-                conn.execute(
+                warning_id = conn.execute(
                     """INSERT INTO warnings(platform, chat_id, org_id, user_id, rule_id,
                                             reason, created_at, expires_at)
-                       VALUES ('vk', ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES ('vk', ?, ?, ?, ?, ?, ?, ?) RETURNING id""",
                     (chat.chat_id, row["org_id"], event.native_author_id, rule, warning[0],
                      timestamp, timestamp + warning[1]),
-                )
+                ).fetchone()[0]
+                if after_warning is not None:
+                    after_warning(conn, now, event_id, warning_id)
             if after_record is not None:
                 after_record(conn, now, event_id)
             return event_id
@@ -181,13 +202,14 @@ MUTE_APPLIED = (
 
 def write_mute(
     conn: sqlite3.Connection, now: float, chat: ChatRef, org_id: int,
-    *, target: int, actor: int, event_id: int, duration: int,
+    *, target: int, actor: int | None, event_id: int, duration: int,
+    source: str = "manual", reason: str = "manual",
 ) -> None:
     stamp = int(now)
     conn.execute(
         """INSERT INTO punishments(platform, chat_id, org_id, user_id, kind, source,
                                   moderator_id, reason, event_id, created_at, "until", effect)
-           VALUES ('vk', ?, ?, ?, 'mute', 'manual', ?, 'manual', ?, ?, ?, 'emulated')""",
-        (chat.chat_id, org_id, target, actor, event_id, stamp,
+           VALUES ('vk', ?, ?, ?, 'mute', ?, ?, ?, ?, ?, ?, 'emulated')""",
+        (chat.chat_id, org_id, target, source, actor, reason, event_id, stamp,
          stamp + duration if duration else None),
     )

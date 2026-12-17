@@ -865,7 +865,7 @@ async def run_vk(
                         reviews.buttons, shortname=policy.shortname, records=records,
                         reviews=reviews, rules=ChatRules(config.database_path),
                         rating=rating,
-                        warnings=Warnings(config.database_path, directory),
+                        warnings=Warnings(config.database_path, directory, executor=sanctions),
                         chat_settings=ChatSettings(config.database_path),
                         roster=Roster(config.database_path, directory),
                         reports=Reports(config.database_path, directory),

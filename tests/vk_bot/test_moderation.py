@@ -18,7 +18,7 @@ from app.vk.domain.effects import (
     update_sanction_audit,
 )
 from app.vk.domain.membership import Directory as VkDirectory
-from app.vk.domain.membership import Member
+from app.vk.domain.membership import Guard, Member
 from app.vk.domain.moderation import Moderator
 from app.vk.transport.errors import VkTransientApiError
 from app.vk.transport.events import Delivery, IncomingEdit, IncomingMessage, MediaRef
@@ -51,6 +51,9 @@ class Directory:
 
     async def member(self, chat, user):
         return Member(user.user_id, self.status, self.status, False)
+
+    async def guard_target(self, chat, user):
+        return Guard.ALLOWED if self.status is False else Guard.DENIED
 
 
 @pytest.fixture

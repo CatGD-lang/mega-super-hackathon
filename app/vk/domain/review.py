@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import replace
 
 from app.commands import Access
+from app.db.contract.models import Chat
 from app.db.vk_storage.ingress import InboxClaim
+from app.db.vk_storage.moderation import _chat, active_warning_count
 from app.db.vk_storage.review import (
     NATIVE_CHOICES,
     REVIEW_CHOICES,
@@ -14,10 +16,12 @@ from app.db.vk_storage.review import (
     ReviewSubject,
 )
 from app.db.vk_storage.scoped import ChatRef, MessageRef, ScopedStore, UserRef
+from app.services.strikes import StrikePolicy
 from app.vk.domain.buttons import ButtonRegistry, ButtonSelection, Choice, ReviewTarget
 from app.vk.domain.delivery import MenuReply, ReviewNotice
 from app.vk.domain.effects import SanctionExecutor, SanctionIntent
 from app.vk.domain.membership import Directory, Guard, is_human
+from app.vk.domain.strike_effects import apply_limit, limit_reply
 from app.vk.transport.events import CHAT_BASE, ButtonPress, IncomingMessage
 
 _KEEP = Choice("Оставить", "keep")
@@ -193,10 +197,25 @@ class Reviews:
                     intent.persist(conn, now, deadline=deadline)
 
                 effect = ReviewEffect(subject, persist)
+
+            def escalate(conn, now, warning_id, deadline):
+                policy = StrikePolicy.from_chat(Chat.from_row(_chat(conn, review.source)))
+                count = active_warning_count(
+                    conn, now, review.source, review.org_id, subject.author,
+                )
+                return limit_reply(apply_limit(
+                    conn, now, review.source, review.org_id, decision=policy.escalate(count - 1),
+                    warning_id=warning_id, target=UserRef("vk", subject.author),
+                    actor=UserRef("vk", event.native_author_id), mode=None,
+                    source_id=claim.delivery_key, deadline=deadline, executor=self._executor,
+                    mute_authorized=True,
+                ))
+
             committed = await self._records.settle(
                 claim, review.source, destination, org_id=review.org_id, event_id=review.event_id,
                 actor=event.native_author_id, target=subject.author, decision=action,
                 menu_cmid=choice.menu_cmid, effect=effect,
+                after_warning=escalate if action == "warn" else None,
             )
             return committed
         finally:

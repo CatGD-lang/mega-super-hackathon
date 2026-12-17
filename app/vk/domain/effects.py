@@ -15,7 +15,7 @@ from typing import Literal
 import aiosqlite
 
 from app.db.contract.models import Chat
-from app.db.vk_storage.moderation import active_mute
+from app.db.vk_storage.moderation import active_mute, reset_warnings
 from app.db.vk_storage.operations import (
     Operation,
     OperationClaim,
@@ -61,8 +61,11 @@ _LINKS = {
     "review_ban": (_KICK, "manual:ban"),
     "ban_rejoin": (_KICK, "ban:rejoin"),
     "raid_join": (_KICK, "raid:join"),
+    "warn_kick": (_KICK, "warn_limit:kick"),
+    "warn_ban": (_KICK, "warn_limit:ban"),
 }
-_BAN_LINKS = frozenset({"manual_ban", "review_ban"})
+_LIMIT_LINKS = frozenset({"warn_kick", "warn_ban"})
+_BAN_LINKS = frozenset({"manual_ban", "review_ban", "warn_ban"})
 _AUTOMATIC_LINKS = {"auto_delete", "mute_delete", "ro_delete", "ban_rejoin", "raid_join"}
 DM_RESULT_PREFIX = "vk-dm-result-v1:"
 _DM_LINKS = frozenset({"manual_dm", "manual_dm_command"})
@@ -111,6 +114,7 @@ class SanctionIntent:
     ban_id: int | None = None  # Exact active policy for a rejoin.
     mode_event_id: int | None = None  # Exact activation, not just a current mode of the same kind.
     command_cmid: int | None = None  # Optional follow-up deletion after a confirmed /dm.
+    warning_id: int | None = None  # Exact active warning authorizing asynchronous escalation.
     _source_digest: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -126,7 +130,8 @@ class SanctionIntent:
             )
             or self.message is not None and self.message.chat != self.chat
             or self.actor is None and (
-                 not (self.rejoin or self.raid) and (self.message is None or (
+                 not (self.rejoin or self.raid or self.warning_id is not None)
+                 and (self.message is None or (
                     self.automatic_mode not in {"auto", "review"}
                     and not (self.mute and self.automatic_mode == "off") and not self.read_only
                 ))
@@ -135,7 +140,8 @@ class SanctionIntent:
             or self.audit is not None and (
                 type(self.audit[0]) is not int or not 0 < self.audit[0] < 2**63
                 or self.audit[1] not in _LINKS or _LINKS[self.audit[1]][0] != self.method
-                or (self.audit[1] in _AUTOMATIC_LINKS) != (self.actor is None)
+                 or self.audit[1] not in _LIMIT_LINKS
+                 and (self.audit[1] in _AUTOMATIC_LINKS) != (self.actor is None)
             )
             or self.rejoin and self.automatic_mode is not None
             or self.rejoin != (self.ban_id is not None)
@@ -152,7 +158,13 @@ class SanctionIntent:
                 or not 0 < self.command_cmid < 2**63 or self.command_cmid == self.message.message_id
             )
             or self.purpose == "manual_dm_command" and self.actor != self.target
-            or self.purpose == "manual_pin" and self.message is None
+             or self.purpose == "manual_pin" and self.message is None
+             or (self.warning_id is not None) != (self.purpose in _LIMIT_LINKS)
+             or self.warning_id is not None and (
+                 type(self.warning_id) is not int or not 0 < self.warning_id < 2**63
+                 or self.actor is None and self.automatic_mode != "auto"
+                 and not (self.automatic_mode == "review" and self.is_ban)
+             )
         ):
             raise ScopeError("Invalid VK sanction scope")
 
@@ -197,7 +209,9 @@ class SanctionIntent:
         mode = (f"b{self.ban_until}" if self.is_ban else f"r{self.ban_id}" if self.rejoin
                  else f"l{self.mode_event_id}" if self.mode_event_id is not None
                  else f"d{self.command_cmid}" if self.command_cmid is not None
-                 else self.automatic_mode or "-")
+                  else self.automatic_mode or "-")
+        if self.warning_id is not None:
+            mode = f"{mode}~{self.warning_id}~{self.automatic_mode or '-'}"
         return (
             f"{_KEY_PREFIX}:{self.chat.bot_id}:{self.chat.native_peer_id}:{self.chat.chat_id}:"
             f"{self.org_id}:{actor}:{self.target.user_id}:{cmid}:{mode}:"
@@ -219,17 +233,25 @@ class SanctionIntent:
                 return None
             chat = ChatRef("vk", chat_id, bot_id=bot, native_peer_id=peer, peer_kind="conversation")
             mode = fields[8]
+            warning_id = None
+            automatic_mode = None
+            if "~" in mode:
+                mode, warning, code = mode.split("~")
+                warning_id = int(warning)
+                automatic_mode = None if code == "-" else code
             intent = cls(
                 fields[-1], chat, org, UserRef("vk", target),
                 UserRef("vk", actor) if actor else None,
                 MessageRef(chat, cmid) if cmid else None,
-                None if mode == "-" or mode.startswith(("b", "r", "l", "d")) and mode != "review"
+                 automatic_mode if warning_id is not None else
+                 None if mode == "-" or mode.startswith(("b", "r", "l", "d")) and mode != "review"
                 else mode,
                 (int(fields[9]), fields[10]) if len(fields) == 12 else None,
                 int(mode[1:]) if mode.startswith("b") else None,
                 int(mode[1:]) if mode.startswith("r") and mode != "review" else None,
                 int(mode[1:]) if mode.startswith("l") else None,
                 int(mode[1:]) if mode.startswith("d") else None,
+                warning_id,
             )
         except (TypeError, ValueError):
             return None
@@ -264,17 +286,25 @@ class SanctionIntent:
         ).fetchone() is not None
         if self.is_ban and status is OperationStatus.SUCCEEDED:
             stamp = operation.finished_at
-            if stamp is None or not _durable_scope(conn, stamp, self, after_dispatch=True):
-                tag = "manual:ban_kick_only"
+            if stamp is None or not _durable_scope(conn, stamp, self):
+                tag = f"{base}_kick_only"
             else:
                 conn.execute(
                     """INSERT INTO punishments(platform, chat_id, org_id, user_id, kind, source,
-                                               moderator_id, reason, event_id, created_at,
-                                               "until", effect)
-                       VALUES ('vk', ?, ?, ?, 'ban', 'manual', ?, 'manual', ?, ?, ?, 'emulated')""",
-                    (self.chat.chat_id, self.org_id, self.target.user_id, self.actor.user_id,
-                     event_id, int(stamp), self.ban_until or None),
-                )
+                                                moderator_id, reason, event_id, created_at,
+                                                "until", effect)
+                        VALUES ('vk', ?, ?, ?, 'ban', ?, ?, ?, ?, ?, ?, 'emulated')""",
+                     (self.chat.chat_id, self.org_id, self.target.user_id,
+                      "manual" if self.actor else "auto",
+                      self.actor.user_id if self.actor else None,
+                      "warn_limit" if self.warning_id is not None else "manual", event_id,
+                      int(stamp), self.ban_until or None),
+                 )
+        if (purpose == "warn_kick" and status is OperationStatus.SUCCEEDED
+                and operation.finished_at is not None
+                and _durable_scope(conn, operation.finished_at, self)):
+            reset_warnings(conn, operation.finished_at, self.chat, self.org_id,
+                           self.target.user_id, self.warning_id)
         changed = conn.execute(
             "UPDATE events SET action = ? WHERE platform = 'vk' AND bot_id = ? AND chat_id = ? "
             "AND org_id = ? AND id = ? AND user_id = ? AND action IN (?, ?)",
@@ -492,7 +522,8 @@ class SanctionExecutor:
             return EffectStatus.DENIED
         if not _current_scope(current, intent):
             return EffectStatus.DENIED
-        if intent.message is None and intent.actor is None and not (intent.rejoin or intent.raid):
+        if (intent.message is None and intent.actor is None
+                and not (intent.rejoin or intent.raid or intent.warning_id)):
             return EffectStatus.UNSUPPORTED
         if not self.supports(intent):
             return EffectStatus.UNSUPPORTED
@@ -643,9 +674,7 @@ def active_mode(
     ).fetchone()
 
 
-def _durable_scope(
-    conn: sqlite3.Connection, now: float, intent: SanctionIntent, *, after_dispatch: bool = False,
-) -> bool:
+def _durable_scope(conn: sqlite3.Connection, now: float, intent: SanctionIntent) -> bool:
     chat = intent.chat
     row = conn.execute(
         """SELECT mode FROM chats WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
@@ -660,6 +689,12 @@ def _durable_scope(
     ).fetchone() is not None:
         return False
     if intent.mute and not active_mute(conn, now, chat, intent.org_id, intent.target.user_id):
+        return False
+    if intent.warning_id is not None and conn.execute(
+        """SELECT 1 FROM warnings WHERE id = ? AND platform = 'vk' AND chat_id = ? AND org_id = ?
+           AND user_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)""",
+        (intent.warning_id, chat.chat_id, intent.org_id, intent.target.user_id, int(now)),
+    ).fetchone() is None:
         return False
     if intent.mode_event_id is not None:
         mode = active_mode(conn, now, chat, intent.org_id, "raid" if intent.raid else "ro")
@@ -684,11 +719,10 @@ def _durable_scope(
     cmid = intent.message.message_id if intent.message is not None else None
     return conn.execute(
         """SELECT 1 FROM events WHERE platform = 'vk' AND bot_id = ? AND chat_id = ?
-           AND org_id = ? AND id = ? AND user_id = ? AND action IN (?, ?)
+           AND org_id = ? AND id = ? AND user_id = ? AND action = ?
            AND (? IS NULL OR message_id = ?)""",
         (chat.bot_id, chat.chat_id, intent.org_id, event_id, intent.target.user_id,
-         f"{_LINKS[purpose][1]}_pending",
-         f"{_LINKS[purpose][1]}_{'unknown' if after_dispatch else 'pending'}", cmid, cmid),
+          f"{_LINKS[purpose][1]}_pending", cmid, cmid),
     ).fetchone() is not None
 
 

@@ -545,7 +545,7 @@ async def _status(target: UserRef, chat: ChatRef, store: ScopedStore) -> Reply:
     name = _display(seen.full_name) if seen else ""
     warnings = await store.count_warnings(chat, target, now=now)
     recent = await store.list_warnings(chat, target, limit=500, now=now)
-    active = await store.active_punishments(chat, target, now=now)
+    active = await store.active_punishments(chat, target, kinds=("mute", "ban"), now=now)
     history = await store.list_punishments(chat, target, limit=5)
     role = await store.get_staff_role(chat, target)
     immune = await store.immunity_until(chat, target, now=now)
